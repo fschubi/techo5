@@ -154,6 +154,8 @@ type microBackend struct {
 	gone   []string       // dropped by feed, for failed
 	fails  map[string]int // inferences each model has failed in a row
 	exact  bool           // mwwfront rather than zserge's audiofrontend for every model; see ExactFrontEnd
+
+	twins map[string]*twin // echo-jarvis-os: each model on the other front end (jarvis_confirm.go)
 }
 
 // microDetector is what the backend asks of a loaded model: microwakeword.Detector, or a stand-in in
@@ -254,6 +256,7 @@ func (b *microBackend) load(m wake.Model) (err error) {
 	}
 	b.dets[m.ID], b.step[m.ID] = det, key
 	b.front(key)
+	b.loadTwin(m.ID, m, key) // echo-jarvis-os: second opinion (jarvis_confirm.go)
 	return nil
 }
 
@@ -296,12 +299,18 @@ func (b *microBackend) unload(id string) {
 	delete(b.dets, id)
 	delete(b.step, id)
 	delete(b.scores, id)
-	for _, s := range b.step {
-		if s == step {
-			return
-		}
+	// echo-jarvis-os: the twin goes too, and a front end stays while a twin reads it (jarvis_confirm.go).
+	twinStep, hadTwin := frontKey{}, false
+	if t, ok := b.twins[id]; ok {
+		twinStep, hadTwin = t.key, true
 	}
-	delete(b.fronts, step)
+	b.unloadTwin(id)
+	if !b.frontInUse(step) {
+		delete(b.fronts, step)
+	}
+	if hadTwin && !b.frontInUse(twinStep) {
+		delete(b.fronts, twinStep)
+	}
 }
 
 // feed runs each front end over the frame once and hands every frame of features it makes to each
@@ -317,12 +326,14 @@ func (b *microBackend) feed(frame []int16) (map[string]float64, bool) {
 					b.gone = append(b.gone, id)
 				}
 			}
+			b.feedTwins(key, feat) // echo-jarvis-os: second opinion (jarvis_confirm.go)
 			f.buf = f.buf[f.step:]
 		}
 	}
 	for id, det := range b.dets {
 		b.scores[id] = det.SlidingAverage()
 	}
+	b.noteTwins() // echo-jarvis-os: second opinion (jarvis_confirm.go)
 	return b.scores, true
 }
 
@@ -337,6 +348,7 @@ func (b *microBackend) close() {
 	clear(b.dets)
 	clear(b.step)
 	clear(b.fronts)
+	clear(b.twins) // echo-jarvis-os: second opinion (jarvis_confirm.go)
 }
 
 // owwBackend is openWakeWord: one mel and embedding chain, and a small classifier per wake word
