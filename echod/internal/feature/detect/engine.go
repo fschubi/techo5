@@ -189,6 +189,8 @@ type slot struct {
 	// askedUntil keeps one utterance from being asked about twice. It is the candidates' own pause, not
 	// quiet: a clear repeat of the word straight after one that was asked about still wakes.
 	askedUntil time.Time
+
+	jarvis jarvisSlot // echo-jarvis-os: second opinion (jarvis_confirm.go)
 }
 
 // MinCandidate is the lowest Candidate can be (the Confirm threshold's minimum). A score under it is
@@ -769,6 +771,11 @@ func (e *Engine) judge(n int, s *slot, score float64, now time.Time, source *mic
 		// that peaked lower than it but over the reply's floor: that try would set no peak of its own,
 		// and leave no line.
 		s.peak = 0
+		return
+	}
+
+	// echo-jarvis-os: the other front end has to agree before the word wakes (jarvis_confirm.go).
+	if e.jarvisVeto(n, s, score, cutoff, now) {
 		return
 	}
 
