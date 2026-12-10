@@ -24,7 +24,10 @@ import (
 // manifest.json into manifest.json.sig). An update installs as root, so a manifest is believed only
 // when this key signed it: HTTPS alone would let anything that can present a certificate the device
 // accepts, or a device told to skip certificate checks, hand it a root filesystem.
-var releaseKey = "KVUuQUbhyKwPBbIneqFEvXYSI+3Hkfu/heCTy5YNVMk="
+//
+// echo-jarvis-os: our own key, so only our releases install. TECHO5's stays good for its add-on
+// catalog (jarvis_trust.go).
+var releaseKey = "ueja8GS3fhHwJ/i95D+GuRaNJw5pR9pg5jrdZOWxv30="
 
 // client is the updater's own HTTP client. Not wrapped with tlsskip: updates believe only the
 // release key, so the diagnostics switch that skips certificate checks never reaches here. Nor does a
@@ -230,12 +233,12 @@ func SignCatalogV2(catalog []byte, seed string) (string, error) {
 // keeps the catalog it last fetched and checks it again when it reads it back, so a copy changed on the
 // device's storage is not believed either.
 func VerifyCatalog(body, sig []byte) error {
-	return verify(append([]byte(CatalogDomain), body...), sig, releaseKey)
+	return jarvisVerifyCatalog(append([]byte(CatalogDomain), body...), sig) // echo-jarvis-os: jarvis_trust.go
 }
 
 // VerifyCatalogV2 is VerifyCatalog for the format 2 catalog.
 func VerifyCatalogV2(body, sig []byte) error {
-	return verify(append([]byte(CatalogDomainV2), body...), sig, releaseKey)
+	return jarvisVerifyCatalog(append([]byte(CatalogDomainV2), body...), sig) // echo-jarvis-os: jarvis_trust.go
 }
 
 // FetchSignedCatalog is Fetch for the add-on catalog (feature/addons). The file is fetched through the
