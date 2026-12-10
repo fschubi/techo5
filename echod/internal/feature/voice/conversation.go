@@ -812,6 +812,10 @@ func (c *conversation) turnEvent(e event) {
 		// Home Assistant run's late question is not its.
 		if _, rt := c.be.(*rtBackend); c.phase != phaseIdle && !rt {
 			slog.Info("pipeline asked for an answer", "slot", c.slot+1)
+			// echo-jarvis-os: one question in a row (jarvis_followup.go).
+			if c.jarvisAskedEnough() {
+				return
+			}
 			c.pending = &nextTurn{slot: c.slot, followUp: true}
 		}
 
