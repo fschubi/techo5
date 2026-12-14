@@ -882,7 +882,8 @@ func (m *Stream) run(ctx context.Context, t *track, url string) error {
 			}
 			// Read ahead of the wait by one chunk, so the answer does not wait on the speaker; the
 			// queue still takes no more than it has room for.
-			if err := m.wait(ctx); err != nil {
+			// echo-jarvis-os: live radio is read on through a turn or a reply (jarvis_livehold.go).
+			if err := m.waitUnless(ctx, m.readOnLive(t)); err != nil {
 				return err
 			}
 			m.feed(t, buf[:n-n%frame])
