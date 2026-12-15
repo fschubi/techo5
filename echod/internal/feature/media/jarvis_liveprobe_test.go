@@ -4,6 +4,7 @@ package media
 
 import (
 	"bytes"
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -220,5 +221,41 @@ func TestAFileOrAStallIsNotTakenForRadio(t *testing.T) {
 	s.probe(tr, &p, make([]byte, chunk))
 	if tr.live.Load() {
 		t.Error("a stream that stalled was taken for live radio")
+	}
+}
+
+// A turn that comes while the track waits is looked at, not waited out. On a Dot a playing track
+// spends nearly all its time waiting for room in the speaker's queue, so that is where a turn finds it
+// (2026-12-15: jarvis.5 never looked at 1LIVE through 20 turns). The tests have no speaker to fill, so
+// here the track waits at a gate instead, the listener's pause, which a turn then takes over.
+func TestATurnThatComesWhileWaitingIsLookedAt(t *testing.T) {
+	s, tr := heldStream()
+	s.paused = true
+	var p liveProbe
+	done := make(chan error, 1)
+	go func() { done <- s.feedLive(context.Background(), tr, &p, make([]byte, chunk)) }()
+	time.Sleep(100 * time.Millisecond)
+	select {
+	case err := <-done:
+		t.Fatalf("a paused track was handed on (err %v)", err)
+	default:
+	}
+
+	s.mu.Lock()
+	waiting := s.gate
+	s.paused, s.gate = false, make(chan struct{})
+	close(waiting) // what waits on a gate is woken to ask again when another takes its place
+	s.mu.Unlock()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("a turn that came while the track waited was waited out, not looked at")
+	}
+	if len(p.kept) != 1 {
+		t.Errorf("kept %d chunks, want the one that waited", len(p.kept))
 	}
 }
