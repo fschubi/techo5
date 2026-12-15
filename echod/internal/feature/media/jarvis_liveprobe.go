@@ -65,41 +65,58 @@ type probeMark struct {
 // feedLive hands pcm, read from the stream, on: read on through a hold for live radio (readOnLive),
 // kept while a hold is looked at (probe), and otherwise played once the track may, after anything
 // kept before it.
+//
+// A turn mostly begins while pcm waits for room in the speaker's queue, which is where a playing
+// track spends nearly all its time: the wait has to let go of it for the hold to be looked at too, or
+// it waits the hold out (2026-12-15: jarvis.5 on Dot A never looked at 1LIVE through 20 turns, while
+// the tests, with no speaker to fill, never waited).
 func (m *Stream) feedLive(ctx context.Context, t *track, p *liveProbe, pcm []byte) error {
-	if m.probe(t, p, pcm) {
-		return nil
-	}
-	for len(p.kept) > 0 {
-		if err := m.waitUnless(ctx, m.readOnLive(t)); err != nil {
+	readOn := m.readOnLive(t)
+	letGo := func() bool { return readOn() || m.probeable(t, p) }
+	for {
+		if m.probe(t, p, pcm) {
+			return nil
+		}
+		if err := m.waitUnless(ctx, letGo); err != nil {
 			return err
 		}
-		if t.live.Load() {
+		switch {
+		case t.live.Load():
 			p.kept = nil
-			break
+			m.feed(t, pcm)
+			return nil
+		case m.probeable(t, p):
+			// a turn came while it waited: probe keeps pcm, after what it kept before
+		case len(p.kept) > 0:
+			m.feed(t, p.kept[0])
+			p.kept = p.kept[1:]
+		default:
+			m.feed(t, pcm)
+			return nil
 		}
-		m.feed(t, p.kept[0])
-		p.kept = p.kept[1:]
 	}
-	if err := m.waitUnless(ctx, m.readOnLive(t)); err != nil {
-		return err
-	}
-	m.feed(t, pcm)
-	return nil
 }
 
-// probe keeps pcm and says true if t is being looked at: held up by a turn or a reply, not paused by
-// the listener, not known to be live or a file, and a track the radio could be (markLive's rule).
-func (m *Stream) probe(t *track, p *liveProbe, pcm []byte) bool {
+// probeable is whether t is to be looked at now: held up by a turn or a reply, not paused by the
+// listener, not known to be live or a file, and a track the radio could be (markLive's rule).
+func (m *Stream) probeable(t *track, p *liveProbe) bool {
 	if p.file || t.live.Load() || t.received || len(t.sounds) > 0 || t.title != nil || t.guarded {
 		return false
 	}
 	m.mu.Lock()
-	held := m.track == t && m.gate != nil && m.holds > 0 && !m.paused
-	gates := m.gates
-	m.mu.Unlock()
-	if !held {
+	defer m.mu.Unlock()
+	return m.track == t && m.gate != nil && m.holds > 0 && !m.paused
+}
+
+// probe keeps pcm and says true if t is to be looked at now (probeable), and decides what it is once
+// it can.
+func (m *Stream) probe(t *track, p *liveProbe, pcm []byte) bool {
+	if !m.probeable(t, p) {
 		return false
 	}
+	m.mu.Lock()
+	gates := m.gates
+	m.mu.Unlock()
 
 	now := probeNow()
 	if p.start.IsZero() || p.gates != gates {
