@@ -510,6 +510,7 @@ func (c *clips) scored(slot int, peak, cutoff float64) {
 	}
 	cl := &clip{kind: "wake", at: c.now(), slot: slot, model: model, peak: peak, cutoff: cutoff, pcm: c.snapshot()}
 	c.pending = append(c.pending, cl)
+	jarvisWho(slot, cl.pcm) // echo-jarvis-os: whose voice it was, to the log (jarvis_voice.go)
 	c.after(mistakeWithin, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
