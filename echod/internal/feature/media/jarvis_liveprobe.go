@@ -1,0 +1,108 @@
+package media
+
+import (
+	"context"
+	"log/slog"
+	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
+)
+
+// echo-jarvis-os: live radio found by how its stream arrives.
+//
+// readOnLive (jarvis_livehold.go) reads a track on through a turn only once it is known to be live
+// radio, and that is known only from the radio feature (SetLive, MarkLive). Home Assistant playing a
+// station from its radio browser sends neither a title nor anything else that says so: on Dot A, with
+// no radio section set up, 1LIVE played as live=false (2026-12-14), and still stopped after some 70
+// seconds of turns.
+//
+// The stream itself says it. A station sends its audio as it is broadcast, about one second a second,
+// however fast it is read; a file, Home Assistant's conversion included, comes as fast as it is read.
+// So when a turn or a reply holds up a track that is not known to be live, the track is read on for a
+// while (probe) and what arrives is kept, not played and not dropped:
+//
+//   - more audio than time has passed, by more than probeSlack: a file. Reading stops, the track waits
+//     out the hold as it always did, and what was kept plays first once it may, so nothing of the song
+//     is lost.
+//   - probeFor gone by without that: a station. The track is marked live for good: read on through
+//     every hold from now on, fetched again when it drops (resume.go), and what was kept goes.
+//   - the hold over before either: what was kept plays first, and the next hold looks again.
+//
+// probeSlack is what a station hands over at once when it is read again after the speaker's queue
+// held it back: what sat in the sockets and in Home Assistant's conversion.
+const (
+	probeFor   = 4 * time.Second
+	probeSlack = 3 * time.Second
+)
+
+// pcmRate is how many bytes of the speaker's samples (pcmSource) make a second.
+const pcmRate = speaker.Rate * frame
+
+// liveProbe is what one fetch of a track has found out about how its stream arrives.
+type liveProbe struct {
+	file  bool      // arrived faster than it plays: not radio, for as long as this fetch lasts
+	gates uint64    // the hold being looked at (Stream.gates)
+	start time.Time // when the first chunk of that hold was read
+	got   int       // bytes read since start
+	kept  [][]byte  // what was read while looking, oldest first, to play if it is not radio
+}
+
+// feedLive hands pcm, read from the stream, on: read on through a hold for live radio (readOnLive),
+// kept while a hold is looked at (probe), and otherwise played once the track may, after anything
+// kept before it.
+func (m *Stream) feedLive(ctx context.Context, t *track, p *liveProbe, pcm []byte) error {
+	if m.probe(t, p, pcm) {
+		return nil
+	}
+	for len(p.kept) > 0 {
+		if err := m.waitUnless(ctx, m.readOnLive(t)); err != nil {
+			return err
+		}
+		if t.live.Load() {
+			p.kept = nil
+			break
+		}
+		m.feed(t, p.kept[0])
+		p.kept = p.kept[1:]
+	}
+	if err := m.waitUnless(ctx, m.readOnLive(t)); err != nil {
+		return err
+	}
+	m.feed(t, pcm)
+	return nil
+}
+
+// probe keeps pcm and says true if t is being looked at: held up by a turn or a reply, not paused by
+// the listener, not known to be live or a file, and a track the radio could be (markLive's rule).
+func (m *Stream) probe(t *track, p *liveProbe, pcm []byte) bool {
+	if p.file || t.live.Load() || t.received || len(t.sounds) > 0 || t.title != nil || t.guarded {
+		return false
+	}
+	m.mu.Lock()
+	held := m.track == t && m.gate != nil && m.holds > 0 && !m.paused
+	gates := m.gates
+	m.mu.Unlock()
+	if !held {
+		return false
+	}
+
+	now := time.Now()
+	if p.start.IsZero() || p.gates != gates {
+		p.gates, p.start, p.got = gates, now, 0
+	}
+	p.kept = append(p.kept, append([]byte(nil), pcm...))
+	p.got += len(pcm)
+
+	audio := time.Duration(p.got) * time.Second / pcmRate
+	since := now.Sub(p.start)
+	switch {
+	case audio > since+probeSlack:
+		p.file = true
+		slog.Debug("media: arrives faster than it plays, not radio", "audio", audio.Round(time.Millisecond), "in", since.Round(time.Millisecond))
+	case since >= probeFor:
+		t.live.Store(true)
+		p.kept = nil
+		slog.Info("media: arrives as it plays, taken for live radio", "audio", audio.Round(time.Millisecond), "in", since.Round(time.Millisecond))
+	}
+	return true
+}

@@ -865,6 +865,7 @@ func (m *Stream) run(ctx context.Context, t *track, url string) error {
 
 	buf := make([]byte, chunk)
 	arrived := false
+	var probe liveProbe // echo-jarvis-os: jarvis_liveprobe.go
 	for {
 		// Armed only around the read: a track waiting for a turn to finish is not stalled, and
 		// counting that time would end it for being interrupted.
@@ -882,11 +883,11 @@ func (m *Stream) run(ctx context.Context, t *track, url string) error {
 			}
 			// Read ahead of the wait by one chunk, so the answer does not wait on the speaker; the
 			// queue still takes no more than it has room for.
-			// echo-jarvis-os: live radio is read on through a turn or a reply (jarvis_livehold.go).
-			if err := m.waitUnless(ctx, m.readOnLive(t)); err != nil {
+			// echo-jarvis-os: live radio is read on through a turn or a reply (jarvis_livehold.go),
+			// and found by how it arrives when nothing said it is radio (jarvis_liveprobe.go).
+			if err := m.feedLive(ctx, t, &probe, buf[:n-n%frame]); err != nil {
 				return err
 			}
-			m.feed(t, buf[:n-n%frame])
 		}
 		switch {
 		case err == nil:
