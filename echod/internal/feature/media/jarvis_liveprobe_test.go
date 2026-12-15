@@ -14,14 +14,16 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 )
 
-// onAir serves a converted stream the way a station does: a second of audio at once, then one second
-// of audio each second, for as long as it is read.
-func onAir(t *testing.T) string {
+// onAir serves a converted stream the way a station does: what it holds for a new listener at once
+// (1LIVE: some five seconds), then one second of audio each second, for as long as it is read. lead is
+// what it keeps ahead after that, handed over at once whenever the reader catches up: the station's
+// queue for this listener.
+func onAir(t *testing.T, lead time.Duration) string {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "audio/wav")
 		_, _ = w.Write(testWAV(0))
-		_, _ = w.Write(make([]byte, pcmRate))
+		_, _ = w.Write(make([]byte, int(lead.Seconds()*pcmRate)/frame*frame))
 		w.(http.Flusher).Flush()
 		const piece = 4 * 1024
 		every := time.Second * piece / pcmRate
@@ -71,15 +73,16 @@ func heldByATurn(t *testing.T, url string) *Stream {
 // A station played with nothing to say it is one (Home Assistant's radio browser) is found by how it
 // arrives while a turn holds it, and is then read on like any station.
 func TestAStationNobodyNamedIsFoundByHowItArrives(t *testing.T) {
-	url := onAir(t)
+	url := onAir(t, time.Second)
 	liveOnly(t) // the radio feature knows no station
 	s := heldByATurn(t, url)
-	deadline := time.Now().Add(probeFor + 4*time.Second)
+	within := rateWindow + 3*time.Second
+	deadline := time.Now().Add(within)
 	for !s.Live() && time.Now().Before(deadline) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	if !s.Live() {
-		t.Fatalf("a stream arriving as it plays was not taken for live radio within %s of a turn", probeFor+4*time.Second)
+		t.Fatalf("a stream arriving as it plays was not taken for live radio within %s of a turn", within)
 	}
 }
 
@@ -88,7 +91,7 @@ func TestAFileIsNotTakenForRadio(t *testing.T) {
 	url, _ := endless(t)
 	liveOnly(t)
 	s := heldByATurn(t, url)
-	time.Sleep(probeFor + time.Second)
+	time.Sleep(rateWindow + 3*time.Second)
 	if s.Live() {
 		t.Error("a stream arriving faster than it plays was taken for live radio")
 	}
@@ -152,5 +155,70 @@ func TestOnlyATrackHeldByATurnIsLookedAt(t *testing.T) {
 	s.gate, s.holds = nil, 0
 	if s.probe(tr, &liveProbe{}, pcm) {
 		t.Error("a track playing freely was looked at")
+	}
+}
+
+// fakeClock makes probe read the time from the test.
+func fakeClock(t *testing.T) *time.Time {
+	t.Helper()
+	now := time.Date(2026, 12, 15, 19, 36, 0, 0, time.UTC)
+	old := probeNow
+	probeNow = func() time.Time { return now }
+	t.Cleanup(func() { probeNow = old })
+	return &now
+}
+
+// arrive hands probe audio worth of chunks, spread evenly over took on the test's clock, until the
+// track is found live or a file.
+func arrive(s *Stream, tr *track, p *liveProbe, now *time.Time, audio, took time.Duration) {
+	n := int(audio.Seconds() * pcmRate / chunk)
+	for i := 0; i < n && !p.file && !tr.live.Load(); i++ {
+		*now = now.Add(took / time.Duration(n))
+		s.probe(tr, p, make([]byte, chunk))
+	}
+}
+
+// A station that hands over a lead at once when a turn lets it be read, as 1LIVE does with some five
+// seconds, is still a station once the lead is through. Counting all that arrived took 1LIVE for a
+// file at the first turn (2026-12-15).
+func TestAStationWithALeadIsFoundOnceTheLeadIsThrough(t *testing.T) {
+	for _, lead := range []time.Duration{0, 6 * time.Second, 20 * time.Second} {
+		t.Run(lead.String(), func(t *testing.T) {
+			now := fakeClock(t)
+			s, tr := heldStream()
+			var p liveProbe
+			arrive(s, tr, &p, now, lead, 100*time.Millisecond) // the lead, at once
+			arrive(s, tr, &p, now, 4*time.Second, 4*time.Second)
+			if !tr.live.Load() {
+				t.Fatalf("a station with a lead of %s was not taken for live radio (file=%v)", lead, p.file)
+			}
+			if p.kept != nil {
+				t.Error("what was kept of a station was not let go")
+			}
+		})
+	}
+}
+
+// A file is never taken for radio, however it comes: at once, or a few times faster than it plays
+// over a slow link. Nor is a stall, a stream that stops arriving for a while.
+func TestAFileOrAStallIsNotTakenForRadio(t *testing.T) {
+	for _, speed := range []float64{50, 3} {
+		now := fakeClock(t)
+		s, tr := heldStream()
+		var p liveProbe
+		arrive(s, tr, &p, now, 60*time.Second, time.Duration(60/speed*float64(time.Second)))
+		if tr.live.Load() || !p.file {
+			t.Errorf("a file arriving %vx as fast as it plays: live=%v file=%v, want a file", speed, tr.live.Load(), p.file)
+		}
+	}
+
+	now := fakeClock(t)
+	s, tr := heldStream()
+	var p liveProbe
+	arrive(s, tr, &p, now, 2*time.Second, 100*time.Millisecond)
+	*now = now.Add(5 * time.Second) // nothing arrives
+	s.probe(tr, &p, make([]byte, chunk))
+	if tr.live.Load() {
+		t.Error("a stream that stalled was taken for live radio")
 	}
 }
