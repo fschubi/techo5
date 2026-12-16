@@ -32,19 +32,13 @@ func (l *lockedLog) String() string {
 
 // A wake the clips keep is also asked whose voice it was, and the answer goes to the log.
 func TestAWakeIsAskedWhoseVoiceItWas(t *testing.T) {
-	flat := func(v float64) []float64 {
-		out := make([]float64, voiceid.Features)
-		for i := range out {
-			out[i] = v
-		}
-		return out
-	}
 	wasVoices, wasLog := voices, slog.Default()
 	log := &lockedLog{}
 	slog.SetDefault(slog.New(slog.NewTextHandler(log, nil)))
 	voices = func() *voiceid.Profiles {
-		return &voiceid.Profiles{Version: voiceid.FeatureVersion, Mean: flat(0), Scale: flat(1), Sure: 0.8,
-			People: []voiceid.Person{{Name: "one", Bias: 5, Weights: flat(0)}, {Name: "two", Weights: flat(0)}}}
+		none := make([]float64, voiceid.Features)
+		return &voiceid.Profiles{Version: voiceid.FeatureVersion,
+			People: []voiceid.Person{{Name: "one", Bias: 5, Weights: none}, {Name: "two", Bias: -3, Weights: none}}}
 	}
 	t.Cleanup(func() { voices = wasVoices; slog.SetDefault(wasLog) })
 
@@ -56,7 +50,7 @@ func TestAWakeIsAskedWhoseVoiceItWas(t *testing.T) {
 		c.frame(make([]int16, 320))
 	}
 	c.scored(0, 1, 0.7)
-	for end := time.Now().Add(5 * time.Second); !strings.Contains(log.String(), "name=one sure=true"); {
+	for end := time.Now().Add(5 * time.Second); !strings.Contains(log.String(), "over_one=5 over_two=-3"); {
 		if time.Now().After(end) {
 			t.Fatalf("not in the log: %s", log)
 		}
@@ -64,9 +58,9 @@ func TestAWakeIsAskedWhoseVoiceItWas(t *testing.T) {
 	}
 }
 
-// TestJarvisVoicesOnClips holds a learnt file against the saved clips (inputs/jarvis-voices.json).
+// TestJarvisVoicesOnClips holds a learnt file against the saved clips (inputs/jarvis-voices-2.json).
 func TestJarvisVoicesOnClips(t *testing.T) {
-	path := filepath.Join("..", "..", "..", "..", "inputs", "jarvis-voices.json")
+	path := filepath.Join("..", "..", "..", "..", "inputs", "jarvis-voices-2.json")
 	if _, err := os.Stat(path); err != nil {
 		t.Skip("no voices learnt here")
 	}
@@ -81,7 +75,7 @@ func TestJarvisVoicesOnClips(t *testing.T) {
 			t.Fatal(err)
 		}
 		if g, ok := p.Who(s); ok {
-			t.Logf("WHO\t%s\t%s\t%v\t%.2f\t%.2f", filepath.Base(f), g.Name, g.Sure, g.Share, g.Far)
+			t.Logf("WHO\t%s\t%s\t%.2f", filepath.Base(f), g.Name, g.Over)
 		}
 	}
 }

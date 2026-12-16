@@ -51,28 +51,27 @@ func TestSilenceAndShort(t *testing.T) {
 	}
 }
 
-// byPitch are profiles that go by the middle pitch alone, parted at 150 Hz.
+// byPitch are profiles that go by the middle pitch alone: low is under 120 Hz, high over 180.
 func byPitch() Profiles {
-	p := Profiles{Version: FeatureVersion, Sure: 0.8, Mean: make([]float64, Features), Scale: make([]float64, Features)}
-	for i := range p.Scale {
-		p.Scale[i] = 1
-	}
-	p.Mean[Features-2] = math.Log(150)
-	high := make([]float64, Features)
-	high[Features-2] = 20
-	p.People = []Person{{Name: "low", Weights: make([]float64, Features)}, {Name: "high", Weights: high}}
-	return p
+	low, high := make([]float64, Features), make([]float64, Features)
+	low[Features-2], high[Features-2] = -20, 20
+	return Profiles{Version: FeatureVersion, People: []Person{
+		{Name: "low", Weights: low, At: -20 * math.Log(120)},
+		{Name: "high", Weights: high, At: 20 * math.Log(180)},
+	}}
 }
 
 func TestWho(t *testing.T) {
 	p := byPitch()
-	for hz, want := range map[float64]string{95: "low", 210: "high"} {
-		if g, ok := p.Who(voice(hz)); !ok || g.Name != want || !g.Sure {
-			t.Errorf("%v Hz: %+v %v, want %s", hz, g, ok, want)
+	for hz, want := range map[float64]string{95: "low", 210: "high", 150: ""} {
+		if g, ok := p.Who(voice(hz)); !ok || g.Name != want || len(g.Over) != 2 {
+			t.Errorf("%v Hz: %+v %v, want %q", hz, g, ok, want)
 		}
 	}
-	if g, _ := p.Who(voice(152)); g.Sure {
-		t.Errorf("between the two: %+v, want unsure", g)
+	// Both would have it: the one it is further over for.
+	p.People[0].At, p.People[1].At = -20*math.Log(400), 20*math.Log(100)
+	if g, _ := p.Who(voice(130)); g.Name != "low" {
+		t.Errorf("130 Hz, both over: %+v, want low", g)
 	}
 }
 
@@ -83,10 +82,10 @@ func TestLoadRefuses(t *testing.T) {
 		ok     bool
 	}{
 		"good":          {func(*Profiles) {}, true},
+		"one person":    {func(p *Profiles) { p.People = p.People[:1] }, true},
 		"other version": {func(p *Profiles) { p.Version++ }, false},
-		"one person":    {func(p *Profiles) { p.People = p.People[:1] }, false},
-		"short mean":    {func(p *Profiles) { p.Mean = p.Mean[1:] }, false},
-		"zero scale":    {func(p *Profiles) { p.Scale[3] = 0 }, false},
+		"nobody":        {func(p *Profiles) { p.People = nil }, false},
+		"no name":       {func(p *Profiles) { p.People[0].Name = "" }, false},
 		"short weights": {func(p *Profiles) { p.People[1].Weights = nil }, false},
 	} {
 		p := byPitch()
@@ -109,10 +108,15 @@ func BenchmarkDescribe(b *testing.B) {
 }
 
 // TestDumpFeatures prints the features of every saved wake clip, for tools/stimme/anlernen.py to learn
-// from, so that learning and listening use the same code. Skips without clips. Each clip is also
+// from, so that learning and listening use the same code, or of those
+// JARVIS_FEATURE_CLIPS matches. Skips without clips. Each clip is also
 // described a little early and late: the word does not always end at the same moment.
 func TestDumpFeatures(t *testing.T) {
-	files, _ := filepath.Glob(filepath.Join("..", "..", "..", "..", "inputs", "jarvis-clips", "*", "*.wav"))
+	pattern := os.Getenv("JARVIS_FEATURE_CLIPS")
+	if pattern == "" {
+		pattern = filepath.Join("..", "..", "..", "..", "inputs", "jarvis-clips", "*", "*.wav")
+	}
+	files, _ := filepath.Glob(pattern)
 	if len(files) == 0 || !testing.Verbose() {
 		t.Skip("no clips, or not asked for with -v")
 	}

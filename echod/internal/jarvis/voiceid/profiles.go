@@ -10,28 +10,27 @@ import (
 // Profiles are the voices learnt, one entry a person, as tools/stimme/anlernen.py writes them. The
 // file holds numbers worked out from recordings, never a recording.
 type Profiles struct {
-	Version int       `json:"features"` // FeatureVersion they were learnt on
-	Mean    []float64 `json:"mean"`     // of every feature, and
-	Scale   []float64 `json:"scale"`    // its spread, over all the clips learnt from
-	Sure    float64   `json:"sure"`     // the least share a name is given at
-	People  []Person  `json:"people"`
+	Version int      `json:"features"` // FeatureVersion they were learnt on
+	People  []Person `json:"people"`
 }
 
-// Person is one voice: a weight for each feature.
+// Person is one voice, learnt against the rest of the household and many strangers: a weight for each
+// feature, whose sum says how much a voice is this one.
 type Person struct {
 	Name    string    `json:"name"`
 	Bias    float64   `json:"bias"`
 	Weights []float64 `json:"weights"`
+	// At is the least sum the name is given at, set so that nine in ten of their own calls reach it.
+	At float64 `json:"at"`
 }
 
-// Guess is who said the word. Share is how the model splits between the people it knows, so it says
-// nothing about somebody it does not know: a guest is given to whoever sounds nearest. Far is how
-// unlike all the clips learnt from this one is, 1 being as unlike as they are from each other.
+// Guess is who said the word. Each person is asked about on their own, so it can be none of them.
 type Guess struct {
-	Name  string
-	Share float64
-	Sure  bool
-	Far   float64
+	// Name is whose voice it is, "" for somebody not known.
+	Name string
+	// Over is how far each person's sum is over the least theirs is given at, in the order of People:
+	// under 0 is not them.
+	Over []float64
 }
 
 // Load reads profiles and refuses any this code cannot use.
@@ -47,13 +46,8 @@ func Load(path string) (*Profiles, error) {
 	if p.Version != FeatureVersion {
 		return nil, fmt.Errorf("voices learnt on features %d, this version makes %d", p.Version, FeatureVersion)
 	}
-	if len(p.People) < 2 || len(p.Mean) != Features || len(p.Scale) != Features {
-		return nil, fmt.Errorf("voices: %d people, %d means, %d scales", len(p.People), len(p.Mean), len(p.Scale))
-	}
-	for _, s := range p.Scale {
-		if s <= 0 {
-			return nil, fmt.Errorf("voices: a scale of %v", s)
-		}
+	if len(p.People) == 0 {
+		return nil, fmt.Errorf("voices: nobody in it")
 	}
 	for _, w := range p.People {
 		if w.Name == "" || len(w.Weights) != Features {
@@ -69,26 +63,17 @@ func (p *Profiles) Who(pcm []int16) (Guess, bool) {
 	if !ok {
 		return Guess{}, false
 	}
-	far := 0.0
-	for i := range f {
-		f[i] = (f[i] - p.Mean[i]) / p.Scale[i]
-		far += f[i] * f[i]
-	}
-	scores := make([]float64, len(p.People))
-	best := 0
+	g := Guess{Over: make([]float64, len(p.People))}
+	best := math.Inf(-1)
 	for i, w := range p.People {
-		scores[i] = w.Bias
+		sum := w.Bias - w.At
 		for j, v := range f {
-			scores[i] += w.Weights[j] * v
+			sum += w.Weights[j] * v
 		}
-		if scores[i] > scores[best] {
-			best = i
+		g.Over[i] = sum
+		if sum >= 0 && sum > best {
+			best, g.Name = sum, w.Name
 		}
 	}
-	sum := 0.0
-	for _, s := range scores {
-		sum += math.Exp(s - scores[best])
-	}
-	share := 1 / sum
-	return Guess{Name: p.People[best].Name, Share: share, Sure: share >= p.Sure, Far: math.Sqrt(far / Features)}, true
+	return g, true
 }
