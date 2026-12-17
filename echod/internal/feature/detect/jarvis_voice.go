@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/jarvis/voiceid"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
@@ -47,6 +48,13 @@ var known struct {
 }
 
 const knownKept = 8
+
+// voiceWordFrom and voiceWordTo are where the wake word is in a clip, in samples from its end: 1.4 to
+// 0.4 s, as voiceid measures it.
+const (
+	voiceWordFrom = 22400
+	voiceWordTo   = 6400
+)
 
 // jarvisKnownVoice is whether cl was said in a voice of the ones learnt. A clip kept for it is logged,
 // so the log tells it from a wake that was let through.
@@ -83,6 +91,10 @@ func jarvisWho(slot int, cl *clip) {
 			slog.Info("wake voice: too little heard", "slot", slot+1)
 			return
 		}
+		// The word itself, where the voice is measured (voiceid): what the greeting holds a quiet room
+		// against.
+		word := pcm[max(len(pcm)-voiceWordFrom, 0):max(len(pcm)-voiceWordTo, 0)]
+		voice.JarvisNamed(slot, g.Name, voice.JarvisWordDB(word))
 		name := g.Name
 		if name == "" {
 			name = "unknown"

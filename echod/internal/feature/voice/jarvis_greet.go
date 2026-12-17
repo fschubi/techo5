@@ -1,0 +1,165 @@
+package voice
+
+// echo-jarvis-os: "Ja, <Name>?". After the wake sound the device answers a known voice by name, but
+// only when the room is quiet just after the sound: whoever runs straight on into their request
+// ("Hey Jarvis, mach das Licht an") gets the sound alone, so the name never talks over a request. While
+// the name plays, the microphone sends silence, so neither the name nor what the canceller leaves of it
+// reaches speech-to-text or the device's own end of speech.
+//
+// Quiet is judged against the wake word itself (JarvisNamed): the same person at the same distance
+// talking on is about as loud as the word, a room with nobody talking is well under it. Each decision
+// is logged with both levels, to be measured.
+
+import (
+	"log/slog"
+	"math"
+	"sync"
+	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
+)
+
+const (
+	// greetQuiet is how long after the wake sound the room is listened to before the name is said.
+	greetQuiet = 300 * time.Millisecond
+	// greetUnder is how far under the wake word the loudest moment of that time has to stay.
+	greetUnder = 15.0
+	// greetWait is how long after the turn opens the voice may take to be worked out.
+	greetWait = 1500 * time.Millisecond
+	// greetWindow is the length levels are measured over: 20 ms.
+	greetWindow = mic.Rate / 50
+)
+
+// greetPlay and greetNote are the speaker, and greetClock the time, replaced in tests. Not the turn's
+// clock: tests of the turn step that on every reading.
+var (
+	greetClock = time.Now
+	greetPlay  = func(n speaker.Note) { speaker.Sound().Chime([]speaker.Note{n}) }
+	greetNote  = speaker.JarvisNameNote
+	// greetAfter is how long after a note is queued the room stops hearing it: the speaker's own
+	// delay, and what the hardware plays on after the queue.
+	greetAfter = func() time.Duration { return speaker.Get().Latency() + speaker.HardwareTail }
+)
+
+// named is whose voice the newest wake word was (JarvisNamed), for the turn it opened.
+var named struct {
+	sync.Mutex
+	slot   int
+	name   string
+	wordDB float64
+	at     time.Time
+}
+
+// JarvisNamed is the voice recognition saying whose voice the wake word on slot was, and how loud the
+// word was (dBFS of its loudest 20 ms). An empty name is a voice it does not know.
+func JarvisNamed(slot int, name string, wordDB float64) {
+	named.Lock()
+	defer named.Unlock()
+	named.slot, named.name, named.wordDB, named.at = slot, name, wordDB, greetClock()
+}
+
+// jarvisGreeter is one turn's: it watches the frames after the wake sound and answers by name.
+type jarvisGreeter struct {
+	slot      int
+	opened    time.Time
+	soundEnds time.Time
+
+	loudest float64 // dBFS, of the windows after the sound
+	sum     float64
+	n       int
+
+	decided    bool
+	blankUntil time.Time
+}
+
+// jarvisGreeter is the greeter for a turn whose wake sound is over at soundEnds; nil for a follow-up
+// or a turn without a sound to wait out, which are not greeted.
+func (c *conversation) jarvisGreeter(slot int, followUp bool, soundEnds time.Time) *jarvisGreeter {
+	if followUp || soundEnds.IsZero() {
+		return nil
+	}
+	return &jarvisGreeter{slot: slot, opened: greetClock(), soundEnds: soundEnds, loudest: math.Inf(-1)}
+}
+
+// frame is what of frame is sent: itself, or silence while the name is said.
+func (g *jarvisGreeter) frame(frame []int16) []int16 {
+	if g == nil {
+		return frame
+	}
+	now := greetClock()
+	if g.decided {
+		if now.Before(g.blankUntil) {
+			return make([]int16, len(frame))
+		}
+		return frame
+	}
+	if now.Before(g.soundEnds) {
+		return frame
+	}
+	for _, s := range frame {
+		g.sum += float64(s) * float64(s)
+		g.n++
+		if g.n == greetWindow {
+			g.loudest = max(g.loudest, dbfs(math.Sqrt(g.sum/float64(g.n))))
+			g.sum, g.n = 0, 0
+		}
+	}
+	if now.Before(g.soundEnds.Add(greetQuiet)) {
+		return frame
+	}
+	g.decided = true
+	return g.decide(now, frame)
+}
+
+func (g *jarvisGreeter) decide(now time.Time, frame []int16) []int16 {
+	named.Lock()
+	name, wordDB, at, slot := named.name, named.wordDB, named.at, named.slot
+	named.Unlock()
+	if slot != g.slot || at.Before(g.opened.Add(-time.Second)) {
+		// Not worked out yet: the voice is asked a little after the turn opens. The room is listened
+		// to on meanwhile, up to greetWait after it opened.
+		g.decided = now.After(g.opened.Add(greetWait))
+		return frame
+	}
+	if name == "" {
+		return frame // a voice it does not know: the sound alone
+	}
+	loud := math.Round(g.loudest*10) / 10
+	if g.loudest > wordDB-greetUnder {
+		slog.Info("jarvis greet: talking on, sound only", "slot", g.slot+1, "name", name,
+			"after_db", loud, "word_db", math.Round(wordDB*10)/10)
+		return frame
+	}
+	note, ok := greetNote(name)
+	if !ok {
+		slog.Info("jarvis greet: no recording for the name", "slot", g.slot+1, "name", name)
+		return frame
+	}
+	greetPlay(note)
+	g.blankUntil = now.Add(time.Duration(note.Ms)*time.Millisecond + greetAfter())
+	slog.Info("jarvis greet: answered by name", "slot", g.slot+1, "name", name, "ms", note.Ms,
+		"after_db", loud, "word_db", math.Round(wordDB*10)/10)
+	return make([]int16, len(frame))
+}
+
+// dbfs is a level as dB under full scale; silence is -100.
+func dbfs(rms float64) float64 {
+	if rms < 1 {
+		return -100
+	}
+	return 20 * math.Log10(rms/32768)
+}
+
+// JarvisWordDB is the loudest 20 ms of pcm (16 kHz) as dBFS.
+func JarvisWordDB(pcm []int16) float64 {
+	loudest := -100.0
+	for i := 0; i+greetWindow <= len(pcm); i += greetWindow {
+		var sum float64
+		for _, s := range pcm[i : i+greetWindow] {
+			sum += float64(s) * float64(s)
+		}
+		loudest = max(loudest, dbfs(math.Sqrt(sum/greetWindow)))
+	}
+	return loudest
+}
