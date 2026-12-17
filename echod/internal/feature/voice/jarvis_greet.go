@@ -3,8 +3,10 @@ package voice
 // echo-jarvis-os: "Ja, <Name>?". After the wake sound the device answers a known voice by name, but
 // only when the room is quiet just after the sound: whoever runs straight on into their request
 // ("Hey Jarvis, mach das Licht an") gets the sound alone, so the name never talks over a request. While
-// the name plays, the microphone sends silence, so neither the name nor what the canceller leaves of it
-// reaches speech-to-text or the device's own end of speech.
+// the name plays nothing is sent and nothing is fed to the device's own end of speech, so neither the
+// name nor what the canceller leaves of it reaches speech-to-text; and that end of speech starts afresh
+// after it, as after the wake sound: the pause of someone waiting for the name is not the end of a
+// request (fresh).
 //
 // Quiet is judged against the wake word itself (JarvisNamed): the same person at the same distance
 // talking on is about as loud as the word, a room with nobody talking is well under it. Each decision
@@ -71,6 +73,7 @@ type jarvisGreeter struct {
 
 	decided    bool
 	blankUntil time.Time
+	greeted    bool // the name was said, and fresh has not yet been told
 }
 
 // jarvisGreeter is the greeter for a turn whose wake sound is over at soundEnds; nil for a follow-up
@@ -82,7 +85,7 @@ func (c *conversation) jarvisGreeter(slot int, followUp bool, soundEnds time.Tim
 	return &jarvisGreeter{slot: slot, opened: greetClock(), soundEnds: soundEnds, loudest: math.Inf(-1)}
 }
 
-// frame is what of frame is sent: itself, or silence while the name is said.
+// frame is what of frame is sent: itself, or nil while the name is said, for nothing.
 func (g *jarvisGreeter) frame(frame []int16) []int16 {
 	if g == nil {
 		return frame
@@ -90,7 +93,7 @@ func (g *jarvisGreeter) frame(frame []int16) []int16 {
 	now := greetClock()
 	if g.decided {
 		if now.Before(g.blankUntil) {
-			return make([]int16, len(frame))
+			return nil
 		}
 		return frame
 	}
@@ -138,9 +141,20 @@ func (g *jarvisGreeter) decide(now time.Time, frame []int16) []int16 {
 	}
 	greetPlay(note)
 	g.blankUntil = now.Add(time.Duration(note.Ms)*time.Millisecond + greetAfter())
+	g.greeted = true
 	slog.Info("jarvis greet: answered by name", "slot", g.slot+1, "name", name, "ms", note.Ms,
 		"after_db", loud, "word_db", math.Round(wordDB*10)/10)
-	return make([]int16, len(frame))
+	return nil
+}
+
+// fresh is whether the name has just been said: once, on the first frame after it, for the turn to
+// start its end of speech over.
+func (g *jarvisGreeter) fresh() bool {
+	if g == nil || !g.greeted || greetClock().Before(g.blankUntil) {
+		return false
+	}
+	g.greeted = false
+	return true
 }
 
 // dbfs is a level as dB under full scale; silence is -100.
