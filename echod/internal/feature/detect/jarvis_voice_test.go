@@ -5,11 +5,13 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/jarvis/voiceid"
 )
 
@@ -76,6 +78,45 @@ func TestJarvisVoicesOnClips(t *testing.T) {
 		}
 		if g, ok := p.Who(s); ok {
 			t.Logf("WHO\t%s\t%s\t%.2f", filepath.Base(f), g.Name, g.Over)
+		}
+	}
+}
+
+// "Hey Jarvis" said on its own by a voice it knows stays a wake when its turn ends with nothing asked:
+// it is the word as this room says it. A voice it does not know is saved as the turn says, as before.
+func TestAKnownVoiceStaysAWake(t *testing.T) {
+	for _, tc := range []struct {
+		bias float64
+		want string
+	}{{5, "wake"}, {-3, "noise"}} {
+		wasVoices := voices
+		voices = func() *voiceid.Profiles {
+			none := make([]float64, voiceid.Features)
+			return &voiceid.Profiles{Version: voiceid.FeatureVersion,
+				People: []voiceid.Person{{Name: "one", Bias: tc.bias, Weights: none}}}
+		}
+		t.Cleanup(func() { voices = wasVoices })
+
+		c, saved := testClips(t, true)
+		for range 200 {
+			c.frame(make([]int16, 320))
+		}
+		c.scored(0, 1, 0.7)
+		cl := c.pending[0]
+		// The voice is worked out off the audio path, well before a turn can end.
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+			known.Lock()
+			in := slices.Contains(known.clips, cl)
+			known.Unlock()
+			if in {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		c.mistaken(voice.Mistake{Slot: 0, Heard: "Das war's für heute."})
+		c.settle()
+		if len(*saved) != 1 || (*saved)[0].kind != tc.want {
+			t.Fatalf("bias %v: want one %s, saved %+v", tc.bias, tc.want, *saved)
 		}
 	}
 }

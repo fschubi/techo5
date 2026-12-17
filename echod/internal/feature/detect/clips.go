@@ -510,7 +510,7 @@ func (c *clips) scored(slot int, peak, cutoff float64) {
 	}
 	cl := &clip{kind: "wake", at: c.now(), slot: slot, model: model, peak: peak, cutoff: cutoff, pcm: c.snapshot()}
 	c.pending = append(c.pending, cl)
-	jarvisWho(slot, cl.pcm) // echo-jarvis-os: whose voice it was, to the log (jarvis_voice.go)
+	jarvisWho(slot, cl) // echo-jarvis-os: whose voice it was (jarvis_voice.go)
 	c.after(mistakeWithin, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -547,7 +547,10 @@ func (c *clips) mistaken(m voice.Mistake) {
 		kind = "noise"
 	}
 	since := m.Opened.Add(-time.Second)
-	c.take(func(p *clip) bool { return p.slot == m.Slot && !p.at.Before(since) }, kind)
+	c.take(func(p *clip) bool {
+		// echo-jarvis-os: a wake in a known voice stays a wake (jarvis_voice.go).
+		return p.slot == m.Slot && !p.at.Before(since) && !jarvisKnownVoice(p)
+	}, kind)
 }
 
 // nearMiss is a word that peaked and fell short, NearMissSettle after its peak. The floor is the

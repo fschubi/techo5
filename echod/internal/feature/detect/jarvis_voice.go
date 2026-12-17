@@ -1,7 +1,9 @@
 package detect
 
-// echo-jarvis-os: who said the wake word. For now it is only written to the log, to be held against
-// who it really was; nothing acts on it. It hears what the wake clips hear (clips.go), so it is off
+// echo-jarvis-os: who said the wake word. It is written to the log, to be held against who it really
+// was, and it keeps a wake in a known voice out of mistake/ and noise/: "Hey Jarvis" said on its own,
+// with nothing after it, is the word as this room says it, not one the model has to learn to leave
+// alone. What the device does with the turn is not changed. It hears what the wake clips hear (clips.go), so it is off
 // with Keep wake clips off, and silent during a call or a talk. Off without a file of voices learnt.
 
 import (
@@ -9,6 +11,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"math"
+	"slices"
 	"sync"
 	"time"
 
@@ -36,8 +39,39 @@ var voices = sync.OnceValue(func() *voiceid.Profiles {
 	return p
 })
 
-// jarvisWho works out whose voice a wake was, off the audio path. pcm is only read.
-func jarvisWho(slot int, pcm []int16) {
+// known are the newest wake clips said in a known voice. A turn calls its wake a mistake seconds
+// after it, long after the voice is worked out; a handful is room enough.
+var known struct {
+	sync.Mutex
+	clips []*clip
+}
+
+const knownKept = 8
+
+// jarvisKnownVoice is whether cl was said in a voice of the ones learnt. A clip kept for it is logged,
+// so the log tells it from a wake that was let through.
+func jarvisKnownVoice(cl *clip) bool {
+	known.Lock()
+	defer known.Unlock()
+	if !slices.Contains(known.clips, cl) {
+		return false
+	}
+	slog.Info("wake voice: a known voice, kept as a wake", "slot", cl.slot+1)
+	return true
+}
+
+func rememberKnown(cl *clip) {
+	known.Lock()
+	defer known.Unlock()
+	known.clips = append(known.clips, cl)
+	if len(known.clips) > knownKept {
+		known.clips = slices.Delete(known.clips, 0, len(known.clips)-knownKept)
+	}
+}
+
+// jarvisWho works out whose voice a wake was, off the audio path. The clip's pcm is only read.
+func jarvisWho(slot int, cl *clip) {
+	pcm := cl.pcm
 	safe.Go("wake voice", func() {
 		p := voices()
 		if p == nil {
@@ -52,6 +86,8 @@ func jarvisWho(slot int, pcm []int16) {
 		name := g.Name
 		if name == "" {
 			name = "unknown"
+		} else {
+			rememberKnown(cl)
 		}
 		args := []any{"slot", slot + 1, "name", name, "took_ms", time.Since(start).Milliseconds()}
 		for i, w := range p.People {
