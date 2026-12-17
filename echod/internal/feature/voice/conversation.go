@@ -2914,6 +2914,7 @@ func (c *conversation) pumpAudioChime(ctx context.Context, be backend, slot int,
 		}
 		ep.Hold(true)
 	}
+	jg := c.jarvisGreeter(slot, followUp, deafUntil) // echo-jarvis-os: "Ja, <Name>?" (jarvis_greet.go)
 	var said saidCheck
 	heardOut := func() {
 		watching = false
@@ -3121,6 +3122,7 @@ func (c *conversation) pumpAudioChime(ctx context.Context, be backend, slot int,
 				default:
 				}
 			}
+			frame = jg.frame(frame) // echo-jarvis-os
 
 			if !sounding.IsZero() {
 				if clock().Before(sounding) {
