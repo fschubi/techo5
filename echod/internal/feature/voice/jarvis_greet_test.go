@@ -1,8 +1,14 @@
 package voice
 
 import (
+	"context"
+	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 )
@@ -14,6 +20,7 @@ type greetRig struct {
 	now    time.Time
 	g      *jarvisGreeter
 	played []speaker.Note
+	fresh  int
 }
 
 func newGreetRig(t *testing.T, recording bool) *greetRig {
@@ -32,7 +39,7 @@ func newGreetRig(t *testing.T, recording bool) *greetRig {
 	return r
 }
 
-// run feeds ms of frames at level, and returns how many of them went out silent.
+// run feeds ms of frames at level, and returns how many of them were held back.
 func (r *greetRig) run(ms int, level int16) (silent int) {
 	for range ms / 20 {
 		f := make([]int16, greetWindow)
@@ -43,8 +50,10 @@ func (r *greetRig) run(ms int, level int16) (silent int) {
 			}
 		}
 		out := r.g.frame(f)
-		if out[0] == 0 && level != 0 {
+		if out == nil {
 			silent++
+		} else if r.g.fresh() {
+			r.fresh++
 		}
 		r.now = r.now.Add(20 * time.Millisecond)
 	}
@@ -66,12 +75,12 @@ func TestAQuietRoomIsAnsweredByName(t *testing.T) {
 	if silent := r.run(980, 3000); silent != 49 {
 		t.Fatalf("%d of 49 frames silent while the name sounds", silent)
 	}
-	if silent := r.run(200, 3000); silent != 0 {
-		t.Fatalf("%d frames silent after the name", silent)
+	if silent := r.run(200, 3000); silent != 0 || r.fresh != 1 {
+		t.Fatalf("%d frames held back after the name, fresh %d times", silent, r.fresh)
 	}
 	r.run(2000, 50)
-	if len(r.played) != 1 {
-		t.Fatalf("said the name again: %d", len(r.played))
+	if len(r.played) != 1 || r.fresh != 1 {
+		t.Fatalf("said the name again: %d, fresh %d", len(r.played), r.fresh)
 	}
 }
 
@@ -80,7 +89,7 @@ func TestTalkingOnGetsTheSoundAlone(t *testing.T) {
 	r := newGreetRig(t, true)
 	JarvisNamed(0, "one", dbfs(10000))
 	r.run(500, 3000)
-	if silent := r.run(1000, 8000); silent != 0 || len(r.played) != 0 {
+	if silent := r.run(1000, 8000); silent != 0 || len(r.played) != 0 || r.fresh != 0 {
 		t.Fatalf("played %d, %d frames silent", len(r.played), silent)
 	}
 }
@@ -119,7 +128,84 @@ func TestAFollowUpIsNotGreeted(t *testing.T) {
 	}
 	f := []int16{1, 2}
 	var g *jarvisGreeter
-	if out := g.frame(f); &out[0] != &f[0] {
+	if out := g.frame(f); &out[0] != &f[0] || g.fresh() {
 		t.Fatal("a nil greeter changed the frame")
+	}
+}
+
+// greetTurn runs a whole turn, with a wake sound and the canceller, through pump: frames of 100 ms, a
+// known voice whose name has a recording, and a clock that moves 100 ms with every frame sent.
+func greetTurn(t *testing.T, frames ...[]int16) (played int, ended bool) {
+	t.Helper()
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	_ = config.Set().Wake(0).Tone(config.ToneHA)
+	_ = config.Set().Microphone().Cancel(true)
+	var sent atomic.Int64
+	base := time.Unix(1000, 0)
+	at := func() time.Time { return base.Add(time.Duration(sent.Load()) * 100 * time.Millisecond) }
+	wasClock, wasGreet, wasPlay, wasNote, wasAfter := clock, greetClock, greetPlay, greetNote, greetAfter
+	clock, greetClock = at, at
+	var plays atomic.Int32
+	greetPlay = func(speaker.Note) { plays.Add(1) }
+	greetNote = func(string) (speaker.Note, bool) { return speaker.Note{Ms: 900}, true }
+	greetAfter = func() time.Duration { return 200 * time.Millisecond }
+	t.Cleanup(func() {
+		JarvisNamed(-1, "", 0)
+		clock, greetClock, greetPlay, greetNote, greetAfter = wasClock, wasGreet, wasPlay, wasNote, wasAfter
+	})
+	JarvisNamed(0, "one", dbfs(5000))
+
+	c := &conversation{source: mic.New(), out: make(chan func() error, 1024), events: make(chan event, 64)}
+	ch := make(chan []int16)
+	go func() {
+		for _, f := range frames {
+			ch <- f
+			sent.Add(1)
+		}
+		close(ch)
+	}()
+	c.pump(context.Background(), &sink{}, 0, false, false, holdsForTone(0, false), "turn", -1, 0, nil, ch)
+	for len(c.out) > 0 {
+		_ = (<-c.out)()
+	}
+	for len(c.events) > 0 {
+		if (<-c.events).kind == evSpokeEnd {
+			ended = true
+		}
+	}
+	return int(plays.Load()), ended
+}
+
+// "Hey Jarvis", a pause for the name, the name, a pause, the request: the turn ends on the quiet after
+// the request, not in the pauses around the name (seen live: it ended while the name was said).
+func TestARequestAfterTheNameIsHeard(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	_ = config.Set().Wake(0).Tone(config.ToneHA)
+	_ = config.Set().Microphone().Cancel(true)
+	sound := int(toneEnds(0, false)/(100*time.Millisecond)) + 1
+
+	var frames [][]int16
+	frames = append(frames, voiceAt(1, 1500), voiceAt(1, 1500)) // the end of the wake word
+	for len(frames) < sound+3+11+5 {                            // the sound, the quiet, the name, a pause
+		frames = append(frames, voiceAt(1, 20))
+	}
+	played, ended := greetTurn(t, frames...)
+	if played != 1 {
+		t.Fatalf("the name was said %d times", played)
+	}
+	if ended {
+		t.Fatal("the turn ended before the request, in the pauses around the name")
+	}
+	for range 15 {
+		frames = append(frames, voiceAt(1, 1500))
+	}
+	if _, ended := greetTurn(t, frames...); ended {
+		t.Fatal("the turn ended while the request was being said")
+	}
+	for range 10 {
+		frames = append(frames, voiceAt(1, 20))
+	}
+	if _, ended := greetTurn(t, frames...); !ended {
+		t.Fatal("the quiet after the request did not end the turn")
 	}
 }

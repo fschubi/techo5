@@ -3122,7 +3122,13 @@ func (c *conversation) pumpAudioChime(ctx context.Context, be backend, slot int,
 				default:
 				}
 			}
-			frame = jg.frame(frame) // echo-jarvis-os
+			// echo-jarvis-os: nothing while the name is said, and a fresh end of speech after it.
+			if frame = jg.frame(frame); frame == nil {
+				continue
+			}
+			if jg.fresh() {
+				ep, said, watching = endpoint.New(endpointSettings()), saidCheck{}, false
+			}
 
 			if !sounding.IsZero() {
 				if clock().Before(sounding) {
