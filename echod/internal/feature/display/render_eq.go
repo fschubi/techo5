@@ -139,8 +139,8 @@ func (r *renderer) turnVisual(s scene) {
 		drawVU(r.dst, band, s.eq, ground)
 	case "orb":
 		drawOrb(r.dst, band, s.eq, s.eq.phase, s.now)
-	case turnStyleJarvis: // echo-jarvis-os: jarvis_turn.go
-		drawJarvis(r.dst, band, s.eq, s.eq.phase, s.failed != "", s.now)
+	case turnStyleJarvis: // echo-jarvis-os: jarvis_turn_name.go
+		r.jarvisTurn(s, band)
 	default:
 		drawHAL(r.dst, band, s.eq, s.eq.phase, s.now)
 	}

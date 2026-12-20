@@ -209,3 +209,16 @@ func TestARequestAfterTheNameIsHeard(t *testing.T) {
 		t.Fatal("the quiet after the request did not end the turn")
 	}
 }
+
+// The turn's name is the voice's once it is known, and a new turn starts without one.
+func TestTheTurnNameIsTheVoices(t *testing.T) {
+	setTurnName("Melli")
+	c := &conversation{}
+	if g := c.jarvisGreeter(0, true, time.Now()); g != nil || JarvisTurnName() != "Melli" {
+		t.Fatalf("a follow-up: greeter %v, name %q", g, JarvisTurnName())
+	}
+	c.jarvisGreeter(0, false, time.Time{})
+	if JarvisTurnName() != "" {
+		t.Fatalf("a new turn kept %q", JarvisTurnName())
+	}
+}
