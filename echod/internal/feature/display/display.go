@@ -4120,7 +4120,7 @@ func (d *Display) frame() (next time.Duration) {
 		if every, ok := turnPackEvery(s.eq.style); ok {
 			return turnPace(every, time.Since(began)) // an add-on's look, as fast as its frames play
 		}
-		if s.eq.wave || s.eq.style == "orb" || s.eq.style == "face" {
+		if s.eq.wave || s.eq.style == "orb" || s.eq.style == "face" || s.eq.style == turnStyleJarvis { // echo-jarvis-os: Jarvis turns
 			return waveFrame // ten a second: the orb and the face are soft and need no more
 		}
 		return eqFrame // the bars are moving

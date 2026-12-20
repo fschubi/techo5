@@ -39,6 +39,7 @@ var turnStyles = offered([]turnStyle{
 	{"Cue light", "cue"},
 	{"Cue and captions", "captions"},
 	{"Rainbow", "rainbow"},
+	{"Jarvis", turnStyleJarvis}, // echo-jarvis-os: jarvis_turn.go
 })
 
 // offered is styles without those this screen does not offer.

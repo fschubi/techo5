@@ -1057,7 +1057,7 @@ func (r *renderer) draw(s scene) {
 		switch {
 		case s.eq.wave:
 			r.wave(s)
-		case s.eq.style == "vu" || s.eq.style == "orb" || s.eq.style == "hal":
+		case s.eq.style == "vu" || s.eq.style == "orb" || s.eq.style == "hal" || s.eq.style == turnStyleJarvis: // echo-jarvis-os: Jarvis
 			r.turnVisual(s)
 		case s.eq.style == "face":
 			r.faceTurn(s)
