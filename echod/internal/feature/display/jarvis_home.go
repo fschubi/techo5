@@ -38,7 +38,8 @@ var jarvisValue = func(entity, attribute string) (string, bool) {
 
 // jarvisReadingOf reads a tile's entity as Home Assistant last sent it. A value Home Assistant does
 // not have is "–". A number is written with one decimal, with a comma in German; a state that is
-// already text with its unit (a template sensor's "6,4 °C") is taken as it is.
+// already text with its unit (a template sensor's "6,4 °C") is taken as it is. A temperature is
+// written with the degree sign alone, close up ("6,4°"), so the figures can be larger.
 func jarvisReadingOf(t config.JarvisTile, value func(entity, attribute string) (string, bool), lang string) jarvisReading {
 	state, _ := value(t.Entity, "")
 	unit, _ := value(t.Entity, "unit_of_measurement")
@@ -71,7 +72,7 @@ func jarvisReadingOf(t config.JarvisTile, value func(entity, attribute string) (
 			v += " " + unit
 		}
 	}
-	return jarvisReading{name, v, icon}
+	return jarvisReading{name, jarvisDegrees(v), icon}
 }
 
 // jarvisCyan is the HUD's cyan, for the lines and icons; the tiles are the theme's ground tinted with it.
@@ -164,16 +165,28 @@ func (r *renderer) jarvisTileAt(b image.Rectangle, rd jarvisReading, nameF, valu
 	}
 	vw, vh := r.width(vf, rd.value), capHeight(vf)
 	below := nameBase + r.s(10)
-	vb := below + (b.Max.Y-pad-below+vh)/2
+	// Centered with its comma's tail, so the tail keeps clear of the tile's foot.
+	desc := vf.Metrics().Descent.Ceil() / 2
+	vb := below + (b.Max.Y-pad-below+vh-desc)/2
 	r.text(vf, rd.value, b.Min.X+(b.Dx()-vw)/2, vb, ink)
+}
+
+// jarvisDegrees writes a temperature's unit as the degree sign alone: "6,4 °C" is "6,4°".
+func jarvisDegrees(v string) string {
+	for _, u := range []string{" °C", " °F", "°C", "°F"} {
+		if rest, ok := strings.CutSuffix(v, u); ok {
+			return rest + "°"
+		}
+	}
+	return v
 }
 
 // jarvisTilePad is the room inside a tile's edge, in the Show 5's pixels.
 const jarvisTilePad = 18
 
-// jarvisValueRef is the widest value a tile is sized for: every tile's value is drawn in the face that
+// jarvisValueRef is the widest value a tile is sized for (a temperature, unit shortened): every tile's value is drawn in the face that
 // fills a tile across with it, so they are all one size and the usual readings are as large as can be.
-const jarvisValueRef = "99,99 °C"
+const jarvisValueRef = "99,9°"
 
 // jarvisValueFace is the face the values are drawn in, for tiles of b's size under names in nameF: as
 // wide as the tile has room for jarvisValueRef, and no taller than the room under the name.
@@ -183,7 +196,7 @@ func (r *renderer) jarvisValueFace(b image.Rectangle, nameF font.Face) font.Face
 	f := r.pxFace(true, r.s(ref))
 	px := float64(r.s(ref))
 	across := float64(b.Dx()-2*pad) / float64(r.width(f, jarvisValueRef))
-	high := float64(b.Dy()-3*pad-capHeight(nameF)-r.s(10)) * 0.92 / float64(capHeight(f))
+	high := float64(b.Dy()-3*pad-capHeight(nameF)-r.s(10)) * 0.84 / float64(capHeight(f))
 	return r.pxFace(true, int(px*min(across, high)))
 }
 

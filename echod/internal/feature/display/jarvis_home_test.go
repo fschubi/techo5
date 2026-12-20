@@ -36,9 +36,9 @@ func TestAJarvisTileReadsItsEntity(t *testing.T) {
 		lang              string
 		name, value, icon string
 	}{
-		{config.JarvisTile{Entity: "sensor.wz", Name: "Wohnzimmer"}, "de", "Wohnzimmer", "22,7 °C", "mdi:thermometer"},
-		{config.JarvisTile{Entity: "sensor.wz", Name: ""}, "en", "WZ Sensor", "22.7 °C", "mdi:thermometer"},
-		{config.JarvisTile{Entity: "sensor.out", Name: "Außen"}, "de", "Außen", "6,4 °C", "mdi:thermometer"},
+		{config.JarvisTile{Entity: "sensor.wz", Name: "Wohnzimmer"}, "de", "Wohnzimmer", "22,7°", "mdi:thermometer"},
+		{config.JarvisTile{Entity: "sensor.wz", Name: ""}, "en", "WZ Sensor", "22.7°", "mdi:thermometer"},
+		{config.JarvisTile{Entity: "sensor.out", Name: "Außen"}, "de", "Außen", "6,4°", "mdi:thermometer"},
 		{config.JarvisTile{Entity: "sensor.gone", Name: "Weg"}, "de", "Weg", "–", "mdi:thermometer"},
 		{config.JarvisTile{Entity: "sensor.never", Name: ""}, "de", "sensor.never", "–", "mdi:thermometer"},
 		{config.JarvisTile{Entity: "sensor.hum", Name: "Luft"}, "de", "Luft", "48,0 %", "mdi:gauge"},
