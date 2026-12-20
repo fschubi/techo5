@@ -267,6 +267,7 @@ type Feature struct {
 	slideshowEveryNum   *esphome.Number
 	slideshowFolderTxt  *esphome.TextSensor
 	slideshowSourceTxt  *esphome.Text
+	jarvisTiles         jarvisTileTexts // echo-jarvis-os: jarvis_tiles.go
 	slideshowSourcesTxt *esphome.Text
 	slideshowExcludeTxt *esphome.Text
 	slideshowScanTxt    *esphome.TextSensor
@@ -390,6 +391,9 @@ func Get() *Feature {
 		shared.buildSlideshowSelect()
 		shared.buildRadioSensors()
 		shared.buildNowPlayingSensors()
+		if hasScreen {
+			shared.buildJarvisTiles() // echo-jarvis-os: jarvis_tiles.go
+		}
 		hastate.Get().Changed.Listen(shared.stateChanged)
 		hastate.Get().Changed.Listen(shared.stationStarted)
 		hastate.Get().Changed.Listen(shared.todoChanged)
@@ -578,6 +582,7 @@ func (f *Feature) Restore(c config.Config) {
 		f.slideshowEveryNum.Set(float32(slideshowInterval(c.Home.Slideshow) / time.Second))
 		f.slideshowFolderTxt.Set(slideshowFolderName(c.Home.Slideshow.Source))
 		f.slideshowSourceTxt.Set(haTextLimit(c.Home.Slideshow.Source))
+		f.restoreJarvisTiles(c.Home) // echo-jarvis-os: jarvis_tiles.go
 		f.slideshowSourcesTxt.Set(haTextTruncate(FormatSlideshowSources(c.Home.Slideshow.Sources)))
 		f.slideshowExcludeTxt.Set(haTextTruncate(FormatSlideshowExcludes(c.Home.Slideshow.Exclude)))
 		f.slideshowScanTxt.Set(formatSlideshowScan(f.SlideshowScan()))
@@ -627,6 +632,7 @@ func (f *Feature) want(h config.Home) {
 		for _, l := range config.Get().Todo.Lists {
 			keys = append(keys, hastate.Key{Entity: l})
 		}
+		keys = append(keys, jarvisTileKeys(h)...) // echo-jarvis-os: the Jarvis Home tiles (jarvis_tiles.go)
 	}
 	// The sunrise and sunset sensors, whose times the Sun clock, the night sky and the weather art take
 	// (sun.go): a screen redraws when they change.

@@ -1,0 +1,154 @@
+//go:build !dot && !spot
+
+package display
+
+// echo-jarvis-os: the home screen "Jarvis Home" (PLAN.md, Phase 9). The top half is the time, large,
+// with the date under it; the bottom half is two or three tiles of the same size, one Home Assistant
+// entity each, its name, value and unit large enough to read across the room. A tile whose entity has
+// no value says "–" rather than going away, so the page keeps its shape.
+//
+// Which entities: the tiles set from Home Assistant (config.Home.JarvisTiles, home/jarvis_tiles.go).
+// With none set the page is the time and the date alone.
+
+import (
+	"image"
+	"image/color"
+	"strconv"
+	"strings"
+
+	"golang.org/x/image/font"
+
+	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/hastate"
+)
+
+// jarvisReading is what a tile shows: its name, its value with the unit, and its icon.
+type jarvisReading struct{ name, value, icon string }
+
+// jarvisValue is a value Home Assistant last sent: an entity's state (attribute empty) or attribute.
+// Tests put their own in its place.
+var jarvisValue = func(entity, attribute string) (string, bool) {
+	t := hastate.Get()
+	if attribute == "" {
+		v := t.State(entity)
+		return v, v != ""
+	}
+	return t.Value(entity, attribute)
+}
+
+// jarvisReadingOf reads a tile's entity as Home Assistant last sent it. A value Home Assistant does
+// not have is "–". A number is written with one decimal, with a comma in German; a state that is
+// already text with its unit (a template sensor's "6,4 °C") is taken as it is.
+func jarvisReadingOf(t config.JarvisTile, value func(entity, attribute string) (string, bool), lang string) jarvisReading {
+	state, _ := value(t.Entity, "")
+	unit, _ := value(t.Entity, "unit_of_measurement")
+	icon, _ := value(t.Entity, "icon")
+	class, _ := value(t.Entity, "device_class")
+	name := t.Name
+	if name == "" {
+		name, _ = value(t.Entity, "friendly_name")
+	}
+	if name == "" {
+		name = t.Entity
+	}
+	if icon == "" {
+		icon = "mdi:thermometer"
+		if class != "" && class != "temperature" {
+			icon = "mdi:gauge"
+		}
+	}
+	v := strings.TrimSpace(state)
+	switch strings.ToLower(v) {
+	case "", "unknown", "unavailable", "none":
+		return jarvisReading{name, "–", icon}
+	}
+	if f, err := strconv.ParseFloat(v, 64); err == nil {
+		v = strconv.FormatFloat(f, 'f', 1, 64)
+		if lang == "de" {
+			v = strings.Replace(v, ".", ",", 1)
+		}
+		if unit != "" {
+			v += " " + unit
+		}
+	}
+	return jarvisReading{name, v, icon}
+}
+
+// jarvisCyan is the HUD's cyan, for the lines and icons; the tiles are the theme's ground tinted with it.
+var jarvisCyan = color.RGBA{0x3c, 0xd2, 0xff, 0xff}
+
+func jarvisTileFill() color.RGBA { return lerp(walnut, jarvisCyan, 0.10) }
+func jarvisTileEdge() color.RGBA { return lerp(walnut, jarvisCyan, 0.40) }
+
+// jarvisHomeStyle draws the page in box: the time and date in the top half, the tiles in the bottom.
+func (r *renderer) jarvisHomeStyle(s scene, box image.Rectangle) {
+	top := box.Min.Y - r.s(40) // no weather corner: the top is the time's
+	split := top + (box.Max.Y-top)*52/100
+
+	// The time, as large as the top half allows under its date.
+	hm, ampm := clockHM(s.now), clockSuffix(s.now)
+	dateF := r.styleFace(false, 34)
+	room := image.Rect(box.Min.X, top, box.Max.X, split-r.s(70))
+	const ref = 400
+	f := r.styleFace(true, ref)
+	scale := min(float64(room.Dx())*0.8/float64(r.width(f, "88:88")), float64(room.Dy())*0.92/float64(capHeight(f)))
+	f = r.styleFace(true, int(ref*scale))
+	w, h := r.width(f, hm), capHeight(f)
+	aw := 0
+	if ampm != "" {
+		aw = r.width(r.ampm, ampm) + r.s(14)
+	}
+	x := box.Min.X + (box.Dx()-w-aw)/2
+	base := room.Min.Y + (room.Dy()+h)/2
+	r.text(f, hm, x, base, cream)
+	if ampm != "" {
+		r.text(r.ampm, ampm, x+w+r.s(14), base-h+capHeight(r.ampm), r.ampmInk())
+	}
+	r.setDateAt(image.Rect(x, base-h, x+w+aw, base))
+	r.styleDateIn(dateF, s, box.Min.X+box.Dx()/2, base+r.s(54), 0, box.Dx())
+
+	// A thin HUD line across between the halves.
+	lineY := split - r.s(6)
+	r.roundRect(image.Rect(box.Min.X+box.Dx()/6, lineY, box.Max.X-box.Dx()/6, lineY+max(r.s(2), 2)), 0, jarvisTileEdge())
+
+	// The tiles, side by side, all the same width.
+	shown := config.Get().Home.JarvisTilesShown()
+	n := len(shown)
+	if n == 0 {
+		return
+	}
+	gap := r.s(24)
+	tiles := image.Rect(box.Min.X, split+r.s(14), box.Max.X, box.Max.Y)
+	tw := (tiles.Dx() - gap*(n-1)) / n
+	nameF, valueF := r.styleFace(false, 30), r.styleFace(true, 76)
+	for i, tile := range shown {
+		b := image.Rect(tiles.Min.X+i*(tw+gap), tiles.Min.Y, tiles.Min.X+i*(tw+gap)+tw, tiles.Max.Y)
+		r.jarvisTileAt(b, jarvisReadingOf(tile, jarvisValue, screenLang()), nameF, valueF)
+	}
+}
+
+// jarvisTileAt draws one tile in b: a see-through card with a cyan edge, the icon and the name along
+// its top, the value large under them.
+func (r *renderer) jarvisTileAt(b image.Rectangle, rd jarvisReading, nameF, valueF font.Face) {
+	k := r.s(18)
+	edge := max(r.s(2), 2)
+	r.roundRect(b, k, jarvisTileEdge())
+	r.roundRect(b.Inset(edge), max(k-edge, 0), jarvisTileFill())
+
+	pad := r.s(22)
+	icon := 34
+	nameBase := b.Min.Y + pad + capHeight(nameF)
+	r.mdiAt(rd.icon, b.Min.X+pad+r.s(icon)/2, nameBase-capHeight(nameF)/2, icon, jarvisCyan)
+	nx := b.Min.X + pad + r.s(icon) + r.s(12)
+	r.text(nameF, r.clipTo(nameF, rd.name, b.Max.X-pad-nx), nx, nameBase, dim)
+
+	// The value fills what is left, centered, made smaller only when it would not fit across.
+	vf := valueF
+	if w := r.width(vf, rd.value); w > b.Dx()-2*pad {
+		vf = r.pxFace(true, capHeight(valueF)*10/7*(b.Dx()-2*pad)/w)
+	}
+	vw, vh := r.width(vf, rd.value), capHeight(vf)
+	below := nameBase + r.s(10)
+	vb := below + (b.Max.Y-pad-below+vh)/2
+	r.text(vf, rd.value, b.Min.X+(b.Dx()-vw)/2, vb, cream)
+}

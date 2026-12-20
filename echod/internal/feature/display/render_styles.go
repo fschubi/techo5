@@ -159,6 +159,9 @@ func (r *renderer) styledClock(s scene, style string) {
 	case styleWeather:
 		r.weatherStyle(s, box)
 		corner = false
+	case styleJarvisHome: // echo-jarvis-os: jarvis_home.go
+		r.jarvisHomeStyle(s, box)
+		corner = false
 	}
 	if glance {
 		r.glanceStrip(s.glance, s.callButton, s.strip)
@@ -786,7 +789,8 @@ func dashWhen(e hass.Event, now time.Time) (day, hhm string) {
 // Dashboard, the Agenda and World are pages of their own rather than a clock, and keep the whole
 // screen.
 func cornerStyle(style string) bool {
-	return style != styleDashboard && style != styleAgenda && style != styleWorld && style != styleWeather && !isAddonFace(style)
+	return style != styleDashboard && style != styleAgenda && style != styleWorld && style != styleWeather && !isAddonFace(style) &&
+		style != styleJarvisHome // echo-jarvis-os: a page of its own
 }
 
 // cornerPct is the share of the width a style gets in a corner, the most of it the date may take.

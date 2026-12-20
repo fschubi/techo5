@@ -91,6 +91,8 @@ type Home struct {
 	// Glance are Home Assistant entities shown as chips along the foot of the clock page, each only
 	// while it has something to say (feature/home/glance.go), in the order given.
 	Glance []string `json:"glance,omitempty"`
+	// echo-jarvis-os: JarvisTiles are the tiles of the Jarvis Home page (jarvis_home.go).
+	JarvisTiles []JarvisTile `json:"jarvis_tiles,omitempty"`
 
 	// Slideshow is the idle photo slideshow's source and display mode.
 	Slideshow Slideshow `json:"slideshow"`

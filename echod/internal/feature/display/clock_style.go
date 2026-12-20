@@ -68,6 +68,7 @@ var clockStyles = []clockStyleChoice{
 	{"Stack", styleStack},
 	{"Overlap", styleOverlap},
 	{"Weather", styleWeather},
+	{"Jarvis Home", styleJarvisHome}, // echo-jarvis-os: jarvis_home.go
 }
 
 // clockStyleList is every Clock style choice now: the built-in styles, then installed add-ons
