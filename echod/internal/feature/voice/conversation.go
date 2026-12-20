@@ -833,6 +833,9 @@ func (c *conversation) turnEvent(e event) {
 			c.think()
 		}
 
+	case evJarvisQuiet: // echo-jarvis-os: jarvis_gate.go
+		c.jarvisQuiet(e)
+
 	case evLookHere:
 		if c.phase != phaseIdle {
 			c.lookHere = true
@@ -2915,6 +2918,7 @@ func (c *conversation) pumpAudioChime(ctx context.Context, be backend, slot int,
 		ep.Hold(true)
 	}
 	jg := c.jarvisGreeter(slot, followUp, deafUntil) // echo-jarvis-os: "Ja, <Name>?" (jarvis_greet.go)
+	jgate := jarvisGateFor(slot, jg)                 // echo-jarvis-os: nothing sent until somebody talks (jarvis_gate.go)
 	var said saidCheck
 	heardOut := func() {
 		watching = false
@@ -3129,6 +3133,15 @@ func (c *conversation) pumpAudioChime(ctx context.Context, be backend, slot int,
 			if jg.fresh() {
 				ep, said, watching = endpoint.New(endpointSettings()), saidCheck{}, false
 			}
+			// echo-jarvis-os: held back until somebody talks; nobody for a while ends the turn.
+			gated, quiet := jgate.frame(frame)
+			if quiet {
+				c.post(event{kind: evJarvisQuiet, text: id})
+			}
+			if gated == nil {
+				continue
+			}
+			frame = gated
 
 			if !sounding.IsZero() {
 				if clock().Before(sounding) {
