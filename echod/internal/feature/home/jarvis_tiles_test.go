@@ -39,15 +39,16 @@ func TestJarvisTilesAreSetOneTextAtATime(t *testing.T) {
 	t.Cleanup(config.UseWithRestore(filepath.Join(t.TempDir(), "state.json")))
 	f := &Feature{poke: make(chan struct{}, 1)}
 	f.buildJarvisTiles()
-	if n := len(f.jarvisTileEntities()); n != 2*config.JarvisTileMax {
+	if n := len(f.jarvisTileEntities()); n != 3*config.JarvisTileMax {
 		t.Fatalf("%d texts", n)
 	}
-	f.setJarvisTile(1, ptr("sensor.wz"), nil)
-	f.setJarvisTile(1, nil, ptr(" Wohnzimmer "))
-	f.setJarvisTile(0, ptr("sensor.echo_aussen"), nil)
-	f.setJarvisTile(2, ptr("not an entity"), nil)
+	f.setJarvisTile(1, ptr("sensor.wz"), nil, nil)
+	f.setJarvisTile(1, nil, ptr(" Wohnzimmer "), nil)
+	f.setJarvisTile(0, ptr("sensor.echo_aussen"), nil, ptr("Green"))
+	f.setJarvisTile(0, nil, nil, ptr("Purple"))
+	f.setJarvisTile(2, ptr("not an entity"), nil, nil)
 	h := config.Get().Home
-	want := []config.JarvisTile{{Entity: "sensor.echo_aussen"}, {Entity: "sensor.wz", Name: "Wohnzimmer"}}
+	want := []config.JarvisTile{{Entity: "sensor.echo_aussen", Color: "green"}, {Entity: "sensor.wz", Name: "Wohnzimmer"}}
 	if len(h.JarvisTiles) != 2 || h.JarvisTiles[0] != want[0] || h.JarvisTiles[1] != want[1] {
 		t.Fatalf("tiles = %+v", h.JarvisTiles)
 	}
@@ -55,11 +56,11 @@ func TestJarvisTilesAreSetOneTextAtATime(t *testing.T) {
 		t.Errorf("%d keys followed", len(keys))
 	}
 	// Emptying the first keeps the second in its place; emptying the second too leaves none.
-	f.setJarvisTile(0, ptr(""), nil)
+	f.setJarvisTile(0, ptr(""), nil, ptr("White"))
 	if h := config.Get().Home; len(h.JarvisTilesShown()) != 1 || h.JarvisTileAt(1).Entity != "sensor.wz" {
 		t.Fatalf("tiles = %+v", h.JarvisTiles)
 	}
-	f.setJarvisTile(1, ptr(""), ptr(""))
+	f.setJarvisTile(1, ptr(""), ptr(""), nil)
 	if h := config.Get().Home; len(h.JarvisTiles) != 0 {
 		t.Fatalf("tiles = %+v", h.JarvisTiles)
 	}

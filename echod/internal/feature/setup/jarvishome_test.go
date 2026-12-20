@@ -21,11 +21,11 @@ func TestTheJarvisHomeTilesAreSetOnThePage(t *testing.T) {
 		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 		return saveJarvisHome(r)
 	}
-	if p := post(url.Values{"entity1": {" Sensor.Echo_Aussen "}, "name1": {" Außen "}, "entity3": {"sensor.wz"}, "name3": {"Wohnzimmer"}}); p != "" {
+	if p := post(url.Values{"entity1": {" Sensor.Echo_Aussen "}, "name1": {" Außen "}, "color1": {"green"}, "entity3": {"sensor.wz"}, "name3": {"Wohnzimmer"}}); p != "" {
 		t.Fatal(p)
 	}
 	h := config.Get().Home
-	if h.JarvisTileAt(0) != (config.JarvisTile{Entity: "sensor.echo_aussen", Name: "Außen"}) ||
+	if h.JarvisTileAt(0) != (config.JarvisTile{Entity: "sensor.echo_aussen", Name: "Außen", Color: "green"}) ||
 		h.JarvisTileAt(1) != (config.JarvisTile{}) || h.JarvisTileAt(2).Entity != "sensor.wz" {
 		t.Fatalf("tiles = %+v", h.JarvisTiles)
 	}
@@ -39,7 +39,7 @@ func TestTheJarvisHomeTilesAreSetOnThePage(t *testing.T) {
 	w := httptest.NewRecorder()
 	jarvisHomeSection(w, "tok")
 	b.WriteString(w.Body.String())
-	for _, want := range []string{`id="sec-jarvishome"`, `value="sensor.echo_aussen"`, `value="Außen"`, `name="entity3"`} {
+	for _, want := range []string{`id="sec-jarvishome"`, `value="sensor.echo_aussen"`, `value="Außen"`, `name="entity3"`, `<option value="green" selected>Grün</option>`} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("the section has no %s", want)
 		}

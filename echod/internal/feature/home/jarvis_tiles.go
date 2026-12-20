@@ -22,6 +22,31 @@ const jarvisTileTextMax = 120
 // jarvisTileTexts are the texts, the entity and the name of each tile in turn.
 type jarvisTileTexts struct {
 	entity, name [config.JarvisTileMax]*esphome.Text
+	color        [config.JarvisTileMax]*esphome.Select
+}
+
+// jarvisColorLabels are the colors as Home Assistant offers them, in config.JarvisTileColors' order.
+var jarvisColorLabels = []string{"White", "Green", "Cyan", "Orange", "Red", "Blue"}
+
+// jarvisColorLabel is a kept color's label; an unknown one reads as White.
+func jarvisColorLabel(c string) string {
+	for i, v := range config.JarvisTileColors {
+		if v == c {
+			return jarvisColorLabels[i]
+		}
+	}
+	return jarvisColorLabels[0]
+}
+
+// JarvisTileColor is the color kept for a label or a kept name, and whether it is one.
+func JarvisTileColor(v string) (string, bool) {
+	v = strings.TrimSpace(v)
+	for i, c := range config.JarvisTileColors {
+		if strings.EqualFold(v, c) || strings.EqualFold(v, jarvisColorLabels[i]) {
+			return c, true
+		}
+	}
+	return "", false
 }
 
 func (f *Feature) buildJarvisTiles() {
@@ -34,7 +59,7 @@ func (f *Feature) buildJarvisTiles() {
 				Category: esphome.CategoryConfig,
 			},
 			MaxLength: jarvisTileTextMax,
-			OnCommand: func(v string) { f.setJarvisTile(i, &v, nil) },
+			OnCommand: func(v string) { f.setJarvisTile(i, &v, nil, nil) },
 		}
 		f.jarvisTiles.name[i] = &esphome.Text{
 			Base: esphome.Base{
@@ -44,7 +69,17 @@ func (f *Feature) buildJarvisTiles() {
 				Category: esphome.CategoryConfig,
 			},
 			MaxLength: jarvisTileTextMax,
-			OnCommand: func(v string) { f.setJarvisTile(i, nil, &v) },
+			OnCommand: func(v string) { f.setJarvisTile(i, nil, &v, nil) },
+		}
+		f.jarvisTiles.color[i] = &esphome.Select{
+			Base: esphome.Base{
+				ObjectID: fmt.Sprintf("jarvis_home_tile_%d_color", i+1),
+				Name:     fmt.Sprintf("Jarvis Home tile %d color", i+1),
+				Icon:     "mdi:palette",
+				Category: esphome.CategoryConfig,
+			},
+			Options:   jarvisColorLabels,
+			OnCommand: func(v string) { f.setJarvisTile(i, nil, nil, &v) },
 		}
 	}
 }
@@ -54,7 +89,7 @@ func (f *Feature) jarvisTileEntities() []esphome.Entity {
 	var out []esphome.Entity
 	for i := range config.JarvisTileMax {
 		if f.jarvisTiles.entity[i] != nil {
-			out = append(out, f.jarvisTiles.entity[i], f.jarvisTiles.name[i])
+			out = append(out, f.jarvisTiles.entity[i], f.jarvisTiles.name[i], f.jarvisTiles.color[i])
 		}
 	}
 	return out
@@ -76,7 +111,7 @@ func jarvisTileEntity(v string) (string, bool) {
 
 // setJarvisTile keeps a new entity or name for tile i and follows the tiles' entities again. An entity
 // that is no entity id is refused, and the text goes back to what is kept.
-func (f *Feature) setJarvisTile(i int, entity, name *string) {
+func (f *Feature) setJarvisTile(i int, entity, name, color *string) {
 	t := config.Get().Home.JarvisTileAt(i)
 	if entity != nil {
 		e, ok := jarvisTileEntity(*entity)
@@ -90,11 +125,19 @@ func (f *Feature) setJarvisTile(i int, entity, name *string) {
 	if name != nil {
 		t.Name = strings.TrimSpace(*name)
 	}
+	if color != nil {
+		c, ok := JarvisTileColor(*color)
+		if !ok {
+			f.restoreJarvisTiles(config.Get().Home)
+			return
+		}
+		t.Color = c
+	}
 	if err := config.Set().Home().JarvisTile(i, t); err != nil {
 		slog.Error("home: saving a jarvis home tile failed", "err", err)
 		return
 	}
-	slog.Info("home: jarvis home tile", "tile", i+1, "entity", t.Entity, "name", t.Name)
+	slog.Info("home: jarvis home tile", "tile", i+1, "entity", t.Entity, "name", t.Name, "color", t.Color)
 	f.restoreJarvisTiles(config.Get().Home)
 	f.rewire()
 }
@@ -108,6 +151,7 @@ func (f *Feature) restoreJarvisTiles(h config.Home) {
 		t := h.JarvisTileAt(i)
 		f.jarvisTiles.entity[i].Set(t.Entity)
 		f.jarvisTiles.name[i].Set(t.Name)
+		f.jarvisTiles.color[i].Set(jarvisColorLabel(t.Color))
 	}
 }
 
@@ -133,7 +177,11 @@ func (f *Feature) SetJarvisTiles(tiles []config.JarvisTile) error {
 		if !ok {
 			return fmt.Errorf("tile %d: %q is not an entity", i+1, tiles[i].Entity)
 		}
-		clean[i] = config.JarvisTile{Entity: e, Name: strings.TrimSpace(tiles[i].Name)}
+		c, ok := JarvisTileColor(tiles[i].Color)
+		if !ok {
+			return fmt.Errorf("tile %d: %q is not a color", i+1, tiles[i].Color)
+		}
+		clean[i] = config.JarvisTile{Entity: e, Name: strings.TrimSpace(tiles[i].Name), Color: c}
 	}
 	for i, t := range clean {
 		if err := config.Set().Home().JarvisTile(i, t); err != nil {

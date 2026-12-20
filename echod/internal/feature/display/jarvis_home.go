@@ -129,23 +129,24 @@ func (r *renderer) jarvisHomeStyle(s scene, box image.Rectangle) {
 	gap := r.s(24)
 	tiles := image.Rect(box.Min.X, split+r.s(14), box.Max.X, box.Max.Y)
 	tw := (tiles.Dx() - gap*(n-1)) / n
-	nameF, valueF := r.styleFace(false, 36), r.styleFace(true, 100)
+	nameF := r.styleFace(false, 26)
+	valueF := r.jarvisValueFace(image.Rect(0, 0, tw, tiles.Dy()), nameF)
 	for i, tile := range shown {
 		b := image.Rect(tiles.Min.X+i*(tw+gap), tiles.Min.Y, tiles.Min.X+i*(tw+gap)+tw, tiles.Max.Y)
-		r.jarvisTileAt(b, jarvisReadingOf(tile, jarvisValue, screenLang()), nameF, valueF)
+		r.jarvisTileAt(b, jarvisReadingOf(tile, jarvisValue, screenLang()), nameF, valueF, jarvisTileInk(tile.Color))
 	}
 }
 
 // jarvisTileAt draws one tile in b: a see-through card with a cyan edge, the icon and the name along
 // its top, the value large under them.
-func (r *renderer) jarvisTileAt(b image.Rectangle, rd jarvisReading, nameF, valueF font.Face) {
+func (r *renderer) jarvisTileAt(b image.Rectangle, rd jarvisReading, nameF, valueF font.Face, ink color.RGBA) {
 	k := r.s(18)
 	edge := max(r.s(2), 2)
 	r.roundRect(b, k, jarvisTileEdge())
 	r.roundRect(b.Inset(edge), max(k-edge, 0), jarvisTileFill())
 
-	pad := r.s(22)
-	icon := 40
+	pad := r.s(jarvisTilePad)
+	icon := 28
 	nameBase := b.Min.Y + pad + capHeight(nameF)
 	r.mdiAt(rd.icon, b.Min.X+pad+r.s(icon)/2, nameBase-capHeight(nameF)/2, icon, jarvisCyan)
 	nx := b.Min.X + pad + r.s(icon) + r.s(12)
@@ -164,5 +165,41 @@ func (r *renderer) jarvisTileAt(b image.Rectangle, rd jarvisReading, nameF, valu
 	vw, vh := r.width(vf, rd.value), capHeight(vf)
 	below := nameBase + r.s(10)
 	vb := below + (b.Max.Y-pad-below+vh)/2
-	r.text(vf, rd.value, b.Min.X+(b.Dx()-vw)/2, vb, cream)
+	r.text(vf, rd.value, b.Min.X+(b.Dx()-vw)/2, vb, ink)
+}
+
+// jarvisTilePad is the room inside a tile's edge, in the Show 5's pixels.
+const jarvisTilePad = 18
+
+// jarvisValueRef is the widest value a tile is sized for: every tile's value is drawn in the face that
+// fills a tile across with it, so they are all one size and the usual readings are as large as can be.
+const jarvisValueRef = "99,99 °C"
+
+// jarvisValueFace is the face the values are drawn in, for tiles of b's size under names in nameF: as
+// wide as the tile has room for jarvisValueRef, and no taller than the room under the name.
+func (r *renderer) jarvisValueFace(b image.Rectangle, nameF font.Face) font.Face {
+	pad := r.s(jarvisTilePad)
+	const ref = 200
+	f := r.pxFace(true, r.s(ref))
+	px := float64(r.s(ref))
+	across := float64(b.Dx()-2*pad) / float64(r.width(f, jarvisValueRef))
+	high := float64(b.Dy()-3*pad-capHeight(nameF)-r.s(10)) * 0.92 / float64(capHeight(f))
+	return r.pxFace(true, int(px*min(across, high)))
+}
+
+// jarvisTileInk is the color a tile's value is drawn in (config.JarvisTileColors).
+func jarvisTileInk(c string) color.RGBA {
+	switch c {
+	case "green":
+		return color.RGBA{0x5c, 0xe0, 0x7a, 0xff}
+	case "cyan":
+		return jarvisCyan
+	case "orange":
+		return color.RGBA{0xff, 0xa4, 0x3c, 0xff}
+	case "red":
+		return color.RGBA{0xff, 0x5a, 0x5a, 0xff}
+	case "blue":
+		return color.RGBA{0x5a, 0x9c, 0xff, 0xff}
+	}
+	return cream
 }

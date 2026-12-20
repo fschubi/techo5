@@ -11,7 +11,13 @@ const JarvisTileMax = 3
 type JarvisTile struct {
 	Entity string `json:"entity,omitempty"`
 	Name   string `json:"name,omitempty"`
+	// Color is the value's color: one of JarvisTileColors, empty for the page's own text color.
+	Color string `json:"color,omitempty"`
 }
+
+// JarvisTileColors are the colors a tile's value may have, by the names the config keeps; the first,
+// empty, is the page's own text color.
+var JarvisTileColors = []string{"", "green", "cyan", "orange", "red", "blue"}
 
 // JarvisTileAt is tile i (0 to JarvisTileMax-1), empty when there is none.
 func (h Home) JarvisTileAt(i int) JarvisTile {

@@ -38,11 +38,25 @@ func jarvisHomeSection(w http.ResponseWriter, token string) {
 		fmt.Fprintf(w, `<label for="jt%[1]s">Kachel %[1]s: Entität</label>
 	 <input id="jt%[1]s" name="entity%[1]s" value="%[2]s" placeholder="sensor.aussentemperatur" autocomplete="off" spellcheck="false">
 	 <label for="jn%[1]s">Kachel %[1]s: Name</label>
-	 <input id="jn%[1]s" name="name%[1]s" value="%[3]s" placeholder="Außen" autocomplete="off">`,
-			n, html.EscapeString(t.Entity), html.EscapeString(t.Name))
+	 <input id="jn%[1]s" name="name%[1]s" value="%[3]s" placeholder="Außen" autocomplete="off">
+	 <label for="jc%[1]s">Kachel %[1]s: Farbe des Werts</label>
+	 <select id="jc%[1]s" name="color%[1]s">%[4]s</select>`,
+			n, html.EscapeString(t.Entity), html.EscapeString(t.Name), jarvisColorOptions(t.Color))
 	}
 	fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form>`, tr("web_save"))
 	sectionClose(w)
+}
+
+// jarvisColorNames are the colors as the page says them, in config.JarvisTileColors' order.
+var jarvisColorNames = []string{"Weiß", "Grün", "Cyan", "Orange", "Rot", "Blau"}
+
+// jarvisColorOptions are the color select's options, the kept one chosen.
+func jarvisColorOptions(kept string) string {
+	var b strings.Builder
+	for i, c := range config.JarvisTileColors {
+		fmt.Fprintf(&b, `<option value="%s"%s>%s</option>`, c, selected(c == kept), jarvisColorNames[i])
+	}
+	return b.String()
 }
 
 // jarvisTileLabel is a tile on the shut card: its name, or its entity.
@@ -61,7 +75,7 @@ func saveJarvisHome(r *http.Request) string {
 	tiles := make([]config.JarvisTile, config.JarvisTileMax)
 	for i := range tiles {
 		n := strconv.Itoa(i + 1)
-		tiles[i] = config.JarvisTile{Entity: strings.TrimSpace(r.PostFormValue("entity" + n)), Name: r.PostFormValue("name" + n)}
+		tiles[i] = config.JarvisTile{Entity: strings.TrimSpace(r.PostFormValue("entity" + n)), Name: r.PostFormValue("name" + n), Color: r.PostFormValue("color" + n)}
 	}
 	if err := home.Get().SetJarvisTiles(tiles); err != nil {
 		return "Nicht gespeichert: " + err.Error()

@@ -67,7 +67,8 @@ func TestJarvisPagesDraw(t *testing.T) {
 	t.Cleanup(func() { jarvisValue = keepValue })
 	jarvisValue = jarvisFake(map[string]string{
 		"sensor.echo_aussen|": "6,4 °C",
-		"sensor.wz|":          "22.7", "sensor.wz|unit_of_measurement": "°C",
+		"sensor.none|":        "-12.5", "sensor.none|unit_of_measurement": "°C",
+		"sensor.wz|": "22.7", "sensor.wz|unit_of_measurement": "°C",
 	})
 	at := time.Date(2026, 12, 16, 20, 7, 0, 0, time.Local) // a Wednesday
 	dir := os.Getenv("SHOW_PREVIEW")
@@ -96,7 +97,7 @@ func TestJarvisPagesDraw(t *testing.T) {
 		{"2", config.JarvisTile{}},
 		{"3", config.JarvisTile{Entity: "sensor.none", Name: "Ein sehr langer Name für eine Kachel"}},
 	} {
-		first, second := config.JarvisTile{Entity: "sensor.echo_aussen", Name: "Außen"}, config.JarvisTile{Entity: "sensor.wz", Name: "Wohnzimmer"}
+		first, second := config.JarvisTile{Entity: "sensor.echo_aussen", Name: "Außen", Color: "green"}, config.JarvisTile{Entity: "sensor.wz", Name: "Wohnzimmer"}
 		if tiles.name == "0" {
 			first, second = config.JarvisTile{}, config.JarvisTile{}
 		}
