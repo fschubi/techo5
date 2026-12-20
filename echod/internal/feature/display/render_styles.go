@@ -64,7 +64,7 @@ func capHeight(face font.Face) int {
 
 // styledClock is the home screen in a clock style other than the classic one.
 func (r *renderer) styledClock(s scene, style string) {
-	timers := timersAtFoot(s)
+	timers := timersAtFoot(s) && style != styleJarvisHome // echo-jarvis-os: Jarvis Home has them under the date
 	// The next-up card, in place of the glance strip, unless the style lists the events itself or the clock
 	// is in a bottom corner where the card would be.
 	_, foot := clockAlign()

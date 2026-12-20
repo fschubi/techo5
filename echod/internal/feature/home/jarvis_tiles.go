@@ -122,3 +122,26 @@ func jarvisTileKeys(h config.Home) []hastate.Key {
 	}
 	return keys
 }
+
+// SetJarvisTiles keeps all the tiles at once, as the setup page sends them: each entity cleaned as
+// a text from Home Assistant is, and refused whole when one is no entity id. The texts in Home
+// Assistant follow.
+func (f *Feature) SetJarvisTiles(tiles []config.JarvisTile) error {
+	clean := make([]config.JarvisTile, config.JarvisTileMax)
+	for i := range min(len(tiles), config.JarvisTileMax) {
+		e, ok := jarvisTileEntity(tiles[i].Entity)
+		if !ok {
+			return fmt.Errorf("tile %d: %q is not an entity", i+1, tiles[i].Entity)
+		}
+		clean[i] = config.JarvisTile{Entity: e, Name: strings.TrimSpace(tiles[i].Name)}
+	}
+	for i, t := range clean {
+		if err := config.Set().Home().JarvisTile(i, t); err != nil {
+			return err
+		}
+	}
+	slog.Info("home: jarvis home tiles set", "shown", len(config.Get().Home.JarvisTilesShown()))
+	f.restoreJarvisTiles(config.Get().Home)
+	f.rewire()
+	return nil
+}

@@ -374,6 +374,8 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 		problem = saveSpeaker(r)
 	case "screen":
 		problem = saveScreen(r)
+	case "jarvishome": // echo-jarvis-os: jarvishome.go
+		problem = saveJarvisHome(r)
 	case "themes":
 		problem = saveThemes(r)
 	case "theme-colors":
@@ -746,6 +748,7 @@ func (f *Feature) drawTab(ctx context.Context, w http.ResponseWriter, token, tab
 		historySection(w, token)
 	case "screen":
 		screenSection(w, token)
+		jarvisHomeSection(w, token) // echo-jarvis-os: jarvishome.go
 		themeSection(w, token)
 		ownFontsSection(w, token)
 		dashboardPanelSection(w, token)

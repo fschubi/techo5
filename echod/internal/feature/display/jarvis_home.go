@@ -88,7 +88,13 @@ func (r *renderer) jarvisHomeStyle(s scene, box image.Rectangle) {
 	// The time, as large as the top half allows under its date.
 	hm, ampm := clockHM(s.now), clockSuffix(s.now)
 	dateF := r.styleFace(false, 34)
-	room := image.Rect(box.Min.X, top, box.Max.X, split-r.s(70))
+	// Running timers go under the date, in the top half, with the time made smaller for them.
+	timers := timersAtFoot(s)
+	under := r.s(70)
+	if timers {
+		under += r.s(64)
+	}
+	room := image.Rect(box.Min.X, top, box.Max.X, split-under)
 	const ref = 400
 	f := r.styleFace(true, ref)
 	scale := min(float64(room.Dx())*0.8/float64(r.width(f, "88:88")), float64(room.Dy())*0.92/float64(capHeight(f)))
@@ -106,6 +112,9 @@ func (r *renderer) jarvisHomeStyle(s scene, box image.Rectangle) {
 	}
 	r.setDateAt(image.Rect(x, base-h, x+w+aw, base))
 	r.styleDateIn(dateF, s, box.Min.X+box.Dx()/2, base+r.s(54), 0, box.Dx())
+	if timers {
+		r.timersFoot(s, base+r.s(54)+r.s(60))
+	}
 
 	// A thin HUD line across between the halves.
 	lineY := split - r.s(6)
@@ -120,7 +129,7 @@ func (r *renderer) jarvisHomeStyle(s scene, box image.Rectangle) {
 	gap := r.s(24)
 	tiles := image.Rect(box.Min.X, split+r.s(14), box.Max.X, box.Max.Y)
 	tw := (tiles.Dx() - gap*(n-1)) / n
-	nameF, valueF := r.styleFace(false, 30), r.styleFace(true, 76)
+	nameF, valueF := r.styleFace(false, 36), r.styleFace(true, 100)
 	for i, tile := range shown {
 		b := image.Rect(tiles.Min.X+i*(tw+gap), tiles.Min.Y, tiles.Min.X+i*(tw+gap)+tw, tiles.Max.Y)
 		r.jarvisTileAt(b, jarvisReadingOf(tile, jarvisValue, screenLang()), nameF, valueF)
@@ -136,11 +145,16 @@ func (r *renderer) jarvisTileAt(b image.Rectangle, rd jarvisReading, nameF, valu
 	r.roundRect(b.Inset(edge), max(k-edge, 0), jarvisTileFill())
 
 	pad := r.s(22)
-	icon := 34
+	icon := 40
 	nameBase := b.Min.Y + pad + capHeight(nameF)
 	r.mdiAt(rd.icon, b.Min.X+pad+r.s(icon)/2, nameBase-capHeight(nameF)/2, icon, jarvisCyan)
 	nx := b.Min.X + pad + r.s(icon) + r.s(12)
-	r.text(nameF, r.clipTo(nameF, rd.name, b.Max.X-pad-nx), nx, nameBase, dim)
+	// A long name is made smaller first, down to two thirds, and cut only past that.
+	nf, room := nameF, b.Max.X-pad-nx
+	for size := capHeight(nameF) * 10 / 7; r.width(nf, rd.name) > room && size > capHeight(nameF)*10/7*2/3; size -= 4 {
+		nf = r.pxFace(false, size-4)
+	}
+	r.text(nf, r.clipTo(nf, rd.name, room), nx, nameBase, dim)
 
 	// The value fills what is left, centered, made smaller only when it would not fit across.
 	vf := valueF

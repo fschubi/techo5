@@ -121,6 +121,7 @@ var findKeywords = map[string][]string{
 
 	"name":         {"rename", "hostname"},
 	"place":        {"location", "weather", "city"},
+	"jarvishome":   {"jarvis", "kachel", "tiles", "home"}, // echo-jarvis-os: jarvishome.go
 	"timezone":     {"zone", "timezone", "time", "clock", "dst"},
 	"calendars":    {"calendar", "calendars", "events", "schedule"},
 	"calendar":     {"calendar", "ical", "ics"},

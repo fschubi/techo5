@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 )
 
 // echo-jarvis-os: Jarvis Home and the Jarvis turn screen (jarvis_home.go, jarvis_turn.go).
@@ -116,6 +117,15 @@ func TestJarvisPagesDraw(t *testing.T) {
 			write(fmt.Sprintf("jarvishome-%s-%s", p.name, tiles.name), img)
 		}
 	}
+	// With a timer running, it is under the date and not at the foot.
+	for _, p := range panels {
+		img := image.NewRGBA(image.Rect(0, 0, p.wide, p.high))
+		newRenderer(img).draw(scene{now: at, phase: "idle", timers: []timer.Countdown{{Name: "Nudeln", Active: true, Left: 7*time.Minute + 30*time.Second, Total: 10 * time.Minute}}})
+		write("jarvishome-"+p.name+"-timer", img)
+	}
+	keepName := jarvisTurnName
+	t.Cleanup(func() { jarvisTurnName = keepName })
+	jarvisTurnName = func() string { return "Schubi" }
 	for name, s := range eqScenes(at) {
 		s.eq.style, s.eq.phase = turnStyleJarvis, s.phase
 		for _, failed := range []bool{false, true} {
