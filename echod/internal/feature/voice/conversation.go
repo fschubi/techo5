@@ -1275,8 +1275,12 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	// request: acting on it would cut off what the user is in the middle of saying. Once it is
 	// thinking or speaking, a wake word is a deliberate interruption and takes the turn over.
 	if c.phase == phaseListening {
-		slog.Info("wake word ignored, still listening", "slot", slot+1)
-		return false
+		// echo-jarvis-os: said again before any request, it is a new call (jarvis_again.go).
+		if !n.woke || c.followUp || !jarvisAgain(c.turn.ID()) {
+			slog.Info("wake word ignored, still listening", "slot", slot+1)
+			return false
+		}
+		slog.Info("wake word again before a request, listening afresh", "slot", slot+1)
 	}
 
 	// A wake Home Assistant confirmed is waiting on the devices' decision: a turn asked for here
@@ -2523,7 +2527,7 @@ func (c *conversation) pumpWake(ctx context.Context, be backend, slot int, follo
 		ep.Hold(true)
 	}
 	jg := c.jarvisGreeter(slot, followUp, deafUntil) // echo-jarvis-os: "Ja, <Name>?" (jarvis_greet.go)
-	jgate := jarvisGateFor(slot, jg)                 // echo-jarvis-os: nothing sent until somebody talks (jarvis_gate.go)
+	jgate := jarvisGateFor(id, slot, jg)             // echo-jarvis-os: nothing sent until somebody talks (jarvis_gate.go)
 	var said saidCheck
 	heardOut := func() {
 		watching = false

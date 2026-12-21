@@ -17,6 +17,10 @@ package voice
 // the gate's level, though: after a quiet or far-off wake word the room alone is close enough to it to
 // pass for talking on (same place, second round, call 10), and then the gate judges as ever.
 //
+// Counting the windows from the end of the wake sound on, with 3 of 5 still needed, was tried on the
+// Show 8 instead: it held back most of a noise that passed for talking on, and lost 1 of 7 requests
+// (docs/messungen/2026-12-21-show8-20-rufe-3m.md). A lost request is the worse of the two.
+//
 // The level is the device's, as what is sent is leveled differently on each: JARVIS_SPEECH_GATE in the
 // daemon's environment, the RMS a window has to reach. Unset, or "off", there is no gate.
 
@@ -66,6 +70,7 @@ func gateLevelFrom(s string) float64 {
 
 // jarvisGate is one turn's.
 type jarvisGate struct {
+	turn  string // its id
 	slot  int
 	level float64
 	jg    *jarvisGreeter
@@ -84,11 +89,11 @@ type jarvisGate struct {
 
 // jarvisGate is the gate for a turn with a greeter; nil (no gate) for a follow-up, a turn without a
 // wake sound, or with no level set.
-func jarvisGateFor(slot int, jg *jarvisGreeter) *jarvisGate {
+func jarvisGateFor(turn string, slot int, jg *jarvisGreeter) *jarvisGate {
 	if jg == nil || gateLevel <= 0 {
 		return nil
 	}
-	return &jarvisGate{slot: slot, level: gateLevel, jg: jg}
+	return &jarvisGate{turn: turn, slot: slot, level: gateLevel, jg: jg}
 }
 
 // frame is what of frame is sent now: frame itself, nothing (nil) while it is held back, or, as the
@@ -109,6 +114,7 @@ func (g *jarvisGate) frame(frame []int16) (out []int16, quiet bool) {
 	now := greetClock()
 	if g.started.IsZero() {
 		g.started = now
+		g.waits()
 	}
 	g.kept = append(g.kept, frame...) // a copy: the frame's array is not ours to keep
 	if over := len(g.kept) - gateKeep; over > 0 {
@@ -127,6 +133,7 @@ func (g *jarvisGate) frame(frame []int16) (out []int16, quiet bool) {
 		g.windows++
 		if g.count() >= gateNeed {
 			g.open = true
+			g.begins(now)
 			slog.Info("jarvis gate: somebody talks, sending", "slot", g.slot+1,
 				"after_ms", now.Sub(g.started).Milliseconds(), "kept_ms", len(g.kept)*1000/mic.Rate,
 				"level", g.level)
