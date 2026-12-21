@@ -31,7 +31,7 @@ func TestTheGateOverRecordings(t *testing.T) {
 			start := now
 			jg := (*conversation)(nil).jarvisGreeter(0, false, now.Add(380*time.Millisecond))
 			JarvisNamed(0, "", -25) // a wake word as loud as those measured; no name is said
-			g := jarvisGateFor(0, jg)
+			g := jarvisGateFor("turn", 0, jg)
 			verdict := "still held back when the recording ends"
 			for pcm := b[44:]; len(pcm) >= greetWindow*2; pcm = pcm[greetWindow*2:] {
 				frame := make([]int16, greetWindow)

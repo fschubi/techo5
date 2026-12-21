@@ -21,7 +21,7 @@ func newGateRig(t *testing.T, level float64) *gateRig {
 	greetClock = func() time.Time { return r.now }
 	gateLevel = level
 	t.Cleanup(func() { greetClock, gateLevel = wasClock, wasLevel })
-	r.g = jarvisGateFor(0, &jarvisGreeter{decided: true})
+	r.g = jarvisGateFor("turn", 0, &jarvisGreeter{decided: true})
 	return r
 }
 
@@ -72,7 +72,7 @@ func TestATurnWithoutAGreeterHasNoGate(t *testing.T) {
 	wasLevel := gateLevel
 	gateLevel = 500
 	t.Cleanup(func() { gateLevel = wasLevel })
-	if g := jarvisGateFor(0, nil); g != nil {
+	if g := jarvisGateFor("turn", 0, nil); g != nil {
 		t.Fatal("a gate without a greeter")
 	}
 	if out, quiet := (*jarvisGate)(nil).frame([]int16{1, 2}); len(out) != 2 || quiet {

@@ -66,6 +66,7 @@ func gateLevelFrom(s string) float64 {
 
 // jarvisGate is one turn's.
 type jarvisGate struct {
+	turn  string // its id
 	slot  int
 	level float64
 	jg    *jarvisGreeter
@@ -84,11 +85,11 @@ type jarvisGate struct {
 
 // jarvisGate is the gate for a turn with a greeter; nil (no gate) for a follow-up, a turn without a
 // wake sound, or with no level set.
-func jarvisGateFor(slot int, jg *jarvisGreeter) *jarvisGate {
+func jarvisGateFor(turn string, slot int, jg *jarvisGreeter) *jarvisGate {
 	if jg == nil || gateLevel <= 0 {
 		return nil
 	}
-	return &jarvisGate{slot: slot, level: gateLevel, jg: jg}
+	return &jarvisGate{turn: turn, slot: slot, level: gateLevel, jg: jg}
 }
 
 // frame is what of frame is sent now: frame itself, nothing (nil) while it is held back, or, as the
@@ -111,6 +112,7 @@ func (g *jarvisGate) frame(frame []int16) (out []int16, quiet bool) {
 	now := greetClock()
 	if g.started.IsZero() {
 		g.started = now
+		g.waits()
 		if !g.jg.talking {
 			// The name has been said since, or nobody was talking: from here on only.
 			g.sum, g.n, g.recent, g.loudest = 0, 0, [gateOf]bool{}, 0
@@ -122,6 +124,7 @@ func (g *jarvisGate) frame(frame []int16) (out []int16, quiet bool) {
 	}
 	if g.count(frame) {
 		g.open = true
+		g.begins(now)
 		slog.Info("jarvis gate: somebody talks, sending", "slot", g.slot+1,
 			"after_ms", now.Sub(g.started).Milliseconds(), "kept_ms", len(g.kept)*1000/mic.Rate,
 			"level", g.level, "talking_on", g.jg.talking)
