@@ -35,7 +35,7 @@ func TestAWakeWordAgainIsANewCallOnlyBeforeARequest(t *testing.T) {
 // Whoever talked straight on is in their request from the start.
 func TestAWakeWordInARequestSaidStraightOnIsPartOfIt(t *testing.T) {
 	r := newGateRig(t, 500)
-	r.talkOn(900, 900, 900)
+	r.g.jg.talking, r.g.jg.loudest = true, dbfs(900)
 	r.run(100, 900)
 	if !r.g.open || jarvisAgain("turn") {
 		t.Fatalf("open %v: a new call in a request said straight on", r.g.open)
@@ -70,5 +70,19 @@ func TestAWakeWordAgainStartsListeningAfresh(t *testing.T) {
 		if again := r.turn.ID() != first; again != before {
 			t.Fatalf("before a request %v: a new turn %v", before, again)
 		}
+	}
+}
+
+// Whoever is slow to talk on, too quietly for the gate to open at once, is in their request once it does.
+func TestTalkingOnQuietlyIsARequestOnceTheGateOpens(t *testing.T) {
+	r := newGateRig(t, 500)
+	r.g.jg.talking, r.g.jg.loudest = true, dbfs(300)
+	r.run(200, 300)
+	if r.g.open || !jarvisAgain("turn") {
+		t.Fatalf("open %v: not a new call while nobody has talked loud enough", r.g.open)
+	}
+	r.run(400, 900)
+	if !r.g.open || jarvisAgain("turn") {
+		t.Fatalf("open %v: a new call in a request", r.g.open)
 	}
 }

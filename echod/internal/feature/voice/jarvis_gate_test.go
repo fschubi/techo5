@@ -20,6 +20,10 @@ func newGateRig(t *testing.T, level float64) *gateRig {
 	wasClock, wasLevel := greetClock, gateLevel
 	greetClock = func() time.Time { return r.now }
 	gateLevel = level
+	// Every rig's turn has the same id: none may wait from the test before.
+	waitingFor.Lock()
+	waitingFor.turn, waitingFor.opened = "", time.Time{}
+	waitingFor.Unlock()
 	t.Cleanup(func() { greetClock, gateLevel = wasClock, wasLevel })
 	r.g = jarvisGateFor("turn", 0, &jarvisGreeter{decided: true})
 	return r
@@ -147,46 +151,25 @@ func TestAnEarlyRequestIsSentWhole(t *testing.T) {
 	}
 }
 
-// talkOn feeds the gate levels of 100 ms each from the end of the wake sound to the greeter's decision,
-// which heard them talk on.
-func (r *gateRig) talkOn(levels ...int16) {
-	r.g.jg.decided = false
-	for _, l := range levels {
-		r.run(100, l)
-	}
-	r.g.jg.decided, r.g.jg.talking = true, true
-}
-
-// "Hey Jarvis, wie spät ist es?" in one go: what is left of the request after the greeter has decided,
-// 200 ms, would not open the gate alone; with what came before it does, and nothing is lost.
-func TestARequestSaidStraightOnOpensTheGate(t *testing.T) {
-	r := newGateRig(t, 500)
-	r.talkOn(700, 300, 700)
+// "Hey Jarvis, wie spät ist es?" in one go: the greeter heard them talk on, and what is left of the
+// request, 200 ms, would never open the gate. It is sent, and the turn is not ended.
+func TestTalkingOnIsNotHeldBack(t *testing.T) {
+	r := newGateRig(t, 150)
+	r.g.jg.talking, r.g.jg.loudest = true, dbfs(900)
 	r.run(200, 900)
 	r.run(5000, 20)
-	if r.sent != 5500*16 || r.quiets != 0 {
+	if r.sent != 5200*16 || r.quiets != 0 {
 		t.Fatalf("sent %d samples and ended %d times, want all and none", r.sent, r.quiets)
 	}
 }
 
-// A short noise that passes for talking on: not enough of it, and the turn ends quietly.
-func TestANoiseThatPassesForTalkingOnIsHeldBack(t *testing.T) {
-	r := newGateRig(t, 500)
-	r.talkOn(140, 580, 740)
-	r.run(4200, 100)
-	if r.sent != 300*16 || r.quiets != 1 {
-		t.Fatalf("sent %d samples and ended %d times, want the 300 ms before the decision and once", r.sent, r.quiets)
-	}
-}
-
-// What came before the decision counts only when they talked on: not the end of the wake sound, or a
-// noise before the name.
-func TestWhatCameBeforeTheNameDoesNotCount(t *testing.T) {
-	r := newGateRig(t, 500)
-	r.talkOn(900, 900, 900)
-	r.g.jg.talking = false
-	r.run(4200, 100)
-	if r.sent != 300*16 || r.quiets != 1 {
-		t.Fatalf("sent %d samples and ended %d times, want the 300 ms before the decision and once", r.sent, r.quiets)
+// A quiet wake word, and a room close enough under it to pass for talking on: the gate judges, and with
+// nobody talking the turn ends quietly.
+func TestARoomThatPassesForTalkingOnIsHeldBack(t *testing.T) {
+	r := newGateRig(t, 150)
+	r.g.jg.talking, r.g.jg.loudest = true, -51.5 // as measured on Dot A
+	r.run(4200, 40)
+	if r.sent != 0 || r.quiets != 1 {
+		t.Fatalf("sent %d samples and ended %d times, want none and once", r.sent, r.quiets)
 	}
 }

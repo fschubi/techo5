@@ -11,11 +11,15 @@ package voice
 // the Show 8, 20 December: requests reach 1000 to 3000 (RMS over 100 ms, what is sent), the room 30 to
 // 160 with single spikes up to 920 (docs/messungen/2026-12-20-show8-erste-rufe-schubi.md).
 //
-// Whoever talks straight on ("Hey Jarvis, wie spät ist es?") has said much of a short request by the
-// time the greeter has decided, and what is left of it is too little to open the gate. So the windows
-// from the end of the wake sound on count as well when the greeter heard them talk on. Not opened
-// outright: on the Show 8 a noise in the room passed for talking on after 2 of 7 bare wakes
-// (docs/messungen/2026-12-21-dot-a-sperre-eichen.md).
+// Whoever talks straight on ("Hey Jarvis, wie spät ist es?") is not held back at all: the greeter has
+// heard them already, and what is left of a short request by then is too little to open the gate
+// (docs/messungen/2026-12-21-dot-a-sperre-eichen.md, call 6). Only when what the greeter heard reaches
+// the gate's level, though: after a quiet or far-off wake word the room alone is close enough to it to
+// pass for talking on (same place, second round, call 10), and then the gate judges as ever.
+//
+// Counting the windows from the end of the wake sound on, with 3 of 5 still needed, was tried on the
+// Show 8 instead: it held back most of a noise that passed for talking on, and lost 1 of 7 requests
+// (docs/messungen/2026-12-21-show8-20-rufe-3m.md). A lost request is the worse of the two.
 //
 // The level is the device's, as what is sent is leveled differently on each: JARVIS_SPEECH_GATE in the
 // daemon's environment, the RMS a window has to reach. Unset, or "off", there is no gate.
@@ -96,52 +100,26 @@ func jarvisGateFor(turn string, slot int, jg *jarvisGreeter) *jarvisGate {
 // gate opens, what was held back with it. quiet is true once, when the turn is to end for nobody
 // talking.
 func (g *jarvisGate) frame(frame []int16) (out []int16, quiet bool) {
-	if g == nil || g.open {
-		return frame, false
-	}
-	if !g.jg.decided {
-		// Sent all the same; only counted, for whoever is already talking.
-		if !greetClock().Before(g.jg.soundEnds) {
-			g.count(frame)
-		}
+	if g == nil || g.open || !g.jg.decided {
 		return frame, false
 	}
 	if g.ended {
 		return nil, false
 	}
+	if g.jg.talking && g.jg.loudest >= dbfs(g.level) {
+		g.open = true
+		slog.Info("jarvis gate: talking on, sending", "slot", g.slot+1)
+		return frame, false
+	}
 	now := greetClock()
 	if g.started.IsZero() {
 		g.started = now
 		g.waits()
-		if !g.jg.talking {
-			// The name has been said since, or nobody was talking: from here on only.
-			g.sum, g.n, g.recent, g.loudest = 0, 0, [gateOf]bool{}, 0
-		}
 	}
 	g.kept = append(g.kept, frame...) // a copy: the frame's array is not ours to keep
 	if over := len(g.kept) - gateKeep; over > 0 {
 		g.kept = append(g.kept[:0], g.kept[over:]...)
 	}
-	if g.count(frame) {
-		g.open = true
-		g.begins(now)
-		slog.Info("jarvis gate: somebody talks, sending", "slot", g.slot+1,
-			"after_ms", now.Sub(g.started).Milliseconds(), "kept_ms", len(g.kept)*1000/mic.Rate,
-			"level", g.level, "talking_on", g.jg.talking)
-		out, g.kept = g.kept, nil
-		return out, false
-	}
-	if now.Sub(g.started) >= gateWait {
-		g.ended = true
-		slog.Info("jarvis gate: nobody talked, ending quietly", "slot", g.slot+1,
-			"waited_ms", now.Sub(g.started).Milliseconds(), "loudest", math.Round(g.loudest), "level", g.level)
-		return nil, true
-	}
-	return nil, false
-}
-
-// count takes frame into the windows, and is whether enough of the last ones reach the level.
-func (g *jarvisGate) count(frame []int16) bool {
 	for _, s := range frame {
 		g.sum += float64(s) * float64(s)
 		g.n++
@@ -153,14 +131,33 @@ func (g *jarvisGate) count(frame []int16) bool {
 		g.loudest = max(g.loudest, rms)
 		g.recent[g.windows%gateOf] = rms >= g.level
 		g.windows++
-	}
-	loud := 0
-	for _, r := range g.recent {
-		if r {
-			loud++
+		if g.count() >= gateNeed {
+			g.open = true
+			g.begins(now)
+			slog.Info("jarvis gate: somebody talks, sending", "slot", g.slot+1,
+				"after_ms", now.Sub(g.started).Milliseconds(), "kept_ms", len(g.kept)*1000/mic.Rate,
+				"level", g.level)
+			out, g.kept = g.kept, nil
+			return out, false
 		}
 	}
-	return loud >= gateNeed
+	if now.Sub(g.started) >= gateWait {
+		g.ended = true
+		slog.Info("jarvis gate: nobody talked, ending quietly", "slot", g.slot+1,
+			"waited_ms", now.Sub(g.started).Milliseconds(), "loudest", math.Round(g.loudest), "level", g.level)
+		return nil, true
+	}
+	return nil, false
+}
+
+func (g *jarvisGate) count() int {
+	c := 0
+	for _, r := range g.recent {
+		if r {
+			c++
+		}
+	}
+	return c
 }
 
 // jarvisQuiet ends the turn the gate heard nobody talk in, as one with nothing said.
