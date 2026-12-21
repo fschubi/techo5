@@ -92,6 +92,22 @@ func TestTalkingOnGetsTheSoundAlone(t *testing.T) {
 	if silent := r.run(1000, 8000); silent != 0 || len(r.played) != 0 || r.fresh != 0 {
 		t.Fatalf("played %d, %d frames silent", len(r.played), silent)
 	}
+	if !r.g.talking {
+		t.Fatal("the gate is not told that they talk on")
+	}
+}
+
+// A voice it does not know: the gate is told whether they talk on all the same.
+func TestTalkingOnIsToldForAnyVoice(t *testing.T) {
+	for level, want := range map[int16]bool{8000: true, 50: false} {
+		r := newGreetRig(t, true)
+		JarvisNamed(0, "", dbfs(10000))
+		r.run(500, 3000)
+		r.run(1000, level)
+		if r.g.talking != want {
+			t.Errorf("level %d: talking %v, want %v", level, r.g.talking, want)
+		}
+	}
 }
 
 // A voice it does not know, or a name with no recording: the sound alone.

@@ -146,3 +146,26 @@ func TestAnEarlyRequestIsSentWhole(t *testing.T) {
 		t.Fatalf("the gate opened with %d samples, want everything held back (%d)", r.bursts[0], want)
 	}
 }
+
+// "Hey Jarvis, wie spät ist es?" in one go: the greeter heard them talk on, and what is left of the
+// request, 200 ms, would never open the gate. It is sent, and the turn is not ended.
+func TestTalkingOnIsNotHeldBack(t *testing.T) {
+	r := newGateRig(t, 150)
+	r.g.jg.talking, r.g.jg.loudest = true, dbfs(900)
+	r.run(200, 900)
+	r.run(5000, 20)
+	if r.sent != 5200*16 || r.quiets != 0 {
+		t.Fatalf("sent %d samples and ended %d times, want all and none", r.sent, r.quiets)
+	}
+}
+
+// A quiet wake word, and a room close enough under it to pass for talking on: the gate judges, and with
+// nobody talking the turn ends quietly.
+func TestARoomThatPassesForTalkingOnIsHeldBack(t *testing.T) {
+	r := newGateRig(t, 150)
+	r.g.jg.talking, r.g.jg.loudest = true, -51.5 // as measured on Dot A
+	r.run(4200, 40)
+	if r.sent != 0 || r.quiets != 1 {
+		t.Fatalf("sent %d samples and ended %d times, want none and once", r.sent, r.quiets)
+	}
+}
