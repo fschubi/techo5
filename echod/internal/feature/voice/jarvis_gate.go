@@ -11,6 +11,12 @@ package voice
 // the Show 8, 20 December: requests reach 1000 to 3000 (RMS over 100 ms, what is sent), the room 30 to
 // 160 with single spikes up to 920 (docs/messungen/2026-12-20-show8-erste-rufe-schubi.md).
 //
+// Whoever talks straight on ("Hey Jarvis, wie spät ist es?") is not held back at all: the greeter has
+// heard them already, and what is left of a short request by then is too little to open the gate
+// (docs/messungen/2026-12-21-dot-a-sperre-eichen.md, call 6). Only when what the greeter heard reaches
+// the gate's level, though: after a quiet or far-off wake word the room alone is close enough to it to
+// pass for talking on (same place, second round, call 10), and then the gate judges as ever.
+//
 // The level is the device's, as what is sent is leveled differently on each: JARVIS_SPEECH_GATE in the
 // daemon's environment, the RMS a window has to reach. Unset, or "off", there is no gate.
 
@@ -94,6 +100,11 @@ func (g *jarvisGate) frame(frame []int16) (out []int16, quiet bool) {
 	}
 	if g.ended {
 		return nil, false
+	}
+	if g.jg.talking && g.jg.loudest >= dbfs(g.level) {
+		g.open = true
+		slog.Info("jarvis gate: talking on, sending", "slot", g.slot+1)
+		return frame, false
 	}
 	now := greetClock()
 	if g.started.IsZero() {

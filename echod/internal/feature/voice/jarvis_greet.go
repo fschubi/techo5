@@ -93,6 +93,7 @@ type jarvisGreeter struct {
 	n       int
 
 	decided    bool
+	talking    bool // decided, and whoever called was talking on just after the sound
 	blankUntil time.Time
 	greeted    bool // the name was said, and fresh has not yet been told
 }
@@ -150,12 +151,14 @@ func (g *jarvisGreeter) decide(now time.Time, frame []int16) []int16 {
 		g.decided = now.After(g.opened.Add(greetWait))
 		return frame
 	}
+	// Known voice or not: the gate is told, as a short request is nearly over by now (jarvis_gate.go).
+	g.talking = g.loudest > wordDB-greetUnder
 	if name == "" {
 		return frame // a voice it does not know: the sound alone
 	}
 	setTurnName(name)
 	loud := math.Round(g.loudest*10) / 10
-	if g.loudest > wordDB-greetUnder {
+	if g.talking {
 		slog.Info("jarvis greet: talking on, sound only", "slot", g.slot+1, "name", name,
 			"after_db", loud, "word_db", math.Round(wordDB*10)/10)
 		return frame
