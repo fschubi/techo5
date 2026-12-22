@@ -149,6 +149,12 @@ func (g *jarvisGreeter) decide(now time.Time, frame []int16) []int16 {
 		// Not worked out yet: the voice is asked a little after the turn opens. The room is listened
 		// to on meanwhile, up to greetWait after it opened.
 		g.decided = now.After(g.opened.Add(greetWait))
+		if g.decided {
+			// Nor will it be: no voices learnt on this device, or too little heard. There is no wake word
+			// to hold what was heard against, so the gate's own level says whether they talked on; without
+			// that it would shut on a request already said, and end the turn as if nobody had talked.
+			g.talking = g.loudest >= dbfs(gateLevel)
+		}
 		return frame
 	}
 	// Known voice or not: the gate is told, as a short request is nearly over by now (jarvis_gate.go).
