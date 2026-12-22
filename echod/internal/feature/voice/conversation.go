@@ -1482,6 +1482,7 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	c.followUp = n.followUp
 	c.woke = n.woke
 	c.asked = n.asked
+	lastSpeaker.opens(slot, n.woke, n.followUp, n.at) // echo-jarvis-os: who asked, for Home Assistant (jarvis_speaker.go)
 	c.opened = n.at
 	if c.opened.IsZero() {
 		c.opened = c.now()

@@ -70,9 +70,11 @@ var named struct {
 // JarvisNamed is the voice recognition saying whose voice the wake word on slot was, and how loud the
 // word was (dBFS of its loudest 20 ms). An empty name is a voice it does not know.
 func JarvisNamed(slot int, name string, wordDB float64) {
+	at := greetClock()
 	named.Lock()
-	defer named.Unlock()
-	named.slot, named.name, named.wordDB, named.at = slot, name, wordDB, greetClock()
+	named.slot, named.name, named.wordDB, named.at = slot, name, wordDB, at
+	named.Unlock()
+	lastSpeaker.heard(slot, name, at)
 }
 
 // turnName is whose voice opened the turn now on (JarvisTurnName); empty for a voice not known.

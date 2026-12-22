@@ -108,6 +108,7 @@ var registered = []string{
 	"send_wake_clips_to",
 	"last_boot",
 	"last_heard",
+	"letzter_sprecher", // echo-jarvis-os
 	"last_reply",
 	"last_wake_score",
 	"wake_word_problem",
