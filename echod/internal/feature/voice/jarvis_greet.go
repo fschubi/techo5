@@ -4,7 +4,8 @@ package voice
 // only when the room is quiet just after the sound: whoever runs straight on into their request
 // ("Hey Jarvis, mach das Licht an") gets the sound alone, so the name never talks over a request. While
 // the name plays nothing is sent and nothing is fed to the device's own end of speech, so neither the
-// name nor what the canceller leaves of it reaches speech-to-text; and that end of speech starts afresh
+// name nor what the canceller leaves of it reaches speech-to-text. It is kept, though, for whoever was
+// already in their request when the name ended (jarvis_gate.go). The end of speech starts afresh
 // after it, as after the wake sound: the pause of someone waiting for the name is not the end of a
 // request (fresh).
 //
@@ -75,6 +76,8 @@ type jarvisGreeter struct {
 	talking    bool // decided, and whoever called was talking on just after the sound
 	blankUntil time.Time
 	greeted    bool // the name was said, and fresh has not yet been told
+
+	under []int16 // what was heard while the name was said, for the gate
 }
 
 // jarvisGreeter is the greeter for a turn whose wake sound is over at soundEnds; nil for a follow-up
@@ -94,6 +97,7 @@ func (g *jarvisGreeter) frame(frame []int16) []int16 {
 	now := greetClock()
 	if g.decided {
 		if now.Before(g.blankUntil) {
+			g.under = append(g.under, frame...) // a copy: the frame's array is not ours to keep
 			return nil
 		}
 		return frame
@@ -151,6 +155,7 @@ func (g *jarvisGreeter) decide(now time.Time, frame []int16) []int16 {
 	greetPlay(note)
 	g.blankUntil = now.Add(time.Duration(note.Ms)*time.Millisecond + greetAfter())
 	g.greeted = true
+	g.under = append(g.under, frame...)
 	slog.Info("jarvis greet: answered by name", "slot", g.slot+1, "name", name, "ms", note.Ms,
 		"after_db", loud, "word_db", math.Round(wordDB*10)/10)
 	return nil
