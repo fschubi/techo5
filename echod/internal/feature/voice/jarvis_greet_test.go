@@ -26,6 +26,7 @@ type greetRig struct {
 func newGreetRig(t *testing.T, recording bool) *greetRig {
 	r := &greetRig{t: t, now: time.Unix(1000, 0)}
 	wasClock, wasPlay, wasNote, wasAfter := greetClock, greetPlay, greetNote, greetAfter
+	sayName(t, true)
 	greetClock = func() time.Time { return r.now }
 	greetPlay = func(n speaker.Note) { r.played = append(r.played, n) }
 	greetNote = func(name string) (speaker.Note, bool) { return speaker.Note{Ms: 800}, recording }
@@ -157,6 +158,19 @@ func greetTurn(t *testing.T, frames ...[]int16) (played int, ended bool) {
 }
 
 func greetTurnTo(t *testing.T, be backend, frames ...[]int16) (played int, ended bool) {
+	t.Helper()
+	sayName(t, true)
+	return greetTurnAs(t, be, frames...)
+}
+
+// sayName sets JARVIS_GREET for a test.
+func sayName(t *testing.T, on bool) {
+	was := greetSpoken
+	greetSpoken = on
+	t.Cleanup(func() { greetSpoken = was })
+}
+
+func greetTurnAs(t *testing.T, be backend, frames ...[]int16) (played int, ended bool) {
 	t.Helper()
 	config.Use(filepath.Join(t.TempDir(), "state.json"))
 	_ = config.Set().Wake(0).Tone(config.ToneHA)

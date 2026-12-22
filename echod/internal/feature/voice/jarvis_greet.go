@@ -12,10 +12,18 @@ package voice
 // Quiet is judged against the wake word itself (JarvisNamed): the same person at the same distance
 // talking on is about as loud as the word, a room with nobody talking is well under it. Each decision
 // is logged with both levels, to be measured.
+//
+// The name is not said unless JARVIS_GREET=on is in the daemon's environment. It cost more than it
+// gave: people talk on into it, and then either the start of the request was lost or the name was in
+// it ("Ja Schubi? Mach das Licht an.", which Home Assistant's own sentences do not match), and it took
+// two seconds longer (docs/messungen/2026-12-22-show8-jarvis11.md). What the rest here finds out is
+// still used: whose voice it was, for the screen, and whether they talked on, for the gate.
 
 import (
 	"log/slog"
 	"math"
+	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -33,6 +41,11 @@ const (
 	// greetWindow is the length levels are measured over: 20 ms.
 	greetWindow = mic.Rate / 50
 )
+
+// greetSpoken is JARVIS_GREET, read once: whether the name is said at all.
+var greetSpoken = greetSpokenFrom(os.Getenv("JARVIS_GREET"))
+
+func greetSpokenFrom(s string) bool { return strings.EqualFold(strings.TrimSpace(s), "on") }
 
 // greetPlay and greetNote are the speaker, and greetClock the time, replaced in tests. Not the turn's
 // clock: tests of the turn step that on every reading.
@@ -170,6 +183,11 @@ func (g *jarvisGreeter) decide(now time.Time, frame []int16) []int16 {
 	loud := math.Round(g.loudest*10) / 10
 	if g.talking {
 		slog.Info("jarvis greet: talking on, sound only", "slot", g.slot+1, "name", name,
+			"after_db", loud, "word_db", math.Round(wordDB*10)/10)
+		return frame
+	}
+	if !greetSpoken {
+		slog.Info("jarvis greet: known voice, sound only", "slot", g.slot+1, "name", name,
 			"after_db", loud, "word_db", math.Round(wordDB*10)/10)
 		return frame
 	}
