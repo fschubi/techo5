@@ -173,3 +173,68 @@ func TestARoomThatPassesForTalkingOnIsHeldBack(t *testing.T) {
 		t.Fatalf("sent %d samples and ended %d times, want none and once", r.sent, r.quiets)
 	}
 }
+
+// voicelessTurn runs the greeter and the gate of one turn together, 20 ms at a time, with nobody ever
+// saying whose voice it was: no voices learnt on the device, or too little heard. The wake sound is over
+// after 400 ms. levels is what is heard after it, by the 100 ms.
+func voicelessTurn(t *testing.T, levels []int16) (r *gateRig) {
+	r = newGateRig(t, 150)
+	JarvisNamed(-1, "", 0)
+	r.g.jg = (*conversation)(nil).jarvisGreeter(0, false, r.now.Add(400*time.Millisecond))
+	r.run2(400, 1000) // the wake sound
+	for _, l := range levels {
+		r.run2(100, l)
+	}
+	return r
+}
+
+// run2 is run through the greeter as well.
+func (r *gateRig) run2(ms int, level int16) {
+	for range ms / 20 {
+		f := make([]int16, greetWindow)
+		for i := range f {
+			f[i] = level
+		}
+		if f = r.g.jg.frame(f); f != nil {
+			out, quiet := r.g.frame(f)
+			if quiet {
+				r.quiets++
+			}
+			r.sent += len(out)
+		}
+		r.now = r.now.Add(20 * time.Millisecond)
+	}
+}
+
+func roomAfter(request int) []int16 {
+	l := make([]int16, 60)
+	for i := range l {
+		l[i] = 20
+		if i < request {
+			l[i] = 900
+		}
+	}
+	return l
+}
+
+// A short request in one go on a device that cannot tell whose voice it was: it is over about when the
+// greeter gives up waiting for the voice, and the turn must go on for it to be answered.
+func TestARequestWithoutAVoiceResultIsNotLost(t *testing.T) {
+	for _, request := range []int{3, 8, 11, 12} { // 100 ms each
+		r := voicelessTurn(t, roomAfter(request))
+		if r.quiets != 0 || r.sent != 6400*16 {
+			t.Errorf("request of %d ms: ended %d times, sent %d ms of 6400", request*100, r.quiets, r.sent/16)
+		}
+	}
+}
+
+// Nobody talks after the wake sound on such a device: the turn still ends quietly.
+func TestAnEmptyTurnWithoutAVoiceResultEndsQuietly(t *testing.T) {
+	r := voicelessTurn(t, roomAfter(0))
+	if r.quiets != 1 {
+		t.Errorf("ended %d times, want once", r.quiets)
+	}
+	if jarvisAgain("turn") != true {
+		t.Error("a second wake word would not start the listening afresh")
+	}
+}
