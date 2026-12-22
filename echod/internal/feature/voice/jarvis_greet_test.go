@@ -153,6 +153,11 @@ func TestAFollowUpIsNotGreeted(t *testing.T) {
 // known voice whose name has a recording, and a clock that moves 100 ms with every frame sent.
 func greetTurn(t *testing.T, frames ...[]int16) (played int, ended bool) {
 	t.Helper()
+	return greetTurnTo(t, &sink{}, frames...)
+}
+
+func greetTurnTo(t *testing.T, be backend, frames ...[]int16) (played int, ended bool) {
+	t.Helper()
 	config.Use(filepath.Join(t.TempDir(), "state.json"))
 	_ = config.Set().Wake(0).Tone(config.ToneHA)
 	_ = config.Set().Microphone().Cancel(true)
@@ -180,7 +185,7 @@ func greetTurn(t *testing.T, frames ...[]int16) (played int, ended bool) {
 		}
 		close(ch)
 	}()
-	c.pump(context.Background(), &sink{}, 0, false, false, holdsForTone(0, false), "turn", -1, 0, nil, ch)
+	c.pump(context.Background(), be, 0, false, false, holdsForTone(0, false), "turn", -1, 0, nil, ch)
 	for len(c.out) > 0 {
 		_ = (<-c.out)()
 	}

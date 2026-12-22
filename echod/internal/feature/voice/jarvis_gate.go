@@ -17,6 +17,12 @@ package voice
 // the gate's level, though: after a quiet or far-off wake word the room alone is close enough to it to
 // pass for talking on (same place, second round, call 10), and then the gate judges as ever.
 //
+// Whoever begins their request while the name is said is in the middle of it when the gate begins to
+// listen, and opens it within gateUnder: then what was heard under the name goes ahead of the rest.
+// Before, it was thrown away, and "Mach das Licht im Esszimmer an" arrived as "Zimmer an"
+// (docs/messungen/2026-12-22-show8-darts-rufe-befehle.md). Whoever waits for the name opens the gate
+// later, and the name's time is dropped with what the canceller left of it.
+//
 // Counting the windows from the end of the wake sound on, with 3 of 5 still needed, was tried on the
 // Show 8 instead: it held back most of a noise that passed for talking on, and lost 1 of 7 requests
 // (docs/messungen/2026-12-21-show8-20-rufe-3m.md). A lost request is the worse of the two.
@@ -46,6 +52,9 @@ const (
 	gateKeep = mic.Rate
 	// gateWait is how long nobody may talk before the turn ends.
 	gateWait = 4 * time.Second
+	// gateUnder is how soon after the name the gate has to open for the request to have begun under
+	// it. Opening takes 300 ms of talk, so this leaves 200 for the gap between two words.
+	gateUnder = 500 * time.Millisecond
 )
 
 // evJarvisQuiet ends a turn the gate heard nobody talk in; text is the turn's id. Far past the
@@ -80,6 +89,7 @@ type jarvisGate struct {
 	ended   bool // the turn was told to end: nothing more to do
 
 	kept    []int16 // the last gateKeep samples held back
+	under   int     // samples from under the name in what frame last gave, until underName
 	sum     float64
 	n       int
 	recent  [gateOf]bool
@@ -134,20 +144,41 @@ func (g *jarvisGate) frame(frame []int16) (out []int16, quiet bool) {
 		if g.count() >= gateNeed {
 			g.open = true
 			g.begins(now)
+			under, underDB := g.jg.under, JarvisWordDB(g.jg.under)
+			g.jg.under = nil
+			if now.Sub(g.started) <= gateUnder {
+				g.under = len(under)
+			}
+			// under_db is how loud it was under the name, sent or not: on a turn where nobody talked
+			// over it, what the canceller leaves of the name.
 			slog.Info("jarvis gate: somebody talks, sending", "slot", g.slot+1,
 				"after_ms", now.Sub(g.started).Milliseconds(), "kept_ms", len(g.kept)*1000/mic.Rate,
+				"under_name_ms", g.under*1000/mic.Rate, "under_db", math.Round(underDB*10)/10,
 				"level", g.level)
-			out, g.kept = g.kept, nil
+			out, g.kept = append(under[:g.under:g.under], g.kept...), nil
 			return out, false
 		}
 	}
 	if now.Sub(g.started) >= gateWait {
 		g.ended = true
 		slog.Info("jarvis gate: nobody talked, ending quietly", "slot", g.slot+1,
-			"waited_ms", now.Sub(g.started).Milliseconds(), "loudest", math.Round(g.loudest), "level", g.level)
+			"waited_ms", now.Sub(g.started).Milliseconds(), "loudest", math.Round(g.loudest),
+			"under_db", math.Round(JarvisWordDB(g.jg.under)*10)/10, "level", g.level)
 		return nil, true
 	}
 	return nil, false
+}
+
+// underName is how many of the samples frame just gave were heard while the name was said, once: they
+// are for speech-to-text alone. The end of speech is not to hear them, as it would take what is left
+// of the name for the request and the pause after it for its end.
+func (g *jarvisGate) underName() int {
+	if g == nil {
+		return 0
+	}
+	n := g.under
+	g.under = 0
+	return n
 }
 
 func (g *jarvisGate) count() int {

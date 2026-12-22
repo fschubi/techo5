@@ -3146,6 +3146,7 @@ func (c *conversation) pumpAudioChime(ctx context.Context, be backend, slot int,
 				continue
 			}
 			frame = gated
+			unseen := jgate.underName() // echo-jarvis-os: heard under the name, not for the end of speech
 
 			if !sounding.IsZero() {
 				if clock().Before(sounding) {
@@ -3173,11 +3174,17 @@ func (c *conversation) pumpAudioChime(ctx context.Context, be backend, slot int,
 				leveled = append(leveled[:0], frame...)
 				lv.Process(leveled)
 				lbuf = encode(lbuf[:0], leveled)
-				c.sendAudio2(be.(ha), lbuf, buf)
+				if unseen > 0 { // echo-jarvis-os: longer than one message carries on two channels
+					c.sendHistory2(ctx, be.(ha), lbuf, buf, 0)
+				} else {
+					c.sendAudio2(be.(ha), lbuf, buf)
+				}
+			} else if unseen > 0 { // echo-jarvis-os
+				c.sendHistory(ctx, be, buf, 0)
 			} else {
 				c.sendAudio(be, buf)
 			}
-			see(frame)
+			see(frame[unseen:])
 		}
 	}
 }
