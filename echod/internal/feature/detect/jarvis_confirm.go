@@ -3,7 +3,7 @@ package detect
 // echo-jarvis-os: the second opinion a wake word needs before it wakes the device (jarvis.Confirm).
 // Every microWakeWord model also runs on the other feature front end, as a twin that only keeps
 // its recent scores; a wake slot's crossing is believed only when its twin reached the rule's At in
-// the last Window frames. The hooks into upstream code are marked "echo-jarvis-os:" in backends.go and
+// the last Window frames, or when it is itself as high as the rule's Sure. The hooks into upstream code are marked "echo-jarvis-os:" in backends.go and
 // engine.go and listed in JARVIS-CHANGES.md.
 
 import (
@@ -153,7 +153,7 @@ func (e *Engine) jarvisVeto(n int, s *slot, score, cutoff float64, now time.Time
 		return false
 	}
 	other, ok := so.secondOpinion(s.model.ID)
-	if !ok || other >= confirmRule.At {
+	if !ok || confirmRule.Believes(score, other) {
 		return false
 	}
 	if score > s.peak {
@@ -163,7 +163,7 @@ func (e *Engine) jarvisVeto(n int, s *slot, score, cutoff float64, now time.Time
 	if now.Sub(s.jarvis.vetoSaid) >= Refractory {
 		s.jarvis.vetoSaid = now
 		slog.Info("wake vetoed", "slot", n+1, "id", s.model.ID, "score", score, "cutoff", cutoff,
-			"second_opinion", other, "needed", confirmRule.At)
+			"second_opinion", other, "needed", confirmRule.At, "sure", confirmRule.Sure)
 	}
 	return true
 }
