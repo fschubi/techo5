@@ -116,6 +116,32 @@ func TestJarvisSureNeedsItsWitness(t *testing.T) {
 	}
 }
 
+// The twin's word is not enough either while the witness says nothing; a word whose witness does not run
+// wakes on its twin alone, and never on being sure.
+func TestJarvisTheTwinNeedsTheWitnessWhileItRuns(t *testing.T) {
+	withRule(t, true)
+	confirmRule.At, confirmRule.Sure, confirmRule.Witness = 0.1, 0.99, "older"
+	for _, tc := range []struct {
+		score, twin, witness float64 // witness under 0: none runs
+		want                 float64
+	}{
+		{0.8, 0.32, 0.19, 0},
+		{0.8, 0.32, 0.3, 0.8},
+		{0.8, 0.32, -1, 0.8},
+		{1, 0, -1, 0},
+	} {
+		e, ob, _ := opinionEngine(t, 0, "w")
+		ob.scores["w"], ob.other["w"] = tc.score, tc.twin
+		if tc.witness >= 0 {
+			ob.other[witnessOf("w")] = tc.witness
+		}
+		e.score(make([]int16, mic.FrameSamples), e.source)
+		if p, _ := e.Detection(0); p != tc.want {
+			t.Errorf("%+v: detected at %v", tc, p)
+		}
+	}
+}
+
 // A word that crosses again just after its wake is the same word, however long it goes on; said again
 // later it is a new one.
 func TestJarvisTheSameWordWakesOnce(t *testing.T) {

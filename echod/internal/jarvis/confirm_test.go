@@ -47,7 +47,10 @@ func TestBelieves(t *testing.T) {
 		{bare, 1, 0, 1, false},
 		{sure, 0.98, 0, 0, false},
 		{sure, 0.99, 0, 0, true},
-		{both, 0.7, 0.1, 0, true}, // the second opinion needs no witness
+		{both, 0.7, 0.1, 0.29, false}, // the second opinion needs the witness as well
+		{both, 0.7, 0.1, 0.3, true},
+		{both, 0.99, 0.32, 0.12, false}, // 23 December, 19:30, a commercial
+		{both, 1, 0.1, 0.3, true},
 		{both, 1, 0, 0.49, false},
 		{both, 1, 0, 0.5, true},
 		{both, 0.98, 0, 1, false},
