@@ -98,6 +98,75 @@ func TestJarvisSureNeedsNoTwin(t *testing.T) {
 	}
 }
 
+// With a witness, a sure crossing wakes only once the witness has heard the word too.
+func TestJarvisSureNeedsItsWitness(t *testing.T) {
+	withRule(t, true)
+	confirmRule.Sure, confirmRule.Witness = 0.99, "older"
+	e, ob, _ := opinionEngine(t, 0, "w")
+	frame := make([]int16, mic.FrameSamples)
+	ob.scores["w"], ob.other["w"], ob.other[witnessOf("w")] = 1, 0, 0.3
+	e.score(frame, e.source)
+	if p, _ := e.Detection(0); p != 0 {
+		t.Fatalf("woke at %v against its witness", p)
+	}
+	ob.other[witnessOf("w")] = 0.6
+	e.score(frame, e.source)
+	if p, _ := e.Detection(0); p != 1 {
+		t.Fatalf("with its witness: got %v, want 1", p)
+	}
+}
+
+// A word that crosses again just after its wake is the same word, however long it goes on; said again
+// later it is a new one.
+func TestJarvisTheSameWordWakesOnce(t *testing.T) {
+	var j jarvisSlot
+	at := time.Now()
+	if j.jarvisSame(at) {
+		t.Fatal("the same word with none before it")
+	}
+	j.firedAt = at
+	for _, tc := range []struct {
+		ms   int
+		want bool
+	}{{1100, true}, {1300, true}, {1450, true}, {1600, true}, {1750, true}, {2000, false}, {2100, false}} {
+		if got := j.jarvisSame(at.Add(time.Duration(tc.ms) * time.Millisecond)); got != tc.want {
+			t.Errorf("%d ms after the wake: the same word %v", tc.ms, got)
+		}
+	}
+	j = jarvisSlot{firedAt: at}
+	if j.jarvisSame(at.Add(sameWord)) {
+		t.Error("a word said again after sameWord is the same word")
+	}
+}
+
+// The witness runs on the word's own front end and leaves with it; one that is not installed is left out.
+func TestJarvisWitnessBookkeeping(t *testing.T) {
+	withRule(t, true)
+	confirmRule.Sure, confirmRule.Witness = 0.99, "older"
+	wasDet, wasFind := twinDetector, findModel
+	t.Cleanup(func() { twinDetector, findModel = wasDet, wasFind })
+	twinDetector = func(microwakeword.Config) (microDetector, error) { return &fixedDet{0.8}, nil }
+	for _, here := range []bool{true, false} {
+		findModel = func(id string) (wake.Model, bool) {
+			return wake.Model{ID: id, Kind: wake.KindMicroWakeWord, Config: microwakeword.Config{FeaturesStepMs: 10}}, here
+		}
+		b := newMicroBackend(true)
+		key := frontKey{10, true}
+		b.dets["w"], b.step["w"] = &fixedDet{}, key
+		b.front(key)
+		b.loadTwin("w", wake.Model{ID: "w"}, key)
+		b.noteTwins()
+		v, ok := b.secondOpinion(witnessOf("w"))
+		if ok != here || here && (v != 0.8 || b.twins[witnessOf("w")].key != key) {
+			t.Errorf("installed %v: witness %v %v", here, v, ok)
+		}
+		b.unload("w")
+		if len(b.twins) != 0 || len(b.fronts) != 0 {
+			t.Errorf("after unload: %d twins, %d front ends", len(b.twins), len(b.fronts))
+		}
+	}
+}
+
 // With the rule off, or for a word without a twin, or in the stop word's slot, a crossing wakes as
 // TECHO5 has it.
 func TestJarvisNoVeto(t *testing.T) {

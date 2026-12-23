@@ -13,6 +13,7 @@ import (
 	"github.com/zserge/microwakeword"
 
 	"github.com/HuskerMinion/techo5/echod/internal/jarvis"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/mwwfront"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 
@@ -70,10 +71,40 @@ func (b *microBackend) loadTwin(id string, m wake.Model, key frontKey) {
 	}
 	b.twins[id] = &twin{det: det, key: k, recent: make([]float64, max(confirmRule.Window, 1))}
 	b.front(k)
+	b.loadWitness(id, key)
+}
+
+// witnessOf is the key a word's witness (jarvis.Confirm) is kept under among the twins: it is one more
+// model that only keeps its recent scores, on the front end the word itself runs on.
+func witnessOf(id string) string { return id + " witness" }
+
+// findModel is an installed model by id; a variable for the tests.
+var findModel = func(id string) (wake.Model, bool) { return wake.Find(wake.Lib().Ours(), id) }
+
+// loadWitness gives id the rule's witness. Without it a crossing always needs the twin.
+func (b *microBackend) loadWitness(id string, key frontKey) {
+	if confirmRule.Sure == 0 || confirmRule.Witness == "" {
+		return
+	}
+	w, ok := findModel(confirmRule.Witness)
+	if !ok || w.Kind != wake.KindMicroWakeWord || mwwfront.StepMs(w.Config.FeaturesStepMs) != key.step {
+		slog.Error("wake word runs without its witness: no such model here", "id", id, "witness", confirmRule.Witness)
+		return
+	}
+	cfg := w.Config
+	cfg.ProbabilityCutoff = neverFires
+	det, err := twinDetector(cfg)
+	if err != nil {
+		slog.Error("wake word runs without its witness", "id", id, "witness", w.ID, "err", err)
+		return
+	}
+	b.twins[witnessOf(id)] = &twin{det: det, key: key, recent: make([]float64, max(confirmRule.Window, 1))}
+	slog.Info("wake word has a witness", "id", id, "witness", w.ID)
 }
 
 func (b *microBackend) unloadTwin(id string) {
 	delete(b.twins, id)
+	delete(b.twins, witnessOf(id))
 }
 
 // feedTwins hands one frame of features from the front end key to the twins on it. A twin that fails
@@ -139,21 +170,57 @@ type secondOpinioner interface {
 // jarvisSlot is a slot's state for the rule.
 type jarvisSlot struct {
 	vetoSaid time.Time // when the last "wake vetoed" line was written
+	firedAt  time.Time // when the slot last woke the device
+	sameAt   time.Time // the last frame taken for the rest of that word
 }
 
-// jarvisVeto is whether slot n's crossing at score is thrown out because its twin does not agree.
+// sameWord is how long after a wake a crossing is still the word that woke, and sameWordGap how long the
+// score may dip before one that went on past it is over. The same word crossed again 1.10 to 1.13 s
+// after its wake (Refractory is 0.8 s), and nobody says it twice in 1.5 s: Home Assistant dropped the
+// second as a duplicate, and the request with it (docs/messungen/2026-12-22-modell-v4.md).
+const (
+	sameWord    = 1500 * time.Millisecond
+	sameWordGap = 200 * time.Millisecond
+)
+
+// jarvisSame is whether a crossing now is the rest of the word that last woke the device.
+func (j *jarvisSlot) jarvisSame(now time.Time) bool {
+	if j.firedAt.IsZero() || now.Sub(j.firedAt) >= sameWord && now.Sub(j.sameAt) >= sameWordGap {
+		return false
+	}
+	if now.Sub(j.sameAt) >= sameWordGap {
+		slog.Info("wake word crossed again, the same word", "after_ms", now.Sub(j.firedAt).Milliseconds())
+	}
+	j.sameAt = now
+	return true
+}
+
+// jarvisVeto is whether slot n's crossing at score is thrown out: it is the rest of the word that just
+// woke the device, or its twin does not agree and it is not sure (jarvis.Confirm).
 // A vetoed frame is followed like one under the threshold for the peak, so the utterance settles into
 // a near miss, its line and its clip (kind nearmiss) as before. Held with mu.
 func (e *Engine) jarvisVeto(n int, s *slot, score, cutoff float64, now time.Time) bool {
 	if !confirmOn || !isWakeSlot(n) {
 		return false
 	}
+	if s.jarvis.jarvisSame(now) {
+		return true
+	}
+	if e.jarvisDoubts(n, s, score, cutoff, now) {
+		return true
+	}
+	s.jarvis.firedAt = now
+	return false
+}
+
+func (e *Engine) jarvisDoubts(n int, s *slot, score, cutoff float64, now time.Time) bool {
 	so, ok := e.backends[s.model.Kind].(secondOpinioner)
 	if !ok {
 		return false
 	}
 	other, ok := so.secondOpinion(s.model.ID)
-	if !ok || confirmRule.Believes(score, other) {
+	witness, _ := so.secondOpinion(witnessOf(s.model.ID))
+	if !ok || confirmRule.Believes(score, other, witness) {
 		return false
 	}
 	if score > s.peak {
@@ -163,7 +230,7 @@ func (e *Engine) jarvisVeto(n int, s *slot, score, cutoff float64, now time.Time
 	if now.Sub(s.jarvis.vetoSaid) >= Refractory {
 		s.jarvis.vetoSaid = now
 		slog.Info("wake vetoed", "slot", n+1, "id", s.model.ID, "score", score, "cutoff", cutoff,
-			"second_opinion", other, "needed", confirmRule.At, "sure", confirmRule.Sure)
+			"second_opinion", other, "needed", confirmRule.At, "sure", confirmRule.Sure, "witness", witness)
 	}
 	return true
 }

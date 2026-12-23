@@ -33,7 +33,27 @@ func TestSureFrom(t *testing.T) {
 			t.Errorf("sureFrom(%q) = %v, want %v", v, got, want)
 		}
 	}
-	if (Confirm{At: 0.1}).Believes(1, 0) {
-		t.Error("without Sure a crossing needs the second opinion however high it is")
+}
+
+func TestBelieves(t *testing.T) {
+	bare, sure := Confirm{At: 0.1}, Confirm{At: 0.1, Sure: 0.99}
+	both := Confirm{At: 0.1, Sure: 0.99, Witness: "w"}
+	for _, tc := range []struct {
+		c                     Confirm
+		score, other, witness float64
+		want                  bool
+	}{
+		{bare, 0.7, 0.1, 0, true},
+		{bare, 1, 0, 1, false},
+		{sure, 0.98, 0, 0, false},
+		{sure, 0.99, 0, 0, true},
+		{both, 0.7, 0.1, 0, true}, // the second opinion needs no witness
+		{both, 1, 0, 0.49, false},
+		{both, 1, 0, 0.5, true},
+		{both, 0.98, 0, 1, false},
+	} {
+		if got := tc.c.Believes(tc.score, tc.other, tc.witness); got != tc.want {
+			t.Errorf("%+v at %v, %v, %v: %v", tc.c, tc.score, tc.other, tc.witness, got)
+		}
 	}
 }
