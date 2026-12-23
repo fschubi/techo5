@@ -15,9 +15,20 @@ import (
 // replays before it): approx at 0.7 with exact at 0.3 as the second opinion kept 182 of 204 spoken
 // words and 4 of 42 TV and radio false wakes; exact at 0.6 alone kept 166 and 6. The second opinion
 // mostly throws out sounds that only one front end mistakes for the word.
+//
+// A score of Sure or more needs no second opinion; 0 is for none so high. Over TV sound the second
+// front end misses most words, and a crossing this high is seldom anything else: with jarvis_v4a, At 0.1
+// and Sure 0.99 kept 204 of 244 words under loud TV sound where At alone kept 110, for one false wake
+// more in 129 clips (docs/messungen/2026-12-22-modell-v4.md).
 type Confirm struct {
 	At     float64
 	Window int
+	Sure   float64
+}
+
+// Believes is whether a crossing at score wakes the device when the second opinion's best is other.
+func (c Confirm) Believes(score, other float64) bool {
+	return other >= c.At || c.Sure > 0 && score >= c.Sure
 }
 
 // DefaultConfirm is the rule measured above. The window is 1.5 s: a word takes about that long, and
@@ -25,9 +36,20 @@ type Confirm struct {
 var DefaultConfirm = Confirm{At: 0.3, Window: 75}
 
 // ConfirmFromEnv is the rule JARVIS_CONFIRM asks for: "off" (or "0") for none, a number for another
-// At, nothing for DefaultConfirm. A value that is not a number in (0, 1] is ignored.
+// At, nothing for DefaultConfirm. A value that is not a number in (0, 1] is ignored. JARVIS_SURE is the
+// rule's Sure, none without it or when it is not such a number.
 func ConfirmFromEnv() (Confirm, bool) {
-	return confirmFrom(os.Getenv("JARVIS_CONFIRM"))
+	c, on := confirmFrom(os.Getenv("JARVIS_CONFIRM"))
+	c.Sure = sureFrom(os.Getenv("JARVIS_SURE"))
+	return c, on
+}
+
+func sureFrom(v string) float64 {
+	s, err := strconv.ParseFloat(strings.ReplaceAll(strings.TrimSpace(v), ",", "."), 64)
+	if err != nil || !(s > 0 && s <= 1) {
+		return 0
+	}
+	return s
 }
 
 func confirmFrom(v string) (Confirm, bool) {

@@ -79,6 +79,25 @@ func TestJarvisVetoUntilTheTwinAgrees(t *testing.T) {
 	}
 }
 
+// A crossing at the rule's Sure wakes the device whatever the twin says; just under it, it does not.
+func TestJarvisSureNeedsNoTwin(t *testing.T) {
+	withRule(t, true)
+	confirmRule.Sure = 0.99
+	e, ob, _ := opinionEngine(t, 0, "hey_jarvis")
+	frame := make([]int16, mic.FrameSamples)
+
+	ob.scores["hey_jarvis"], ob.other["hey_jarvis"] = 0.98, 0
+	e.score(frame, e.source)
+	if p, _ := e.Detection(0); p != 0 {
+		t.Fatalf("a crossing under Sure woke at %v", p)
+	}
+	ob.scores["hey_jarvis"] = 0.99
+	e.score(frame, e.source)
+	if p, _ := e.Detection(0); p != 0.99 {
+		t.Fatalf("a sure crossing: got %v, want 0.99", p)
+	}
+}
+
 // With the rule off, or for a word without a twin, or in the stop word's slot, a crossing wakes as
 // TECHO5 has it.
 func TestJarvisNoVeto(t *testing.T) {

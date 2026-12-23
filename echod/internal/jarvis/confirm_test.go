@@ -26,3 +26,14 @@ func TestConfirmFrom(t *testing.T) {
 		}
 	}
 }
+
+func TestSureFrom(t *testing.T) {
+	for v, want := range map[string]float64{"": 0, "0.99": 0.99, " 0,98 ": 0.98, "1": 1, "0": 0, "1.5": 0, "-1": 0, "off": 0, "NaN": 0} {
+		if got := sureFrom(v); got != want {
+			t.Errorf("sureFrom(%q) = %v, want %v", v, got, want)
+		}
+	}
+	if (Confirm{At: 0.1}).Believes(1, 0) {
+		t.Error("without Sure a crossing needs the second opinion however high it is")
+	}
+}
