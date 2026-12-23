@@ -3,8 +3,9 @@ package detect
 // echo-jarvis-os: the second opinion a wake word needs before it wakes the device (jarvis.Confirm).
 // Every microWakeWord model also runs on the other feature front end, as a twin that only keeps
 // its recent scores; a wake slot's crossing is believed only when its twin reached the rule's At in
-// the last Window frames, or when it is itself as high as the rule's Sure. The hooks into upstream code are marked "echo-jarvis-os:" in backends.go and
-// engine.go and listed in JARVIS-CHANGES.md.
+// the last Window frames, or when it is itself as high as the rule's Sure, and either way only when the
+// rule's Witness has heard the word too. The hooks into upstream code are marked "echo-jarvis-os:" in
+// backends.go and engine.go and listed in JARVIS-CHANGES.md.
 
 import (
 	"log/slog"
@@ -81,9 +82,9 @@ func witnessOf(id string) string { return id + " witness" }
 // findModel is an installed model by id; a variable for the tests.
 var findModel = func(id string) (wake.Model, bool) { return wake.Find(wake.Lib().Ours(), id) }
 
-// loadWitness gives id the rule's witness. Without it a crossing always needs the twin.
+// loadWitness gives id the rule's witness. Without it a crossing always needs the twin (ruleFor).
 func (b *microBackend) loadWitness(id string, key frontKey) {
-	if confirmRule.Sure == 0 || confirmRule.Witness == "" {
+	if confirmRule.Witness == "" {
 		return
 	}
 	w, ok := findModel(confirmRule.Witness)
@@ -162,6 +163,17 @@ func (b *microBackend) secondOpinion(id string) (float64, bool) {
 	return t.best(), true
 }
 
+// ruleFor is the rule for a word whose witness runs, or does not: then the twin alone confirms, as before
+// there was a witness, and no crossing is sure. A word that waited for a witness that is not there would
+// never wake the device.
+func ruleFor(witnessRuns bool) jarvis.Confirm {
+	r := confirmRule
+	if r.Witness != "" && !witnessRuns {
+		r.Witness, r.Sure = "", 0
+	}
+	return r
+}
+
 // secondOpinioner is a backend that keeps twins; microBackend is the only one.
 type secondOpinioner interface {
 	secondOpinion(id string) (float64, bool)
@@ -219,8 +231,8 @@ func (e *Engine) jarvisDoubts(n int, s *slot, score, cutoff float64, now time.Ti
 		return false
 	}
 	other, ok := so.secondOpinion(s.model.ID)
-	witness, _ := so.secondOpinion(witnessOf(s.model.ID))
-	if !ok || confirmRule.Believes(score, other, witness) {
+	witness, runs := so.secondOpinion(witnessOf(s.model.ID))
+	if !ok || ruleFor(runs).Believes(score, other, witness) {
 		return false
 	}
 	if score > s.peak {

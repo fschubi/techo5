@@ -24,6 +24,10 @@ import (
 // Witness is another wake word model that has to have reached WitnessAt for Sure to count: a model can be
 // just as certain of the wrong words, but two that were trained apart seldom are of the same ones. On its first
 // morning jarvis_v4a gave 1.00 to two sentences of a conversation that jarvis_v3e gave 0.04 and 0.29.
+//
+// The second opinion needs the witness too, at the lower WitnessAgrees: on its first evening of TV jarvis_v4a
+// woke three times on the second opinion alone (0.15 to 0.32), and jarvis_v3e gave those 0.12 to 0.19. It cost
+// 1 of 244 words under loud TV sound (docs/messungen/2026-12-23-dartsabend.md).
 type Confirm struct {
 	At      float64
 	Window  int
@@ -34,10 +38,16 @@ type Confirm struct {
 // WitnessAt is the witness's least score. From 0.3 to 0.7 the measured clips came out the same.
 const WitnessAt = 0.5
 
+// WitnessAgrees is the witness's least score for the second opinion to count.
+const WitnessAgrees = 0.3
+
 // Believes is whether a crossing at score wakes the device when the second opinion's best is other and
 // the witness's best is witness.
 func (c Confirm) Believes(score, other, witness float64) bool {
-	return other >= c.At || c.Sure > 0 && score >= c.Sure && (c.Witness == "" || witness >= WitnessAt)
+	if c.Witness == "" {
+		return other >= c.At || c.Sure > 0 && score >= c.Sure
+	}
+	return other >= c.At && witness >= WitnessAgrees || c.Sure > 0 && score >= c.Sure && witness >= WitnessAt
 }
 
 // DefaultConfirm is the rule measured above. The window is 1.5 s: a word takes about that long, and
