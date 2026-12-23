@@ -843,7 +843,9 @@ t5_wifi_unpin() {
 # the link is on a strong 5 GHz radio it keeps scanning, every five minutes, so a 5 GHz radio that comes
 # back (or was never listed: a connected supplicant stops scanning) is found. A move pins the running
 # supplicant to the chosen channel, nothing is saved; if it does not associate there within 30 s it
-# goes back to every band and leaves it for 30 minutes.
+# goes back to every band and leaves it for 30 minutes, and twice as long after each more failure on the
+# same channel, up to a day (echo-jarvis-os): each try takes the link down for half a minute, and an access
+# point that never answers took a Show 8 off the network every 31 minutes, in the middle of requests.
 #
 # A pin outlives the channel it was made for: a router on automatic channels moves its 5 GHz radio
 # (radar on a DFS channel, a channel scan), and a supplicant pinned to the old channel never finds it
@@ -932,15 +934,21 @@ t5_wifi_prefer5() {
 		if [ "${f%%.*}" = "$target" ] && t5_wifi_joined; then
 			log "wifi: on $target MHz"
 			echo "$id $target" > $pin
-			rm -f $pin.miss
+			rm -f $pin.miss /run/techo5/prefer5-fails
 			return 0
 		fi
 	done
-	log "wifi: no association on $target MHz in 30 s; back to every band for 30 minutes"
+	# prefer5-fails: the channel that failed last, and the pause after it in seconds.
+	wait=1800
+	last=$(cat /run/techo5/prefer5-fails 2>/dev/null)
+	[ "${last% *}" = "$target" ] && wait=$((${last#* } * 2))
+	[ "$wait" -gt 86400 ] && wait=86400
+	echo "$target $wait" > /run/techo5/prefer5-fails
+	log "wifi: no association on $target MHz in 30 s; back to every band for $((wait / 60)) minutes"
 	$w set_network "$id" freq_list "" >/dev/null 2>&1
 	$w reassociate >/dev/null 2>&1
 	rm -f $pin $pin.miss
-	echo $((now + 1800)) > /run/techo5/prefer5-after
+	echo $((now + wait)) > /run/techo5/prefer5-after
 }
 
 # t5_ntp_peers: the time servers, as ntpd's -p arguments. Several: busybox ntpd

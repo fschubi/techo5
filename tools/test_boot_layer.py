@@ -1017,5 +1017,36 @@ class WifiConf(unittest.TestCase):
         self.assertIn(b'# mine', get('/w/out/wpa.conf'))
 
 
+class WifiPrefer5Backoff(unittest.TestCase):
+    """echo-jarvis-os: t5_wifi_prefer5 waits twice as long after each move to a channel that never answers."""
+
+    def tries(self, *steps):
+        """Each step is (channel the strong radio is on, channel the link ends up on): the pauses in seconds."""
+        script = ['log() { echo "log: $*"; }', '. /src/techo5-lib.sh', 'rm -rf /run/techo5; mkdir -p /run/techo5',
+                  'sleep() { :; }', 't5_wifi_joined() { return 0; }',
+                  'iw() { echo "freq: $(cat /t/on).0"; echo "signal: -68 dBm"; }',
+                  'wpa_cli() { shift 4; case "$1" in list_networks) printf "h\\n0\\thome\\tany\\t[CURRENT]\\n";; '
+                  'status) echo ssid=home;; scan_results) printf "h\\nap\\t$(cat /t/strong)\\t-36\\t[]\\thome\\n";; '
+                  'reassociate) cat /t/ends > /t/on;; esac; }']
+        for strong, ends in steps:
+            script.append('mkdir -p /t; echo %s > /t/strong; echo %s > /t/ends; echo 5580 > /t/on; '
+                          'rm -f /run/techo5/prefer5-after /run/techo5/prefer5-pin; up=$(cut -d. -f1 /proc/uptime); '
+                          't5_wifi_prefer5; a=$(cat /run/techo5/prefer5-after 2>/dev/null || echo $up); '
+                          'echo "pause $(((a - up + 30) / 60))"' % (strong, ends))
+        rc, out = sh('\n'.join(script))
+        self.assertEqual(rc, 0, out)
+        return [int(z.split()[1]) for z in out.splitlines() if z.startswith('pause ')], out
+
+    def test_doubles_up_to_a_day(self):
+        got, out = self.tries(*[(5180, 5580)] * 8)
+        self.assertEqual(got, [30, 60, 120, 240, 480, 960, 1440, 1440], out)
+        self.assertIn('back to every band for 60 minutes', out)
+
+    def test_another_channel_or_a_success_starts_over(self):
+        got, out = self.tries((5180, 5580), (5180, 5580), (5260, 5580), (5180, 5580), (5180, 5180), (5180, 5580))
+        self.assertEqual(got, [30, 60, 30, 30, 0, 30], out)
+        self.assertIn('log: wifi: on 5180 MHz', out)
+
+
 if __name__ == '__main__':
     unittest.main()
