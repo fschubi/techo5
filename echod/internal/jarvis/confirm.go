@@ -35,8 +35,10 @@ type Confirm struct {
 	Witness string
 }
 
-// WitnessAt is the witness's least score. From 0.3 to 0.7 the measured clips came out the same.
-const WitnessAt = 0.5
+// WitnessAt is the witness's least score for Sure to count. It was 0.5 until a sentence of a darts commentator
+// got 0.99 from jarvis_v4a and 0.73 from jarvis_v3e; 0.85 keeps 198 of 244 words under loud TV sound where
+// 0.5 kept 202 (docs/messungen/2026-12-23-dartsabend.md).
+const WitnessAt = 0.85
 
 // WitnessAgrees is the witness's least score for the second opinion to count.
 const WitnessAgrees = 0.3

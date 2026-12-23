@@ -109,7 +109,7 @@ func TestJarvisSureNeedsItsWitness(t *testing.T) {
 	if p, _ := e.Detection(0); p != 0 {
 		t.Fatalf("woke at %v against its witness", p)
 	}
-	ob.other[witnessOf("w")] = 0.6
+	ob.other[witnessOf("w")] = 0.9
 	e.score(frame, e.source)
 	if p, _ := e.Detection(0); p != 1 {
 		t.Fatalf("with its witness: got %v, want 1", p)

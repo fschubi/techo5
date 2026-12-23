@@ -51,8 +51,8 @@ func TestBelieves(t *testing.T) {
 		{both, 0.7, 0.1, 0.3, true},
 		{both, 0.99, 0.32, 0.12, false}, // 23 December, 19:30, a commercial
 		{both, 1, 0.1, 0.3, true},
-		{both, 1, 0, 0.49, false},
-		{both, 1, 0, 0.5, true},
+		{both, 0.996, 0, 0.73, false},
+		{both, 1, 0, 0.85, true},
 		{both, 0.98, 0, 1, false},
 	} {
 		if got := tc.c.Believes(tc.score, tc.other, tc.witness); got != tc.want {
