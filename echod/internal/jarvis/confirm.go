@@ -20,15 +20,24 @@ import (
 // front end misses most words, and a crossing this high is seldom anything else: with jarvis_v4a, At 0.1
 // and Sure 0.99 kept 204 of 244 words under loud TV sound where At alone kept 110, for one false wake
 // more in 129 clips (docs/messungen/2026-12-22-modell-v4.md).
+//
+// Witness is another wake word model that has to have reached WitnessAt for Sure to count: a model can be
+// just as certain of the wrong words, but two that were trained apart seldom are of the same ones. On its first
+// morning jarvis_v4a gave 1.00 to two sentences of a conversation that jarvis_v3e gave 0.04 and 0.29.
 type Confirm struct {
-	At     float64
-	Window int
-	Sure   float64
+	At      float64
+	Window  int
+	Sure    float64
+	Witness string
 }
 
-// Believes is whether a crossing at score wakes the device when the second opinion's best is other.
-func (c Confirm) Believes(score, other float64) bool {
-	return other >= c.At || c.Sure > 0 && score >= c.Sure
+// WitnessAt is the witness's least score. From 0.3 to 0.7 the measured clips came out the same.
+const WitnessAt = 0.5
+
+// Believes is whether a crossing at score wakes the device when the second opinion's best is other and
+// the witness's best is witness.
+func (c Confirm) Believes(score, other, witness float64) bool {
+	return other >= c.At || c.Sure > 0 && score >= c.Sure && (c.Witness == "" || witness >= WitnessAt)
 }
 
 // DefaultConfirm is the rule measured above. The window is 1.5 s: a word takes about that long, and
@@ -37,10 +46,11 @@ var DefaultConfirm = Confirm{At: 0.3, Window: 75}
 
 // ConfirmFromEnv is the rule JARVIS_CONFIRM asks for: "off" (or "0") for none, a number for another
 // At, nothing for DefaultConfirm. A value that is not a number in (0, 1] is ignored. JARVIS_SURE is the
-// rule's Sure, none without it or when it is not such a number.
+// rule's Sure, none without it or when it is not such a number, and JARVIS_WITNESS the id of its Witness.
 func ConfirmFromEnv() (Confirm, bool) {
 	c, on := confirmFrom(os.Getenv("JARVIS_CONFIRM"))
 	c.Sure = sureFrom(os.Getenv("JARVIS_SURE"))
+	c.Witness = strings.TrimSpace(os.Getenv("JARVIS_WITNESS"))
 	return c, on
 }
 
