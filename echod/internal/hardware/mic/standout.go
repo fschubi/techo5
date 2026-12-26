@@ -32,6 +32,7 @@ type standout struct {
 	floor float32
 	sum   float64
 	n     int
+	hiss  hiss // echo-jarvis-os: what a whisper is measured by (jarvis_hiss.go)
 
 	mu     sync.Mutex
 	blocks [standoutBlocks]float32 // dB over the floor, newest at at-1
@@ -63,6 +64,7 @@ func (s *standout) add(frame []int16, least float32) {
 	}
 	if s.fresh.Swap(false) {
 		s.lp, s.hp, s.floor, s.sum, s.n = [levelPoles]float32{}, 0, 0, 0, 0
+		s.hiss.prev, s.hiss.floor, s.hiss.sum = 0, 0, 0 // echo-jarvis-os
 	}
 	frameDur := float64(len(frame)) / Rate
 	down := float32(1 - math.Exp(-frameDur/floorFall.Seconds()))
@@ -87,6 +89,7 @@ func (s *standout) add(frame []int16, least float32) {
 
 	s.sum += band / float64(len(frame))
 	s.n++
+	s.hiss.add(frame, down, up) // echo-jarvis-os
 	if s.n < standoutBlock {
 		return
 	}
@@ -96,10 +99,12 @@ func (s *standout) add(frame []int16, least float32) {
 	if mean := math.Sqrt(s.sum / float64(s.n)); s.floor > 0 && mean > float64(s.floor) {
 		over = float32(min(20*math.Log10(mean/float64(s.floor)), standoutMax))
 	}
+	hissed := s.hiss.reading(s.n) // echo-jarvis-os
 	s.sum, s.n = 0, 0
 
 	s.mu.Lock()
 	s.blocks[s.at] = over
+	s.hiss.blocks[s.at] = hissed // echo-jarvis-os
 	s.at = (s.at + 1) % len(s.blocks)
 	s.filled = s.filled || s.at == 0
 	s.mu.Unlock()
@@ -171,6 +176,9 @@ func (s *Source) StandoutMean(d time.Duration) float64 {
 	if !s.standout.on.Load() {
 		return math.NaN()
 	}
-	_, mean := s.standout.over(d)
+	top, mean := s.standout.over(d)
+	if top < hissUnder { // echo-jarvis-os: a whisper, told by its hiss (jarvis_hiss.go)
+		return s.standout.hissOver(d)
+	}
 	return mean
 }
