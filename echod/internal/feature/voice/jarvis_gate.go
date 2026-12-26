@@ -83,6 +83,7 @@ type jarvisGate struct {
 	slot  int
 	level float64
 	jg    *jarvisGreeter
+	made  time.Time
 
 	started time.Time // the first frame held back
 	open    bool
@@ -103,7 +104,7 @@ func jarvisGateFor(turn string, slot int, jg *jarvisGreeter) *jarvisGate {
 	if jg == nil || gateLevel <= 0 {
 		return nil
 	}
-	return &jarvisGate{turn: turn, slot: slot, level: gateLevel, jg: jg}
+	return &jarvisGate{turn: turn, slot: slot, level: gateLevel, jg: jg, made: greetClock()}
 }
 
 // frame is what of frame is sent now: frame itself, nothing (nil) while it is held back, or, as the
@@ -115,6 +116,10 @@ func (g *jarvisGate) frame(frame []int16) (out []int16, quiet bool) {
 	}
 	if g.ended {
 		return nil, false
+	}
+	g.level = gateLevel
+	if wordWhispered(g.slot, g.made) {
+		g.level *= whisperGate
 	}
 	if g.jg.talking && g.jg.loudest >= dbfs(g.level) {
 		g.open = true

@@ -17,6 +17,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/jarvis/voiceid"
+	"github.com/HuskerMinion/techo5/echod/internal/jarvis/whisper"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 )
@@ -81,6 +82,10 @@ func rememberKnown(cl *clip) {
 func jarvisWho(slot int, cl *clip) {
 	pcm := cl.pcm
 	safe.Go("wake voice", func() {
+		// The word itself, where the voice is measured (voiceid): what the greeting holds a quiet room
+		// against, and what tells a whisper (voice/jarvis_whisper.go).
+		word := pcm[max(len(pcm)-voiceWordFrom, 0):max(len(pcm)-voiceWordTo, 0)]
+		voice.JarvisWord(slot, whisper.Word(word))
 		p := voices()
 		if p == nil {
 			return
@@ -91,9 +96,6 @@ func jarvisWho(slot int, cl *clip) {
 			slog.Info("wake voice: too little heard", "slot", slot+1)
 			return
 		}
-		// The word itself, where the voice is measured (voiceid): what the greeting holds a quiet room
-		// against.
-		word := pcm[max(len(pcm)-voiceWordFrom, 0):max(len(pcm)-voiceWordTo, 0)]
 		voice.JarvisNamed(slot, g.Name, voice.JarvisWordDB(word))
 		name := g.Name
 		if name == "" {

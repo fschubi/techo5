@@ -786,6 +786,9 @@ func (c *conversation) turnEvent(e event) {
 	case evJarvisQuiet: // echo-jarvis-os: jarvis_gate.go
 		c.jarvisQuiet(e)
 
+	case evJarvisWhisper: // echo-jarvis-os: jarvis_whisper.go
+		c.jarvisWhispers(e)
+
 	case evLookHere:
 		if c.phase != phaseIdle {
 			c.lookHere = true
@@ -1399,6 +1402,7 @@ func (c *conversation) start(n nextTurn) (started bool) {
 	c.woke = n.woke
 	c.asked = n.asked
 	lastSpeaker.opens(slot, n.woke, n.followUp, n.at) // echo-jarvis-os: who asked, for Home Assistant (jarvis_speaker.go)
+	jarvisWhisperOpens()                              // echo-jarvis-os: answered as loud as ever until a whisper is heard (jarvis_whisper.go)
 	c.opened = n.at
 	if c.opened.IsZero() {
 		c.opened = c.now()
@@ -2529,6 +2533,12 @@ func (c *conversation) pumpWake(ctx context.Context, be backend, slot int, follo
 	}
 	jg := c.jarvisGreeter(slot, followUp, deafUntil) // echo-jarvis-os: "Ja, <Name>?" (jarvis_greet.go)
 	jgate := jarvisGateFor(id, slot, jg)             // echo-jarvis-os: nothing sent until somebody talks (jarvis_gate.go)
+	jw := jarvisWhisperFor(slot, followUp)           // echo-jarvis-os: a whisper is answered quietly (jarvis_whisper.go)
+	defer func() {
+		if jw.whispered() {
+			c.post(event{kind: evJarvisWhisper, text: id})
+		}
+	}()
 	var said saidCheck
 	heardOut := func() {
 		watching = false
@@ -2737,6 +2747,9 @@ func (c *conversation) pumpWake(ctx context.Context, be backend, slot int, follo
 				c.sendAudio(be, buf)
 			}
 			see(frame[unseen:])
+			if !watching { // echo-jarvis-os: not the wake sound, which has a pitch
+				jw.frame(frame[unseen:])
+			}
 		}
 	}
 }
