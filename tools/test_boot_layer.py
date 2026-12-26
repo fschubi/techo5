@@ -1403,7 +1403,7 @@ class WifiPrefer5Backoff(unittest.TestCase):
     def tries(self, *steps):
         """Each step is (channel the strong radio is on, channel the link ends up on): the pauses in seconds."""
         script = ['log() { echo "log: $*"; }', '. /src/techo5-lib.sh', 'rm -rf /run/techo5; mkdir -p /run/techo5',
-                  'sleep() { :; }', 't5_wifi_joined() { return 0; }',
+                  'sleep() { :; }', 't5_wifi_joined() { return 0; }', 't5_wifi_seen() { return 0; }',
                   'iw() { echo "freq: $(cat /t/on).0"; echo "signal: -68 dBm"; }',
                   'wpa_cli() { shift 4; case "$1" in list_networks) printf "h\\n0\\thome\\tany\\t[CURRENT]\\n";; '
                   'status) echo ssid=home;; scan_results) printf "h\\nap\\t$(cat /t/strong)\\t-36\\t[]\\thome\\n";; '
