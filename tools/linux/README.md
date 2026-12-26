@@ -35,7 +35,7 @@ and `/etc/dropbear` point at `/run` and `/data`.
 
 Inside the rootfs: busybox init (`etc/inittab`) runs `etc/techo5/boot.sh`
 once (devices, USB serial, Wi-Fi, clock, SSH, the slot-trial watcher, a
-network keeper that reboots after 15 minutes without an address), then keeps
+network keeper that reboots after 15 minutes without an address, though not while something like an alarm is ringing), then keeps
 `techo5-run` (the daemon) and `techo5-console` (root shell on the USB COM
 port) alive. The daemon is `/usr/local/bin/techo5`; the LineageOS `vendor`
 tree (Wi-Fi/BT modules, firmware, audio tuning) is copied in as `/vendor`.
@@ -72,7 +72,7 @@ Kernel/initramfs updates are separate: they are a `fastboot flash boot`
 Inputs (kept out of the repo, in `inputs/` or `$TECHO5_INPUTS`; [docs/building.md](../../docs/building.md) says where each comes from):
 
 - `boot-lineage-18.1-20260904-cronos.img` — LineageOS boot image (kernel + header)
-- `alpine-minirootfs-3.24.2-armv7.tar.gz`, `busybox.static` (from `busybox-static-1.37.0-r32.apk`)
+- `alpine-minirootfs-3.24.2-armv7.tar.gz`, `busybox.static` (from `busybox-static-1.37.0-r35.apk`)
 - `apks/`, `apks312/` — the packages in `packages.txt` (initramfs) and the
   wpa_supplicant 2.9 set (both)
 - no vendor tree: images don't carry LineageOS's drivers and firmware. Each unit keeps its own in the

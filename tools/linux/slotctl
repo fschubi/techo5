@@ -19,7 +19,7 @@
 #
 # The initramfs writes the name of the slot it booted into /run/techo5/slot.
 #
-# The 2nd gen Show 5 on TECHO5's Linux 6.18 (cronos) has a pair of its own: slots/618 and slots/618b,
+# The Show 5s (cronos, checkers) and the Echo Spot (rook) on TECHO5's Linux 6.18 have a pair of their own: slots/618 and slots/618b,
 # /store/active618 (absent: 618), the same state files and the same three tries. When the booted slot
 # is 618 or 618b, every command works on that pair and never on a, b or active, which are the 4.9
 # kernel's way back; from any other root nothing is written. Its release init (tools/linux/mt8163/
@@ -58,6 +58,8 @@ usage: slotctl [-s store] <command>
   switch <a|b>            boot this slot next; a bad slot goes back on trial (with the boot
                           layer, any slot switched to is on trial until it commits again)
   rollback                mark the booted slot bad and boot the other, good, one next
+  use618 <618|618b>       from the 4.9 kernel: make a good 6.18 slot the one the 6.18 init boots next
+                          (writes active618 only; for `techo5 tools kernel restore --to-6.18`)
   follow                  with the boot layer: name the slot it booted active, after it fell
                           back from the active one (run at every boot)
   rescue [off]            stay in the initramfs at the next boot (one boot only)
@@ -367,16 +369,23 @@ cmd_next() {
 	return 1
 }
 
-# install_check_618 <tarball>: a 6.18 root for the 2nd gen Show 5, checked before anything is emptied
-# (the init checks the key and the kernel release again at every boot, and the daemon refuses one
-# for another board): T5_BOARD=cronos618, T5_ROOTFS_KEY=arm-cronos618, and a kernel-release.
+# install_check_618 <tarball>: a 6.18 root for the board the running root is for, checked before anything is
+# emptied (the init checks the key and the kernel release again at every boot, and the daemon refuses one
+# for another board). The running root is the booted slot of the pair; its etc/techo5/device.conf names the
+# board: cronos618 (the 2nd gen Show 5), checkers618 (the 1st gen) or rook618 (the Echo Spot). The tarball must say T5_BOARD=<that board>,
+# T5_ROOTFS_KEY=arm-<that board>, and carry a kernel-release.
 install_check_618() {
+	rb=$(sed -n 's/^T5_BOARD=//p' "$STORE/slots/$(booted)/etc/techo5/device.conf" 2>/dev/null | tail -1 | tr -d ' \r\t"')
+	case "$rb" in
+	cronos618|checkers618|rook618) ;;
+	*) die "the running root names no 6.18 board (T5_BOARD=${rb:-none}); nothing installed";;
+	esac
 	case "$1" in *.gz|*.tgz) z=-z;; *.xz) z=-J;; *) z=;; esac
 	conf=$({ tar $z -xOf "$1" ./etc/techo5/device.conf || tar $z -xOf "$1" etc/techo5/device.conf; } 2>/dev/null)
-	printf '%s\n' "$conf" | grep -qx 'T5_ROOTFS_KEY=arm-cronos618' ||
-		die "$1 is not an arm-cronos618 root (T5_ROOTFS_KEY); nothing installed"
-	printf '%s\n' "$conf" | grep -qx 'T5_BOARD=cronos618' ||
-		die "$1 is not for board cronos618 (T5_BOARD); nothing installed"
+	printf '%s\n' "$conf" | grep -qx "T5_ROOTFS_KEY=arm-$rb" ||
+		die "$1 is not an arm-$rb root (T5_ROOTFS_KEY); nothing installed"
+	printf '%s\n' "$conf" | grep -qx "T5_BOARD=$rb" ||
+		die "$1 is not for board $rb (T5_BOARD); nothing installed"
 	tar $z -tf "$1" 2>/dev/null | grep -Eqx '(\./)?etc/techo5/kernel-release' ||
 		die "$1 carries no etc/techo5/kernel-release; nothing installed"
 }
@@ -404,9 +413,10 @@ cmd_install() {
 		install_check_618 "$tar"
 	else
 		# The a/b pair boots the vendor kernel: a root made for the 6.18 pair (its modules, its init's
-		# slot layout) would not boot there, on a store that names no board (cronos) as on any other.
+		# slot layout) would not boot there, on a store that names no board (cronos, the Spot) as on any
+		# other. Any 6.18 root: an arm-<board>618 key or a <board>618 board (cronos618, checkers618, rook618).
 		{ tar $z -xOf "$tar" ./etc/techo5/device.conf || tar $z -xOf "$tar" etc/techo5/device.conf; } 2>/dev/null |
-			grep -qx 'T5_ROOTFS_KEY=arm-cronos618' &&
+			grep -Eqx 'T5_ROOTFS_KEY=arm-[A-Za-z0-9_-]*618|T5_BOARD=[A-Za-z0-9_-]*618' &&
 			die "$tar is a root for the 6.18 slots (618/618b), not for slot $t; nothing installed"
 	fi
 	# Checked in the tarball, before the other slot (the one to fall back on) is emptied.
@@ -489,6 +499,26 @@ cmd_switch() {
 	done_writing
 	echo "slotctl: next boot: slot $s ($(state $s))"
 	bootctl_q set-active $s
+}
+
+# use618 runs on the 4.9 kernel (booted a or b): it names the 6.18 slot the 6.18 init boots next, in
+# active618 and nowhere else (a, b and active are not touched). The slot must be whole and good: it
+# committed on 6.18 before.
+cmd_use618() {
+	[ "$FAM" = ab ] || die "use618 runs from the 4.9 kernel's slots a and b, not from the 6.18 pair"
+	s=$1
+	case "$s" in 618|618b) ;; *) usage;; esac
+	[ -d "$STORE/slots/$s" ] || die "slot $s is empty"
+	[ "$(state $s)" = good ] || die "slot $s is $(state $s), not good; nothing is changed"
+	writable
+	# a failed put (a directory where the temporary file goes, a full store) or a selector that does not
+	# read back as $s is a failure, reported after the store is put back as it was
+	u_ok=1
+	put "$STORE/active618" "$s" || u_ok=
+	[ -n "$u_ok" ] && [ "$(head -n 1 "$STORE/active618" 2>/dev/null)" = "$s" ] || u_ok=
+	done_writing
+	[ -n "$u_ok" ] || die "could not make slot $s the next 6.18 slot: $STORE/active618 is $(head -n 1 "$STORE/active618" 2>/dev/null || echo unreadable)"
+	echo "slotctl: the 6.18 kernel boots slot $s next"
 }
 
 cmd_rollback() {
@@ -631,7 +661,7 @@ while [ $# -gt 0 ]; do
 done
 [ $# -gt 0 ] || usage
 cmd=$1; shift
-case "$cmd" in install|switch|rollback|commit|next|status|follow) pick_family "$cmd";; esac
+case "$cmd" in install|switch|rollback|commit|next|status|follow|use618) pick_family "$cmd";; esac
 case "$cmd" in
 status) cmd_status;;
 next) cmd_next;;
@@ -639,6 +669,7 @@ install) cmd_install "$@";;
 commit) cmd_commit;;
 switch) cmd_switch "$@";;
 rollback) cmd_rollback;;
+use618) cmd_use618 "$@";;
 follow) cmd_follow;;
 rescue) cmd_rescue "$@";;
 rw) writable; WAS_RO=; echo "slotctl: $STORE writable";;

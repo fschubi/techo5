@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/bluetooth"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/firstrun"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/setup"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/web"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
@@ -90,6 +92,9 @@ type Improv struct {
 
 	mu   sync.Mutex
 	open bool
+	// byPress is whether the offer that is open lets the phone in on a press: one made by itself, not one
+	// asked for with the mute button.
+	byPress bool
 
 	// cannot is set once neither bluetoothd nor the proxy's radio can advertise (ErrCannotOffer):
 	// that does not change while the kernel stays the same, so it is said once and not tried again.
@@ -119,7 +124,11 @@ func (m *Improv) Start(context.Context) error {
 	if !Here {
 		return nil
 	}
-	m.listen.Do(func() { buttons.Get().Events.Listen(m.button) })
+	m.listen.Do(func() {
+		buttons.Get().Events.Listen(m.button)
+		// An add-on that claimed the action button leaves it the press.
+		buttons.Await(m.awaits)
+	})
 	return nil
 }
 
@@ -150,6 +159,14 @@ func (m *Improv) button(e buttons.Event) {
 		default:
 		}
 	}
+}
+
+// awaits is whether e may be the press that lets the phone in: any of the action button's while an offer
+// made by itself is open, so that a double press is not the phone's first and somebody else's second.
+func (m *Improv) awaits(e buttons.Event) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return e.Name == buttons.Action && m.open && m.byPress
 }
 
 func (m *Improv) isOpen() bool {
@@ -233,7 +250,7 @@ func (m *Improv) session(ctx context.Context, w why) bool {
 		return false
 	}
 	m.mu.Lock()
-	m.open = true
+	m.open, m.byPress = true, w != asked
 	m.mu.Unlock()
 	defer func() {
 		m.mu.Lock()
@@ -410,8 +427,16 @@ func (m *Improv) session(ctx context.Context, w why) bool {
 			}
 			url := r.url
 			slog.Info("improv: joined", "setup", url)
-			s.setState(proto.Provisioned)
+			// The address handed back is the setup page's, so the page is put up for it: off, it
+			// answered nothing and the phone's link went nowhere. The page still lets nobody in
+			// without the press on the device, as it always does.
+			if url != "" {
+				openSetup()
+			}
+			// The result goes before the state: the web SDK behind improv-wifi.com draws its last page on
+			// Provisioned and does not draw it again, so an address that comes after gets no link.
 			s.result(proto.Result(proto.CmdWiFiSettings, url))
+			s.setState(proto.Provisioned)
 			// Stop taking pairings at once now that it is provisioned. The bond the central made
 			// stays until the window closes (Close removes it): removing it now would disconnect a
 			// central still reading the result during doneHold.
@@ -615,19 +640,15 @@ func (s *run) command(ctx context.Context, b []byte) (proto.WiFi, bool) {
 		if err != nil {
 			slog.Warn("improv: scan failed", "err", err)
 		}
-		for _, n := range nets {
-			secured := "NO"
-			if n.Secured {
-				secured = "YES"
-			}
-			s.result(proto.Result(proto.CmdScan, n.SSID, strconv.Itoa(n.Signal), secured))
-		}
-		s.result(proto.Result(proto.CmdScan))
+		s.result(scanResult(nets))
 	default:
 		s.setError(proto.ErrUnknownCommand)
 	}
 	return proto.WiFi{}, false
 }
+
+// openSetup puts the setup page up for the address Improv hands back (a variable for the tests).
+var openSetup = func() { setup.Get().Open() }
 
 // setupURL is the setup page at the address the device now has: where the phone is sent next.
 // A join is done once the network is associated, and the lease comes after: it waits up to leaseWait
@@ -705,4 +726,30 @@ func resetTimer(t *time.Timer, d time.Duration) {
 		}
 	}
 	t.Reset(d)
+}
+
+// scanResult is the one result a scan is answered with: for each network its name, its signal and how
+// it is secured, the strongest first. A result holds 255 bytes, so the weakest are left out when there
+// are more than fit; a network is never cut in half.
+func scanResult(nets []wifi.Network) []byte {
+	sort.SliceStable(nets, func(i, j int) bool { return nets[i].Signal > nets[j].Signal })
+	var strs []string
+	size := 0
+	for _, n := range nets {
+		auth := "NO"
+		if n.Secured {
+			auth = "WPA2"
+		}
+		trio := []string{n.SSID, strconv.Itoa(n.Signal), auth}
+		need := 0
+		for _, t := range trio {
+			need += 1 + len(t)
+		}
+		if len(n.SSID) > 255 || size+need > 255 {
+			continue
+		}
+		size += need
+		strs = append(strs, trio...)
+	}
+	return proto.Result(proto.CmdScan, strs...)
 }

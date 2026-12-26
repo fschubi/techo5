@@ -48,6 +48,10 @@ const (
 // Source is the capture stream. Listeners receive mono frames; a listener that cannot keep up
 // misses frames rather than stalling the reader.
 type Source struct {
+	// aspState gives the daemon's state flags (asp.State*) for a 0xA6 External helper. It is set by
+	// the boot code, which can see the voice and speaker packages this one cannot import.
+	aspState atomic.Pointer[func() uint16]
+
 	// The hardware, taken by Start and let go by Close. Nil in between: the handle outlives the
 	// device so that a restart can take it again without every listener being rebuilt.
 	devMu sync.Mutex
@@ -710,16 +714,34 @@ func Mono(raw []byte) []int16 {
 func captureDevice() (int, int, alsa.Config, error) {
 	cfg := alsa.Config{Channels: Channels, Rate: Rate, Format: alsa.FormatS24_3LE,
 		Bits: Bits, PeriodSize: period, Periods: periods}
-	if layout.Board == "cronos" {
-		card, device, found, err := alsa.FindPCM("mt8163cronos", "Microphones", true)
+	if id := namedCaptureCard(layout.Board, layout.CheckersMainline(), layout.SpotMainline()); id != "" {
+		card, device, found, err := alsa.FindPCM(id, "Microphones", true)
 		if err != nil {
 			return 0, 0, cfg, fmt.Errorf("mic: selecting capture: %w", err)
 		}
 		if found {
-			// Match the FPGA's complete ring; application frames remain 20 ms.
+			// Match the FPGA's complete ring; application frames remain 20 ms. The Spot's 6.18
+			// capture is the same amzn-spi driver as the Show 5's.
 			cfg.PeriodSize, cfg.Periods = 257, 10
 			return card, device, cfg, nil
 		}
 	}
-	return Card, fallbackDevice(layout.CronosMainline()), cfg, nil
+	return Card, fallbackDevice(layout.ShowMainline() || layout.SpotMainline()), cfg, nil
+}
+
+// namedCaptureCard is the id of the card whose "Microphones" stream captureDevice finds by name, or
+// empty where the board's own device number is used. The 2nd gen Show 5 looks on either kernel (only
+// 6.18 names its card mt8163cronos); the Echo Spot only on 6.18, where its card is mt8163rook and the
+// stream is hw:0,1 (on 4.9 it is device 22). The 1st gen Show 5 likewise only on 6.18, as
+// mt8163checkers.
+func namedCaptureCard(board string, checkersMainline, spotMainline bool) string {
+	switch {
+	case board == "cronos":
+		return "mt8163cronos"
+	case board == "checkers" && checkersMainline:
+		return "mt8163checkers"
+	case board == "rook" && spotMainline:
+		return "mt8163rook"
+	}
+	return ""
 }

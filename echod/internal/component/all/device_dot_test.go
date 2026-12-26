@@ -3,10 +3,21 @@
 package all
 
 import (
+	"runtime"
+	"slices"
+
+	"github.com/HuskerMinion/techo5/echod/internal/feature/clockdisplay"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 )
+
+// The clock display's entities are put up where the Echo Dot 4th gen with clock's readout is found at run
+// time (feature/clockdisplay), on any Dot build. A test machine has none: the inventory is taken as on a
+// unit that has one, so a clock display that stopped registering is caught.
+func init() { clockdisplay.Here = func() bool { return true } }
 
 // notOnThisDevice is what the Echo Dot does not put up: it has no screen and no camera.
 var notOnThisDevice = append([]string{
@@ -21,7 +32,7 @@ var notOnThisDevice = append([]string{
 	"slideshow_folder", "slideshow_interval", "slideshow_exclude", "slideshow_memories", "slideshow_scan", "slideshow_source", "slideshow_sources",
 	"slideshow_mode", "slideshow_screensaver_idle", "slideshow_screensaver_overlay", "slideshow_screensaver_position", "slideshow_screensaver_hide", "slideshow_screensaver_show", "slideshow_screensaver_weather",
 	"slideshow_shuffle", "slideshow_subfolders", "slideshow_weather_art_mode", "slideshow_whole_photo", "slideshow_pairs", "slideshow_caption", "slideshow_countdown", "immich_favorites", "immich_from", "immich_person", "immich_to", "talk_back", "weather_alerts",
-	"screen_clock_tap", "screen_dashboard_return", "screen_dashboard_tiles", "screen_dashboard_layout", "screen_dashboard_handle", "screen_clock_style_swipe", "screen_volume_swipe", "screen_night_tap_lifts", "screen_night_info", "screen_night_alarm",
+	"screen_clock_tap", "screen_dashboard_return", "screen_dashboard_tiles", "screen_dashboard_layout", "screen_dashboard_handle", "screen_dashboard_drawn_layout", "screen_clock_style_swipe", "screen_volume_swipe", "screen_night_tap_lifts", "screen_night_info", "screen_night_alarm",
 	"screen_font", "screen_text_size", "screen_power", "screen_touched", "screen_ignores_room_lights", "tessera_screen",
 	"screen_camera_picture", "screen_camera_strips", "screen_camera_strips_shade",
 	"calendar_opens_on", "calendar_day_timeline", "calendar_coming_up_refined", "calendar_month_details", "calendar_event_icons", "calendar_countdowns", "calendar_week_view", "calendar_chip_size", "calendar_next_up", "calendar_dashboard_events", "calendar_next_up_within", "calendar_weather", "calendar_week_starts_monday",
@@ -31,7 +42,13 @@ var notOnThisDevice = append([]string{
 // all_test.go's stand-in for a missing TAS5805M comes too late for the media player, built before it.
 // louder_top_volume is put up where a tuning set has a lift for it (hardware/speaker/louder_top.go):
 // the Dot 2nd gen's, not the Dot 3rd gen's (donut), which plays untuned.
-var deviceSpecific = append(append(append(append(append(append(append(actionButton(), "airplay", "airplay_sets_volume", "spotify_connect"), speakerGain()...), louderTop()...), jackSleep()...), audioOutput()...), presence()...), boardTemp()...)
+var deviceSpecific = slices.Concat(actionButton(), []string{"airplay", "airplay_sets_volume", "spotify_connect"},
+	speakerGain(), louderTop(), jackSleep(), audioOutput(), presence(), timerStyle(), boardTemp(), clockDisplay)
+
+// clockDisplay is the Echo Dot 4th gen with clock's readout (feature/clockdisplay): on, brightness,
+// adaptive brightness, and its 12 or 24 hours, the screen's setting, which the Dot has no
+// screen_clock_format for.
+var clockDisplay = []string{"clock_display", "clock_display_brightness", "clock_display_adaptive_brightness", "clock_display_format"}
 
 // speakerGain is speaker_gain where the build's path carries it. On the Echo Dot 4th gen it is the
 // TAS5805M's own control (hardware/speaker/gain.go), put up only where the amplifier is listed on i2c,
@@ -54,10 +71,10 @@ func actionButton() []string {
 	return nil
 }
 
-// bluetooth_secure_connections is not put up on the Echo Pop, which has them off for good
-// (feature/btaudio/secureconn.go).
+// bluetooth_secure_connections is not put up on the Echo Pop, nor on the Echo Dot 4th gen on mainline
+// 6.18 (arm64), which have them off for good (feature/btaudio/secureconn.go).
 func noSecureConnections() []string {
-	if layout.Churro() {
+	if layout.Churro() || layout.Brownie() && runtime.GOARCH == "arm64" {
 		return []string{"bluetooth_secure_connections"}
 	}
 	return nil
@@ -90,14 +107,27 @@ func noProxyConnections() []string {
 }
 
 // presence, presence_detection and presence_sensitivity are put up where the speaker and the microphones
-// can see motion by ultrasound (feature/ultrasound): the Echo Dot 5th gen. So are wake_direction and its
-// switch, send_wake_direction, which need the array's measured geometry (feature/detect/direction.go).
+// can see motion by ultrasound (feature/ultrasound): the Echo Dot 5th gen's family. wake_direction and its
+// switch, send_wake_direction, are put up where the array's geometry was measured (mic.HasDirection,
+// feature/detect/direction.go): not on the Echo 4th gen yet.
 //
 // The Echo Pop has neither: its speaker and microphones run at 48 kHz, too low for the tone
 // (feature/ultrasound), and its microphones' positions have not been measured.
 func presence() []string {
+	var ids []string
 	if layout.Cannoli() && !layout.Churro() {
-		return []string{"presence", "presence_detection", "presence_sensitivity", "wake_direction", "send_wake_direction"}
+		ids = append(ids, "presence", "presence_detection", "presence_sensitivity")
+	}
+	if mic.HasDirection() {
+		ids = append(ids, "wake_direction", "send_wake_direction")
+	}
+	return ids
+}
+
+// timer_countdown_style is put up where the ring has a front (led.HasFront).
+func timerStyle() []string {
+	if led.HasFront() {
+		return []string{"timer_countdown_style"}
 	}
 	return nil
 }

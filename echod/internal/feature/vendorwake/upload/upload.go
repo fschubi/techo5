@@ -186,8 +186,10 @@ var boardKeys = map[string]string{
 	"donut_puffin":   "donut_puffin",
 	"radar":          "radar",
 	"cupcake":        "cupcake",
+	"crumpet":        "crumpet",
 	"cannoli":        "cannoli",
 	"brownie":        "brownie",
+	"laser":          "laser",
 	"churro":         "churro",
 }
 
@@ -205,8 +207,7 @@ func BoardFor(layoutBoard string) (string, bool) {
 // helper and its launcher binary are present on a supported Echo board and the
 // board's device store is ready (on Dots, a real directory holding the
 // .techo5-store marker; on Shows and Spot, a writable /data store whose parent
-// directory exists). Unlike vendorwake.Offerable, it does not require the
-// Dot-only Fire OS adopt script or an already-adopted copy.
+// directory exists).
 func Offerable() bool {
 	if isPanel {
 		return false
@@ -386,6 +387,7 @@ func RunWithHooks(ctx context.Context, job *rangefeed.Job, board, store string, 
 		})
 	} else {
 		res, err = vendorwake.Adopt(vendorwake.Options{
+			FromFile:    true,
 			SystemDir:   stagingDir,
 			StoreDir:    store,
 			Locales:     locales,

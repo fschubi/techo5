@@ -1,6 +1,6 @@
 name: Build release binaries
 
-# Builds echod-arm, echod-arm-dot, echod-arm-donut, echod-arm-cannoli, echod-arm-brownie, echod-arm64-churro and echod-arm-spot, the TECHO5 Deck agent for Windows, macOS
+# Builds echod-arm, echod-arm-dot, echod-arm-donut, echod-arm-cannoli, echod-arm-brownie, echod-arm-laser, echod-arm64-brownie, echod-arm64-churro and echod-arm-spot, the TECHO5 Deck agent for Windows, macOS
 # and Linux, and the Echo Show 8 2nd gen's U-Boot (the boot layer, job uboot), on GitHub's runners from a tagged
 # commit, and attests that the published binaries were
 # built from that exact source — so anyone can verify a
@@ -92,6 +92,9 @@ jobs:
           # The Echo Dot 4th gen (brownie): the Dot 5th gen's build with its own board files.
           go test -tags dot,cannoli,brownie ./...
           GOOS=linux GOARCH=arm GOARM=7 go vet -tags dot,cannoli,brownie ./...
+          # The Echo 4th gen (laser): the Dot 4th gen's build with its own board files.
+          go test -tags dot,cannoli,brownie,laser ./...
+          GOOS=linux GOARCH=arm GOARM=7 go vet -tags dot,cannoli,brownie,laser ./...
           # The Echo Pop 1st gen (churro): the Dot 5th gen's build with its own board files, on a 64-bit
           # userspace.
           go test -tags dot,cannoli,churro ./...
@@ -121,12 +124,18 @@ jobs:
         run: |
           pkg=github.com/HuskerMinion/techo5/echod/internal/layout
           ldflags="-s -w -X '$pkg.Version=${{ steps.ver.outputs.version }}' -X '$pkg.GitCommit=${{ steps.ver.outputs.commit }}' -X '$pkg.BuildDate=${{ steps.ver.outputs.date }}'"
+          # The Dot 5th, 4th and 3rd gen have little room for an update: built for size, sound code apart.
+          mapfile -t small < <(tr -d '\r' < ../tools/echod-size-flags.txt | grep '^-')
+          [ "${#small[@]}" -gt 1 ] || { echo "no flags in tools/echod-size-flags.txt" >&2; exit 1; }
           go build -trimpath -ldflags "$ldflags" -o ../bin/echod-arm ./cmd/echod
           go build -tags dot -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-dot ./cmd/echod
-          go build -tags dot,donut -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-donut ./cmd/echod
-          go build -tags dot,cannoli -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-cannoli ./cmd/echod
-          go build -tags dot,cannoli,brownie -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-brownie ./cmd/echod
+          go build -tags dot,donut -trimpath -ldflags "$ldflags" "${small[@]}" -o ../bin/echod-arm-donut ./cmd/echod
+          go build -tags dot,cannoli -trimpath -ldflags "$ldflags" "${small[@]}" -o ../bin/echod-arm-cannoli ./cmd/echod
+          go build -tags dot,cannoli,brownie -trimpath -ldflags "$ldflags" "${small[@]}" -o ../bin/echod-arm-brownie ./cmd/echod
+          go build -tags dot,cannoli,brownie,laser -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-laser ./cmd/echod
           go build -tags spot -trimpath -ldflags "$ldflags" -o ../bin/echod-arm-spot ./cmd/echod
+          # The Echo Dot 4th gen on TECHO5's own Linux 6.18, whose userspace is 64-bit.
+          GOARCH=arm64 go build -tags dot,cannoli,brownie -trimpath -ldflags "$ldflags" -o ../bin/echod-arm64-brownie ./cmd/echod
           # The Echo Pop 1st gen (churro): the Dot 5th gen's build with its own board files, on the
           # Pop's 64-bit userspace (Linux 6.18).
           GOARCH=arm64 go build -tags dot,cannoli,churro -trimpath -ldflags "$ldflags" -o ../bin/echod-arm64-churro ./cmd/echod
@@ -148,7 +157,7 @@ jobs:
 
       - name: Checksums
         working-directory: bin
-        run: sha256sum echod-arm echod-arm-dot echod-arm-donut echod-arm-cannoli echod-arm-brownie echod-arm64-churro echod-arm-spot techo5-deck-* > SHA256SUMS
+        run: sha256sum echod-arm echod-arm-dot echod-arm-donut echod-arm-cannoli echod-arm-brownie echod-arm-laser echod-arm64-brownie echod-arm64-churro echod-arm-spot techo5-deck-* > SHA256SUMS
 
       # Cryptographically ties these files to this exact workflow run, source commit and tag (Sigstore,
       # keyless). Check by hand with:
@@ -162,6 +171,8 @@ jobs:
             bin/echod-arm-donut
             bin/echod-arm-cannoli
             bin/echod-arm-brownie
+            bin/echod-arm-laser
+            bin/echod-arm64-brownie
             bin/echod-arm64-churro
             bin/echod-arm-spot
             bin/techo5-deck-*
@@ -175,6 +186,8 @@ jobs:
             bin/echod-arm-donut
             bin/echod-arm-cannoli
             bin/echod-arm-brownie
+            bin/echod-arm-laser
+            bin/echod-arm64-brownie
             bin/echod-arm64-churro
             bin/echod-arm-spot
             bin/techo5-deck-*

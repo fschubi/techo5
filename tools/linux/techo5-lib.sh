@@ -31,11 +31,18 @@ t5_dhcp_name() {
 }
 
 # t5_dhcp_args: udhcpc options that send the hostname (option 12) and ask the DHCP server to
-# update the DNS name: "-x hostname:<name> -F <name>". Unquoted at the call site so the two
-# options arrive as four words.
+# update the DNS name: "-x hostname:<name> -F <name>", and to send the network's time servers
+# (option 42, "-O ntpsrv", which the udhcpc script keeps for the clock). Unquoted at the call site so
+# the options arrive as six words.
 t5_dhcp_args() {
 	_t5_n=$(t5_dhcp_name)
-	echo "-x hostname:$_t5_n -F $_t5_n"
+	echo "-x hostname:$_t5_n -F $_t5_n -O ntpsrv"
+}
+
+# t5_dhcp_bcast: "-B", which asks the DHCP server to send its answers to everyone, unless this network's
+# router was found to answer only without it (techo5-dhcp-retry, #1193). Unquoted at the call site.
+t5_dhcp_bcast() {
+	[ -e "${T5_DHCP_UNICAST:-/data/techo5-linux/dhcp-unicast}" ] || echo -B
 }
 
 # t5_private_logs dir name...: the named logs in dir, made root's alone (0600) before anything is
@@ -311,7 +318,7 @@ t5_wifi_watch() {
 				log "wifi: $conf holds $want networks, the supplicant had $have; reconfigured"
 				# The lease client started with no network is still asking; one that gave up is
 				# started again.
-				pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid \
+				pidof udhcpc >/dev/null || udhcpc -i wlan0 $(t5_dhcp_bcast) -b -R -p /run/udhcpc.pid \
 					-s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args) > $(t5_tmp)/udhcpc.log 2>&1
 			else
 				log "wifi: reconfigure after a change to $conf failed"
@@ -662,7 +669,7 @@ t5_wifi_up() {
 	# The lease client is started too, in the background: a network joined from the screen asks it for
 	# an address (lib/wifi renews it), and it keeps trying until there is one.
 	if ! grep -q '^network={' "$conf"; then
-		pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args) > $(t5_tmp)/udhcpc.log 2>&1
+		pidof udhcpc >/dev/null || udhcpc -i wlan0 $(t5_dhcp_bcast) -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args) > $(t5_tmp)/udhcpc.log 2>&1
 		log "wifi: no network saved yet"
 		return 1
 	fi
@@ -674,7 +681,7 @@ t5_wifi_up() {
 		log "wifi: not associated ($(wpa_cli -p /run/wpa -i wlan0 status 2>/dev/null | grep wpa_state))"
 		# The supplicant goes on joining; the lease client is started now so the join, when it comes, gets
 		# an address without waiting for the keeper. techo5-net stops it for a fixed address once joined.
-		pidof udhcpc >/dev/null || udhcpc -i wlan0 -B -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args) > $(t5_tmp)/udhcpc.log 2>&1
+		pidof udhcpc >/dev/null || udhcpc -i wlan0 $(t5_dhcp_bcast) -b -R -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args) > $(t5_tmp)/udhcpc.log 2>&1
 		return 1
 	fi
 	# A mainline kernel's radio starts on the world domain (country 00), where 5 GHz is passive scan only
@@ -689,7 +696,7 @@ t5_wifi_up() {
 	if [ -x "${T5_NET:-/usr/local/sbin/techo5-net}" ]; then
 		T5_DHCP_BG=1 "${T5_NET:-/usr/local/sbin/techo5-net}" up
 	elif ! pidof udhcpc >/dev/null; then
-		(udhcpc -i wlan0 -B -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args)) < /dev/null > $(t5_tmp)/udhcpc.log 2>&1 &
+		(udhcpc -i wlan0 $(t5_dhcp_bcast) -b -R -t 10 -p /run/udhcpc.pid -s "${UDHCPC_SCRIPT:-/usr/share/udhcpc/default.script}" $(t5_dhcp_args)) < /dev/null > $(t5_tmp)/udhcpc.log 2>&1 &
 	fi
 	t5_lease_wait $(( ${WIFI_LEASE_WAIT:-30} + ${T5_DHCP_TRIES_S:-30} ))
 	case $? in
@@ -817,14 +824,45 @@ t5_wifi_country() {
 	log "wifi: country $cc asked, from $from; in force: ${now:-unknown}"
 }
 
+# t5_wifi_pin_clear <network id>: the network's pin comes off in the running supplicant: the channel, and
+# the radio where t5_wifi_prefer5 pins that as well (WIFI_PIN_BSSID).
+t5_wifi_pin_clear() {
+	wpa_cli -p /run/wpa -i wlan0 set_network "$1" freq_list "" >/dev/null 2>&1
+	[ -z "${WIFI_PIN_BSSID:-}" ] || wpa_cli -p /run/wpa -i wlan0 set_network "$1" bssid any >/dev/null 2>&1
+}
+
 # t5_wifi_unpin: take off the channel pin t5_wifi_prefer5 made, for the keeper once Prefer 5 GHz is off
 # (echod, feature/wifiband): the supplicant looks on every band again. Taking it off the network in use
 # does not drop the link.
 t5_wifi_unpin() {
 	pin=/run/techo5/prefer5-pin
 	[ -s $pin ] || return 0
-	wpa_cli -p /run/wpa -i wlan0 set_network "$(cut -d' ' -f1 $pin)" freq_list "" >/dev/null 2>&1
+	t5_wifi_pin_clear "$(cut -d' ' -f1 $pin)"
 	rm -f $pin $pin.miss
+}
+
+# t5_wifi_age <bssid>: how many seconds ago a scan last saw that radio, by the supplicant's list; 0 from a
+# supplicant that lists it without an age, and nothing for a radio it does not list.
+t5_wifi_age() {
+	wpa_cli -p /run/wpa -i wlan0 bss "$1" 2>/dev/null |
+		awk -F= '$1 == "id" || $1 == "bssid" {on = 1} $1 == "age" {age = $2} END {if (on) print age + 0}'
+}
+
+# t5_wifi_seen <bssid>: whether a scan has just seen that radio, making one if need be. The list keeps a
+# radio for three minutes after it was last seen, and a scan made while connected does not find every radio
+# each time. An older entry's age stays ahead of the seconds counted here until a scan sees the radio again.
+t5_wifi_seen() {
+	[ -n "$1" ] || return 1
+	_t5_age=$(t5_wifi_age "$1")
+	[ -n "$_t5_age" ] && [ "$_t5_age" -le 2 ] && return 0
+	wpa_cli -p /run/wpa -i wlan0 scan >/dev/null 2>&1
+	_t5_n=0
+	while [ $_t5_n -lt 20 ]; do
+		sleep 1; _t5_n=$((_t5_n+1))
+		_t5_age=$(t5_wifi_age "$1")
+		[ -n "$_t5_age" ] && [ "$_t5_age" -le $((_t5_n+1)) ] && return 0
+	done
+	return 1
 }
 
 # t5_wifi_prefer5: keep the link on the network's strongest worthwhile radio, 5 GHz first.
@@ -847,11 +885,22 @@ t5_wifi_unpin() {
 # same channel, up to a day (echo-jarvis-os): each try takes the link down for half a minute, and an access
 # point that never answers took a Show 8 off the network every 31 minutes, in the middle of requests.
 #
+# Only to a radio a scan has just seen (t5_wifi_seen): the supplicant joins from its newest scan alone. Told
+# to move to one that scan missed, it gave up a good link, joined nothing for 30 s, and on the way back an
+# Echo Show 5 (1st gen) took a farther radio that passed almost no traffic (2026-12-23). A radio not seen is left for
+# five minutes and the link is not touched. Nor is it when that scan changed the choice: an Echo Show 5 (2nd
+# gen) had just moved itself to the 5 GHz radio at -35 dBm when it was sent to one at -59 (2026-12-24).
+#
 # A pin outlives the channel it was made for: a router on automatic channels moves its 5 GHz radio
 # (radar on a DFS channel, a channel scan), and a supplicant pinned to the old channel never finds it
 # again (#111). So once the link has been gone at two checks in a row, the pin comes off and the
 # supplicant looks on every band again. A link on another channel than the pin's is one the pin no
 # longer holds: a network joined or forgotten since reloads the supplicant without it.
+#
+# WIFI_PIN_BSSID=1 (device.conf) pins the strongest radio on the chosen channel by its address too, for a
+# driver that takes the supplicant's choice of radio only as a hint: the Smart Clock's MT7668 driver
+# joins the network's strongest radio by name whatever the channel list says, so without it a move to
+# 5 GHz ends in "Authentication ... timed out". It comes off wherever the channel pin does.
 t5_wifi_prefer5() {
 	w="wpa_cli -p /run/wpa -i wlan0"
 	pin=/run/techo5/prefer5-pin
@@ -863,12 +912,12 @@ t5_wifi_prefer5() {
 			# on its own, with no reload: the pinned one would keep only the old channel until a
 			# reboot. Clearing it on the network in use does not drop the link.
 			if [ -n "$on" ] && [ "${on%%.*}" != "$(cut -d' ' -f2 $pin)" ]; then
-				$w set_network "$(cut -d' ' -f1 $pin)" freq_list "" >/dev/null 2>&1
+				t5_wifi_pin_clear "$(cut -d' ' -f1 $pin)"
 				rm -f $pin
 			fi
 		elif [ -e $pin.miss ]; then
 			log "wifi: not associated while pinned to $(cut -d' ' -f2 $pin) MHz; back to every band"
-			$w set_network "$(cut -d' ' -f1 $pin)" freq_list "" >/dev/null 2>&1
+			t5_wifi_pin_clear "$(cut -d' ' -f1 $pin)"
 			$w reassociate >/dev/null 2>&1
 			rm -f $pin $pin.miss
 			return 0
@@ -924,8 +973,27 @@ t5_wifi_prefer5() {
 		log "wifi: on $freq MHz at $sig dBm while '$ssid' has $f2 MHz at $sig2 dBm; moving to $f2 MHz"
 	fi
 	[ -n "$target" ] || return 0
+	# The radio the choice was made for: the strongest one there.
+	bss=$($w scan_results 2>/dev/null | awk -F'\t' -v s="$ssid" -v f="$target" 'NR>1 && $5 == s && $2 == f {print $3, $1}' | sort -n | tail -1)
+	bss=${bss##* }
+	if ! t5_wifi_seen "$bss"; then
+		log "wifi: a new scan does not see $target MHz; staying on $freq MHz"
+		echo $((now + 300)) > /run/techo5/prefer5-after
+		return 0
+	fi
+	# The scan can change what the choice was made on: the supplicant moves by itself on a new one, and a
+	# radio the old list did not have can be the better one. Then it is chosen again at the next check.
+	on=$(iw dev wlan0 link 2>/dev/null | sed -n 's/.*freq: \([0-9]*\).*/\1/p')
+	more=$($w scan_results 2>/dev/null | awk -F'\t' -v s="$ssid" -v f="$target" -v b="$bss" '
+		NR>1 && $5 == s && ($2 > 4000) == (f > 4000) {if ($1 == b) {mine = $3; got = 1} if (top == "" || $3 > top) top = $3}
+		END {if (got) print top - mine}')
+	if [ "${on%%.*}" != "$freq" ] || [ "${more:-$step}" -ge "$step" ]; then
+		log "wifi: the new scan changed the choice of $target MHz; now on ${on:-no} MHz, looking again in a minute"
+		return 0
+	fi
 
 	$w set_network "$id" freq_list "$target" >/dev/null 2>&1
+	[ -z "${WIFI_PIN_BSSID:-}" ] || $w set_network "$id" bssid "$bss" >/dev/null 2>&1
 	$w reassociate >/dev/null 2>&1
 	n=0
 	while [ $n -lt 30 ]; do
@@ -945,10 +1013,27 @@ t5_wifi_prefer5() {
 	[ "$wait" -gt 86400 ] && wait=86400
 	echo "$target $wait" > /run/techo5/prefer5-fails
 	log "wifi: no association on $target MHz in 30 s; back to every band for $((wait / 60)) minutes"
-	$w set_network "$id" freq_list "" >/dev/null 2>&1
+	t5_wifi_pin_clear "$id"
 	$w reassociate >/dev/null 2>&1
 	rm -f $pin $pin.miss
 	echo $((now + wait)) > /run/techo5/prefer5-after
+}
+
+# t5_ntp_ip: whether $1 is an address a time server can have: four decimal octets, 0-255, no leading
+# zeros; not 0/8, 127/8, or 224.0.0.0 and above (multicast, reserved, broadcast). The DHCP scripts and the
+# setup page's reader (feature/timezone DHCPServers) apply the same rule.
+t5_ntp_ip() {
+	case "$1" in "" | *[!0-9.]* | .* | *. | *..*) return 1 ;; esac
+	_t5_ifs=$IFS; IFS=.
+	set -- $1
+	IFS=$_t5_ifs
+	[ $# -eq 4 ] || return 1
+	_t5_first=$1
+	for _t5_o in "$@"; do
+		case "$_t5_o" in 0) continue ;; 0* | ????*) return 1 ;; esac
+		[ "$_t5_o" -le 255 ] || return 1
+	done
+	[ "$_t5_first" -ne 0 ] && [ "$_t5_first" -ne 127 ] && [ "$_t5_first" -lt 224 ]
 }
 
 # t5_ntp_peers: the time servers, as ntpd's -p arguments. Several: busybox ntpd
@@ -956,9 +1041,23 @@ t5_wifi_prefer5() {
 # one that never answers left the clock at 2010 until the next reboot (#77).
 # The home's own time server, set on the setup page (echod feature/timezone), is asked first, then
 # NTP_SERVER from device.conf. The file holds one name or address, checked when it was saved.
+# With none set there, the servers the network offered (DHCP option 42, saved in RAM by the udhcpc
+# script, only dotted addresses) come first; a server set on the page always wins.
 t5_ntp_peers() {
 	t5_own_ntp=$(head -n 1 /data/misc/techo5/ntp-server 2>/dev/null | tr -cd 'A-Za-z0-9.:-')
-	for s in $t5_own_ntp $NTP_SERVER time.cloudflare.com time.google.com 0.pool.ntp.org 1.pool.ntp.org 2.pool.ntp.org; do
+	t5_dhcp_ntp=
+	if [ -z "$t5_own_ntp" ]; then
+		# Anything but digits and dots becomes a blank, so it cannot join two lines into an address; the
+		# valid addresses are counted, so a bad one does not use up one of the four.
+		t5_ntp_n=0
+		for t5_ntp_s in $(head -n 16 "${T5_RUN:-/run/techo5}/ntp-dhcp" 2>/dev/null | tr -c '0-9.' ' '); do
+			t5_ntp_ip "$t5_ntp_s" || continue
+			t5_dhcp_ntp="$t5_dhcp_ntp $t5_ntp_s"
+			t5_ntp_n=$((t5_ntp_n + 1))
+			[ $t5_ntp_n -lt 4 ] || break
+		done
+	fi
+	for s in $t5_own_ntp $t5_dhcp_ntp $NTP_SERVER time.cloudflare.com time.google.com 0.pool.ntp.org 1.pool.ntp.org 2.pool.ntp.org; do
 		printf ' -p %s' "$s"
 	done
 }
@@ -968,7 +1067,12 @@ t5_ntp_peers() {
 # must not hold the boot. The RTC keeps UTC: the kernel reads it as UTC at boot,
 # so local time written there started a warm reboot hours off.
 t5_ntp() {
-	timeout -s KILL ${NTP_WAIT:-40} ntpd -n -q $(t5_ntp_peers) > $(t5_tmp)/ntpd.log 2>&1 || { log "clock: ntp failed"; return 1; }
+	timeout -s KILL ${NTP_WAIT:-40} ntpd -n -q $(t5_ntp_peers) > $(t5_tmp)/ntpd.log 2>&1 || {
+		log "clock: ntp failed"
+		# For the setup page's time server card (RAM only).
+		echo "$(date +%s) none" > "${T5_RUN:-/run/techo5}/ntp-err" 2>/dev/null
+		return 1
+	}
 	# A board that can go back to an older kernel reading the RTC its own way (device.conf RTC_GUARD=1:
 	# the Show 5 2nd gen on 6.18, which 4.9 reads after a rollback) writes it only once it has been proven
 	# to agree (marker file /etc/techo5/rtc-proven). Every other board writes it, as echod does
@@ -1146,10 +1250,44 @@ t5_bt_up() {
 	t5_bt_stack "$logdir"
 }
 
+# The kernel's own Bluetooth stack as modules (BT_STACK=modules, device.conf: sparrow), for a stock kernel
+# built without one: bluetooth.ko, hci_vhci.ko and rfcomm.ko from the root filesystem's module tree, built
+# for that kernel (tools/linux/sparrow/build-bt-modules.sh). As in t5_bt_modules, nothing loads until wlan0
+# exists, since the chip is shared with Wi-Fi. Without the vendor driver $1 there is no radio to bridge, and
+# nothing is loaded.
+t5_bt_stack_modules() {
+	[ -e "$1" ] || { log "bt: driver not found at $1"; return 1; }
+	[ -e "${T5_VHCI:-/dev/vhci}" ] && return 0
+	d=${T5_MODULES:-/lib/modules/$(uname -r)}/extra
+	for m in bluetooth hci_vhci rfcomm; do
+		[ -f "$d/$m.ko" ] || { log "bt: no $m.ko in $d"; return 1; }
+	done
+	n=0; while [ $n -lt "${BT_WIFI_WAIT:-30}" ] && ! ip link show wlan0 >/dev/null 2>&1; do sleep 1; n=$((n+1)); done
+	ip link show wlan0 >/dev/null 2>&1 || { log "bt: no wlan0, so no Wi-Fi firmware running; Bluetooth not loaded"; return 1; }
+	for m in bluetooth hci_vhci rfcomm; do
+		grep -q "^$m " "${T5_PROC_MODULES:-/proc/modules}" && continue
+		insmod "$d/$m.ko" 2>$(t5_tmp)/insmod-bt.err || { log "bt: insmod $m.ko failed: $(cat $(t5_tmp)/insmod-bt.err)"; return 1; }
+	done
+	mdev -s
+	log "bt: bluetooth.ko, hci_vhci.ko and rfcomm.ko loaded after wlan0"
+}
+
+# A Bluetooth address for a unit whose controller has none and that keeps no factory one (BT_ADDR=wifi,
+# device.conf: sparrow, whose Android made one up at first boot): Wi-Fi's with the locally administered
+# bit flipped, so it is the same at every boot and no other maker's. 12 hex digits, or nothing.
+t5_bt_wifi_addr() {
+	_t5_a=$(tr -d ':\n' < "${T5_SYS_NET:-/sys/class/net}/wlan0/address" 2>/dev/null)
+	case "$_t5_a" in ""|000000000000|*[!0-9a-fA-F]*) return 0 ;; esac
+	[ ${#_t5_a} -eq 12 ] || return 0
+	_t5_r=${_t5_a#??}
+	printf '%02x%s\n' $(( 0x${_t5_a%"$_t5_r"} ^ 2 )) "$_t5_r"
+}
+
 # hci0 from the vendor driver through btbridge and vhci (t5_bt_up).
 t5_bt_bridge() {
 	mod=$1; logdir=${2:-$(t5_tmp)}
 	t5_private_logs "$logdir" btbridge.log
+	if [ "${BT_STACK:-}" = modules ]; then t5_bt_stack_modules "$mod" || return 1; fi
 	[ -e /dev/vhci ] || { log "bt: no /dev/vhci (kernel without Bluetooth); skipping"; return 1; }
 	# BT_UART (device.conf): a Broadcom controller on a tty, which btbridge patches and brings up itself
 	# (the Echo Spot); otherwise the MediaTek driver module and its /dev/stpbt.
@@ -1163,7 +1301,8 @@ t5_bt_bridge() {
 	fi
 	command -v btbridge >/dev/null || { log "bt: no btbridge"; return 1; }
 	# The factory address from IDME; the firmware otherwise comes up with a random one.
-	addr=$(tr -d '\n\0' < /proc/idme/bt_mac_addr 2>/dev/null)
+	addr=$(tr -d "\n\0" 2>/dev/null < /proc/idme/bt_mac_addr)
+	[ -z "$addr" ] && [ "${BT_ADDR:-}" = wifi ] && addr=$(t5_bt_wifi_addr)
 	if [ -n "${BT_UART:-}" ]; then
 		# After each restart of the bridge, t5_bt_again, as on the Shows below.
 		(while true; do
@@ -1622,6 +1761,81 @@ t5_watchdog() {
 	else
 		log "watchdog: busybox's watchdog did not start; the unit will reset"
 	fi
+}
+
+# The daemon takes the watchdog over (WATCHDOG_HANDOVER=1, device.conf: cronos618, checkers618, rook618). The 6.18
+# release init leaves busybox's watchdog daemon feeding /dev/watchdog across switch_root; the daemon (echod,
+# hwdog) has to hold the device itself, so that a daemon that freezes resets the board, as on 4.9. techo5-run
+# stops busybox's daemon right before it execs the daemon (t5_wdog_handover), and starts it again whenever
+# nobody holds the device (t5_wdog_guard): at each start of techo5-run (after a crash or a stop on purpose
+# closed the device) and once more a while after the exec (t5_wdog_guard_later), for a daemon that never
+# opens it. Release kernels have no nowayout: busybox's daemon writes the magic 'V' and closes on SIGTERM,
+# so the hardware stops until the daemon opens it; the hand-over keeps that gap to the daemon's start.
+# T5_WDOG_DEV moves the device (tests).
+
+# t5_wdog_holders: the processes that hold the watchdog device open, by their open files in /proc.
+t5_wdog_holders() {
+	_d=${T5_WDOG_DEV:-/dev/watchdog}
+	for _f in /proc/[0-9]*/fd/*; do
+		[ "$(readlink "$_f" 2>/dev/null)" = "$_d" ] || continue
+		_p=${_f#/proc/}; echo "${_p%%/*}"
+	done | sort -u
+}
+
+# t5_wdog_busybox: the pids of busybox's watchdog daemons. By the command line, from /proc: the init's
+# daemon is "/bin/busybox watchdog ..." (its name is busybox, so pidof/pgrep -x watchdog miss it), and its
+# pidfile was in the initramfs, gone after switch_root.
+# Only among the processes that hold the device: nothing else named watchdog is ever signaled.
+t5_wdog_busybox() {
+	for _p in $(t5_wdog_holders); do
+		_a0=$(tr '\0' '\n' < "/proc/$_p/cmdline" 2>/dev/null | sed -n 1p)
+		_a1=$(tr '\0' '\n' < "/proc/$_p/cmdline" 2>/dev/null | sed -n 2p)
+		case "${_a0##*/}" in
+		watchdog) echo "$_p" ;;
+		busybox) [ "$_a1" = watchdog ] && echo "$_p" ;;
+		esac
+	done
+}
+
+# t5_wdog_handover: stop busybox's watchdog daemons and wait (2 s at most) until they are gone, so the
+# daemon's own open does not find the device busy. Returns 1 if one is still there.
+t5_wdog_handover() {
+	_pids=$(t5_wdog_busybox)
+	[ -n "$_pids" ] || return 0
+	kill -TERM $_pids 2>/dev/null
+	_n=0
+	while [ $_n -lt 20 ]; do
+		[ -z "$(t5_wdog_busybox)" ] && { log "watchdog: busybox's daemon stopped; the daemon takes the watchdog"; return 0; }
+		sleep 0.1; _n=$((_n+1))
+	done
+	log "watchdog: busybox's daemon did not stop"
+	return 1
+}
+
+# t5_wdog_guard: if nobody holds the watchdog device, busybox's daemon feeds it again (31 s timeout, every 5 s).
+t5_wdog_guard() {
+	_d=${T5_WDOG_DEV:-/dev/watchdog}
+	[ -e "$_d" ] || return 0
+	[ -z "$(t5_wdog_holders)" ] || return 0
+	${BB:-busybox} watchdog -T 31 -t 5 "$_d" 2>/dev/null
+	# busybox daemonizes before it opens the device: the launcher's exit says nothing; the holder does.
+	_n=0
+	while [ $_n -lt 20 ] && [ -z "$(t5_wdog_holders)" ]; do sleep 0.1; _n=$((_n+1)); done
+	if [ -n "$(t5_wdog_busybox)" ]; then
+		log "watchdog: nobody held it; busybox's daemon feeds it again"
+	elif [ -n "$(t5_wdog_holders)" ]; then
+		log "watchdog: the daemon took it first"
+	else
+		log "watchdog: busybox's watchdog did not take the device"
+	fi
+}
+
+# t5_wdog_guard_later secs pid: t5_wdog_guard once, secs from now, in the background, as a child of init's (so
+# the daemon about to be exec'd never has it as a child to reap), and only while pid (techo5-run's own, which
+# the exec keeps for the daemon) still runs: once that daemon is gone, the next techo5-run guards for itself,
+# and a late guard could take the device from the next daemon in the moment before it opens it.
+t5_wdog_guard_later() {
+	( (sleep "$1"; kill -0 "$2" 2>/dev/null && t5_wdog_guard) </dev/null >/dev/null 2>&1 & )
 }
 
 # t5_store_has_vdec_libs: whether the store already holds the unit's own hardware video decoder libraries

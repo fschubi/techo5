@@ -28,6 +28,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wifi"
 )
 
@@ -362,6 +363,8 @@ func (f *Feature) save(w http.ResponseWriter, r *http.Request) {
 		problem = saveHandover(r.Context(), what, r.PostFormValue("device"), r.PostFormValue("at"), r.PostFormValue("id"))
 	case "update-install", "update-check", "update-auto":
 		problem = saveUpdates(what, r.PostFormValue("auto") == "yes")
+	case "update-source":
+		problem = saveUpdateSource(r.PostFormValue("source"))
 	case "brain":
 		problem = saveBrain(r)
 	case "music":
@@ -552,6 +555,9 @@ var doneSaid = map[string]string{
 
 // doneWords is what the page says for a redirect's code; anything else is a save.
 func doneWords(code string) string {
+	if code == "word-not-set-up" {
+		return wordNotSetUp()
+	}
 	if s, ok := doneSaid[code]; ok {
 		return tr(s)
 	}
@@ -561,6 +567,10 @@ func doneWords(code string) string {
 // doneCode is the code for what a form that went through did.
 func doneCode(what string, r *http.Request) string {
 	switch what {
+	case "speaker":
+		if m, ok := wake.Find(wake.Lib().AssistantModels(), r.PostFormValue("wakeword")); ok && m.NotSetUp {
+			return "word-not-set-up"
+		}
 	case "sound-play":
 		return "playing"
 	case "stations":
@@ -594,7 +604,7 @@ func doneCode(what string, r *http.Request) string {
 		return "restarting"
 	case "house-join":
 		return "joining"
-	case "font-remove", "sound-remove", "wakeword-remove", "wakeword-remove-stock", "library-remove":
+	case "font-remove", "sound-remove", "wakeword-remove", "wakeword-remove-stock", "library-remove", "addon-sound-delete":
 		return "removed"
 	case "wakeword-restore":
 		return "restored"
@@ -888,7 +898,38 @@ func timeServerSection(w http.ResponseWriter, token string) {
 	 <p class="note">%s</p>
 	 <p><button type="submit">%s</button></p></form>`, tr("web_page_time_server_label"), html.EscapeString(server),
 		trf("web_page_time_server_note_s", serverWhen()), tr("web_save"))
+	for _, line := range timeServerStatus(timezone.Peers, timezone.Status) {
+		fmt.Fprintf(w, `<p class="note">%s</p>`, html.EscapeString(line))
+	}
 	sectionClose(w)
+}
+
+// timeServerStatus is the card's read-only lines: the servers asked first and where they came from, the
+// last sync with the offset measured then, and why the latest attempt failed, if it did. The sources are
+// passed in so the tests need no files.
+func timeServerStatus(peers func() ([]string, string), status func() timezone.SyncStatus) []string {
+	servers, from := peers()
+	src := map[string]string{
+		timezone.FromSetHere: "web_page_ntp_from_set",
+		timezone.FromDHCP:    "web_page_ntp_from_dhcp",
+		timezone.FromDefault: "web_page_ntp_from_default",
+	}[from]
+	if src == "" {
+		src = "web_page_ntp_from_default"
+	}
+	lines := []string{trf("web_page_ntp_using_ss", strings.Join(servers, ", "), tr(src))}
+	st := status()
+	if st.Synced {
+		lines = append(lines, trf("web_page_ntp_synced_ss", st.At.Local().Format("2006-01-02 15:04"), timezone.FormatOffset(st.Offset)))
+	}
+	if st.Err != "" {
+		why := "web_page_ntp_err_lost"
+		if st.Err == timezone.ErrNoServer {
+			why = "web_page_ntp_err_none"
+		}
+		lines = append(lines, trf("web_page_ntp_error_ss", st.ErrAt.Local().Format("2006-01-02 15:04"), tr(why)))
+	}
+	return lines
 }
 
 // serverWhenKeys are the words timezone.ServerWhen has on each build, by the key they are translated

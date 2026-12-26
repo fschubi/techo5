@@ -19,8 +19,11 @@ func SoundCard() string { return "" }
 // its microphone from the app.
 func HasMicrophone() bool { return true }
 
-// idmeFallback: the Dot and the Spot always have /proc/idme, and a panel has no idme at all.
-func idmeFallback(string) (string, bool) { return "", false }
-
 // CronosMainline: never here.
 func CronosMainline() bool { return false }
+
+// CheckersMainline: never here.
+func CheckersMainline() bool { return false }
+
+// ShowMainline: never here.
+func ShowMainline() bool { return false }

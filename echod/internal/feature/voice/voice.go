@@ -23,6 +23,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
@@ -89,6 +90,9 @@ var urlUnreachable atomic.Bool
 
 // askReconnect has Home Assistant connect again once the device is idle; a test has its own.
 var askReconnect = func() { wakeword.ReconnectWhenIdle() }
+
+// reconnectNow does it at once if the device is idle; a test has its own.
+var reconnectNow = func() { wakeword.ReconnectNow() }
 
 // replyURLFailed is a reply fetched from its url once it was written that failed before any audio:
 // replies are asked for over the API from the next connection, which is had once the device is idle.
@@ -170,6 +174,11 @@ func OwnsPress(fn func() bool) {
 	owner.fn = fn
 }
 
+// PressOwned is whether a press of the action button now would be somebody else's (OwnsPress): the
+// setup page, a house word or first run waiting for one. An add-on's claim on the button stands back
+// for it (addonhost).
+func PressOwned() bool { return pressOwned() }
+
 // pressOwned is whether the press now being handled is somebody else's.
 func pressOwned() bool {
 	owner.mu.Lock()
@@ -195,6 +204,7 @@ func build() *Voice {
 		},
 	}
 	v.turn = newConversation(v.vs)
+	ring.Answers(func() bool { return hearing(v.turn.Phase()) })
 	v.turn.words.Store(&active)
 	slog.Info("wake words", "ours", len(ours), "active", active)
 	warnRepeatedWord()
@@ -213,6 +223,11 @@ func build() *Voice {
 	// A call taking the microphones is seen at once, not at the next tick, so the wake word audio sent
 	// after it starts from its end (busyAt).
 	phone.Get().Changed.Listen(func(phone.State) { v.turn.post(event{kind: evWatch}) })
+
+	// A recorded announcement asked for right after this device spoke a reply or an announcement
+	// starts where the speech ended, with no tone of its own (#970). announce cannot import this
+	// package, so it is handed the answer.
+	announce.SetQuietSince(v.QuietSince)
 
 	wakeword.Requested.Listen(v.Start)
 	wakeword.CancelRequested.Listen(func(struct{}) { v.CancelRequest() })
@@ -248,6 +263,14 @@ func build() *Voice {
 }
 
 func (v *Voice) Name() string { return "conversation" }
+
+// QuietSince is when the room was last clear of this device's own speech, which is a reply or an
+// announcement from Home Assistant and nothing else that sounds (not a ring, a timer, a chime or the
+// failure tone): now while one is still playing, the end of it plus what the speaker and the room
+// still carry afterwards (#960's rule, which can be a moment ahead of now), and zero if none has
+// been spoken since the daemon started. The microphones' history from that time on has none of the
+// speech in it. It is safe to call from any goroutine.
+func (v *Voice) QuietSince() time.Time { return v.turn.spokeSince() }
 
 // Actions is voice_effect (ShowEffect).
 func (v *Voice) Actions() []*esphome.Action {
@@ -485,19 +508,28 @@ func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chime
 	v.turn.Start(slot)
 }
 
+// hearing is whether a turn in phase p may still bring words that answer a silenced ring (ring.Answers):
+// they come in while it listens, or while it waits on the pipeline.
+func hearing(p phase) bool { return p == phaseListening || p == phaseThinking }
+
 // Busy reports whether a turn is running, for anything that has to leave the speaker alone while one
 // is.
 func (v *Voice) Busy() bool { return v.turn.Busy() }
 
+// Replying reports whether the turn's answer is being said.
+func (v *Voice) Replying() bool { return v.turn.Phase() == phaseReplying }
+
 // Listening reports whether a voice turn is currently listening to the microphone. While listening,
 // a reported add-on wake word is part of the user's command and is ignored rather than interrupting.
-func (v *Voice) Listening() bool { return v.turn.Phase() == phaseListening }
+// Not longer listening (longer.go), which one takes over.
+func (v *Voice) Listening() bool { return v.turn.Phase() == phaseListening && !v.turn.inLonger.Load() }
 
 // Interruptible reports whether a wake word heard now takes the turn over: thinking or replying. While
-// listening, one is part of what is being said and is ignored (conversation.start).
+// listening, one is part of what is being said and is ignored (conversation.start), but in longer
+// listening.
 func (v *Voice) Interruptible() bool {
 	p := v.turn.Phase()
-	return p == phaseThinking || p == phaseReplying
+	return p == phaseThinking || p == phaseReplying || (p == phaseListening && v.turn.inLonger.Load())
 }
 
 // Cancel stops a turn that is running, for a gesture that turned out to mean something else: the
@@ -561,6 +593,13 @@ func SetShownHere(fn func(heard string) bool) { shownHere = fn }
 // would be worse than not listening for it at all. Nothing is playing then, so there is nothing the word
 // could sensibly mean.
 func (v *Voice) Interrupt() {
+	// In longer listening (listen1) "stop" ends the listening, and nothing else: the music under a recipe
+	// was playing all along, and nobody has said a wake word to stop it.
+	if v.turn.Phase() == phaseListening && v.turn.inLonger.Load() && !ring.IsSounding() {
+		slog.Info("stop word: ending the longer listening")
+		v.turn.Cancel()
+		return
+	}
 	// "<wake word>, stop" over a video: the turn's listening screen covered it and paused it under it,
 	// so nothing sounds, and the music below cannot find it either; the video is what was meant. While
 	// the turn thinks too, as the stop word can be heard only once the speaker has finished, and
@@ -753,7 +792,15 @@ func (v *Voice) OnWakeWord(load func(ids []string) []string, selected func()) {
 	v.vs.OnSetActiveWakeWords = func(ids []string) {
 		v.wakeSelectMu.Lock()
 		v.applyWakeWordSelectionLocked(ids, load, false)
+		running := v.ActiveWakeWords()
 		v.wakeSelectMu.Unlock()
+		// Another word took the place of one that is not set up. Home Assistant shows "No wake word" for
+		// that until it asks again. home-assistant/core#192714 or home-assistant/core#188435 should fix it
+		// there: once the oldest Home Assistant we support has either, this block, wakeword.ReconnectNow
+		// and idleReconnect.now can go.
+		if len(running) > 0 && !slices.Contains(ids, running[0]) {
+			reconnectNow()
+		}
 		warnRepeatedWord()
 		if selected != nil {
 			selected()

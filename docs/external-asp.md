@@ -173,6 +173,37 @@ Native input buffers are borrowed from capture. Processing must finish before th
 helper cannot rely on their contents being retained by TECHO5. The returned output has independent
 storage.
 
+## Knowing what the device is doing
+
+A helper can ask to be told when the speaker is playing and when a voice turn is under way. That lets it
+treat its playback reference or its own gain differently while the device talks.
+
+It is a small opt-in. TECHO5 starts every helper with `TECHO5_ASP_STATE=1` in its environment. A helper
+that wants the state answers READY with `0xA6` instead of `0xA5`. That is the whole handshake.
+
+After `0xA6`, every exchange starts with a 4-byte header, then the native PCM buffers as before. The
+helper reads the header first and the buffers second, and still answers with 640 bytes.
+
+| Bytes | Field |
+|---|---|
+| 0 to 1 | Flags, little-endian |
+| 2 to 3 | Reserved, zero |
+
+| Flag | Meaning |
+|---|---|
+| `0x0001` | The speaker is playing. Same as `MicFlagSpeakerPlaying` in the [add-on mic frame](addon-api.md). |
+| `0x0002` | A voice turn is active. Same as `MicFlagVoiceTurn` there. |
+| `0x0004` | The turn is in its listening phase. |
+| `0x0008` | An answer or announcement is being said. |
+
+The flags describe the device when that exchange's capture block was read, as closely as the daemon can
+tell. Bits that are not listed are zero now and may be used later, so ignore them.
+
+A helper that answers `0xA5` sees exactly what it saw before: no header, same bytes. Any other READY
+byte is refused, and so is `0xA6` from a helper that was not started with the variable. The header sits
+inside the same 80 ms exchange as the buffers. Mute, SoftwareCut and calls work as they did, and a
+failed exchange ends the session the same way.
+
 ## Secure launcher
 
 TECHO5 looks for the helper executable at this fixed path:
@@ -202,7 +233,8 @@ The child receives:
 - **stdout:** READY and processed PCM frames.
 - **stderr:** the daemon's standard error stream.
 
-The helper runs with a restricted environment containing `LANG=C` and `LC_ALL=C`.
+The helper runs with a restricted environment containing `LANG=C`, `LC_ALL=C` and `TECHO5_ASP_STATE=1`.
+The last one is explained in [Knowing what the device is doing](#knowing-what-the-device-is-doing).
 
 A helper installation must satisfy this contract. TECHO5 itself does not provide an installer for
 external helpers.
@@ -301,28 +333,27 @@ The standard TECHO5 configuration remains independent of External ASP and its as
 
 ## Add-ons others have made
 
-The add-ons TECHO5 has looked over are listed in its signed catalog,
-[`catalog.json`](https://github.com/HuskerMinion/techo5-addons/blob/main/catalog.json) in
-[techo5-addons](https://github.com/HuskerMinion/techo5-addons), and installed, updated and removed on
-the setup page's **Add-ons** card: see [Add-ons](setup.md#add-ons), which also says how to get one listed. An add-on
-that is not in the catalog yet is installed by hand through `rc.local`, as below, and the card lists it
-as found on the device.
+The easy way to get an add-on is the **Add-ons** card on the device's setup page. It offers the ones in
+[TECHO5's catalog](https://github.com/HuskerMinion/techo5-addons/blob/main/docs/add-ons.md), which I've looked
+over. techo5-plex and techo5-netbird are both there. [Add-ons](setup.md#add-ons) has the details.
 
-These are made and kept by their authors, not by TECHO5, and TECHO5 does not test them. Read each one's own
-instructions and notes before you install it. Those not in the catalog yet, run by hand:
+The add-ons below aren't in the catalog. Their authors make and keep them, and TECHO5 hasn't tested them. Read
+each one's own instructions before you install it.
+
+**Installed from the setup page**, with [Install your own add-on](setup.md#your-own-add-ons):
+
+- [ZapFast Echo](https://github.com/harrisonk0/zapfast-echo) by harrisonk0: read and answer WhatsApp messages
+  on the Echo Show 5 (2nd gen), with an on-screen keyboard. It isn't made by WhatsApp, which could block an
+  account that uses it. There's no lock on it, so anyone at the device can read the messages. It takes about
+  354 MB of storage. Give the card the address of `entry.json` from its
+  [releases](https://github.com/harrisonk0/zapfast-echo/releases).
+
+**Set up by hand**, over SSH:
 
 - [techo5-sound-ai](https://github.com/calin2k/techo5-sound-ai) by calin2k: an on-device room sound classifier
-  (Google's YAMNet) with an activity alarm, run from `/data` through `rc.local` and this interface, so it
-  outlasts updates. Its sound classes are for information only; it is not a life-safety device.
-- [techo5-netbird](https://github.com/tioan/techo5-netbird) by tioan: NetBird's own client, run from `/data`
-  through `rc.local`, so it outlasts updates.
+  (Google's YAMNet) with an activity alarm. It runs from `/data` through `rc.local` and the External ASP
+  interface, so it outlasts updates. Its sound classes are for information only. It is not a life-safety
+  device.
 - [techo5-aww](https://github.com/xSzamanx/techo5-aww-addon) by xSzamanx: Amazon's own wake words (Alexa, Echo,
   Computer, Amazon) from the device's firmware, offered as wake words through the add-on API. It needs its root
   bridge and firmware folder set up over SSH, as its README says.
-
-In the catalog:
-
-- [techo5-plex](https://github.com/HuskerMinion/techo5-plex): a player for Plex apps on the Echo Show
-  builds. Its first release, v0.1.0, carries no manifest, so the card lists it without offering to
-  install it, and it is installed by hand as its README says. A release of it that carries one is
-  installed from the card once the catalog lists it.

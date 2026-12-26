@@ -33,9 +33,10 @@ var releaseKey = "ueja8GS3fhHwJ/i95D+GuRaNJw5pR9pg5jrdZOWxv30="
 // release key, so the diagnostics switch that skips certificate checks never reaches here. Nor does a
 // certificate authority of the owner's own (lib/ownca), which the rest of the device trusts:
 // certificates are checked against the image's own roots only (publicRoots), so what can vouch for a
-// release, an image or the add-on catalog is what the image came with. The one exception is the entry
-// of an add-on of the owner's own and the files it names (ownClient), an address the owner typed,
-// which is read on those roots and the owner's authority both.
+// release, an image or the add-on catalog is what the image came with. The two exceptions are addresses the
+// owner typed, read on those roots and the owner's authority both: the entry of an add-on of the owner's own
+// and the files it names (ownClient), and the update source (sourceClient), whose files are still checked
+// against the release key.
 var client = &http.Client{
 	Transport: &publicTransport{},
 	// A release asset on GitHub answers with a redirect to its CDN, and a resumed download has to
@@ -44,7 +45,7 @@ var client = &http.Client{
 	CheckRedirect: checkRedirect,
 }
 
-// checkRedirect is client's rule for redirects, and the start of ownClient's.
+// checkRedirect is client's rule for redirects, and the start of ownClient's and sourceClient's.
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= 10 {
 		return errors.New("update: stopped after 10 redirects")
@@ -71,7 +72,8 @@ type publicTransport struct {
 	t *http.Transport
 	// loaded is whether t is on the image's roots.
 	loaded bool
-	// own adds the owner's own certificate authority (lib/ownca) to the roots. Only ownClient's https
+	// own adds the owner's own certificate authority (lib/ownca) to the roots. Only ownClient's and
+	// sourceClient's https
 	// transport sets it: the default one, for GitHub, is on the image's roots alone.
 	own bool
 	// ownPEM is the owner's authority t was made with, so a certificate saved or removed later is
@@ -193,16 +195,22 @@ var ErrClock = errors.New("update: the clock is not set yet; checking later")
 // verify checks a manifest's detached signature: base64 of the 64-byte ed25519 signature over the
 // manifest's bytes exactly as served.
 func verify(manifest, sig []byte, key string) error {
+	return verifyBy(manifest, sig, key, "release")
+}
+
+// verifyBy is verify with the key named in its errors: "release", or "custom" for the key a build
+// stamps for its custom update server, so a failed check says which key it was held to.
+func verifyBy(manifest, sig []byte, key, whose string) error {
 	pub, err := base64.StdEncoding.DecodeString(key)
 	if err != nil || len(pub) != ed25519.PublicKeySize {
-		return errors.New("update: no usable release key in this build")
+		return fmt.Errorf("update: no usable %s key in this build", whose)
 	}
 	raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(sig)))
 	if err != nil || len(raw) != ed25519.SignatureSize {
 		return fmt.Errorf("update: the manifest signature is malformed")
 	}
 	if !ed25519.Verify(ed25519.PublicKey(pub), manifest, raw) {
-		return errors.New("update: the manifest is not signed by the release key")
+		return fmt.Errorf("update: the manifest is not signed by the %s key", whose)
 	}
 	return nil
 }

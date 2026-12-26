@@ -45,6 +45,7 @@ const (
 	BacklightMax = 255
 
 	fbioGetVScreenInfo = 0x4600
+	fbioPutVScreenInfo = 0x4601
 	fbioGetFScreenInfo = 0x4602
 	fbioPanDisplay     = 0x4606
 	fbioBlank          = 0x4611 // the argument is the level itself; 0 is FB_BLANK_UNBLANK
@@ -144,6 +145,7 @@ type Device struct {
 	// when an add-on takes the panel.
 	yieldMu        sync.Mutex
 	yielded        bool
+	yieldedFB      bool // a framebuffer client can change the virtual height under our mapping
 	videoSuspended bool // true while an add-on's DRM lease is suspended for echod hardware video
 	revoked        bool
 	granted        []savedNode
@@ -203,9 +205,9 @@ func Open() (*Device, error) {
 	// On TECHO5's mainline kernel /dev/fb0 can be DRM's fbdev emulation (mediatek-drm), which sets no
 	// mode of its own while there is no console on it: unblanking does, so the panel shows this buffer
 	// even before the first pan. simple-framebuffer has no blank operation and says EINVAL; that is fine.
-	// The Skylight's rockchip-drm fbdev emulation is the same kind, and so are the 6.18 Show 5 2nd gen's
+	// The Skylight's rockchip-drm fbdev emulation is the same kind, and so are the 6.18 Show 5s'
 	// (mediatek-drm) and a board's that sets unblankOnOpen.
-	if layout.AthenaMainline() || layout.CronosMainline() || layout.Skylight() || unblankOnOpen {
+	if layout.AthenaMainline() || layout.ShowMainline() || layout.Skylight() || unblankOnOpen {
 		_ = ioctl(f.Fd(), fbioBlank, nil)
 	}
 
@@ -562,7 +564,7 @@ func (d *Device) pan(next int) error {
 		d.page = next
 		return nil
 	}
-	if d.pages <= 1 && (layout.AthenaMainline() || layout.CronosMainline() || singlePage) {
+	if d.pages <= 1 && (layout.AthenaMainline() || layout.ShowMainline() || singlePage) {
 		d.page = 0
 		return nil
 	}

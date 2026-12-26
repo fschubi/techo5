@@ -153,7 +153,7 @@ T5_SYS_BT={td}/nosys
 
     def test_other_boards_untouched(self):
         dep = (LINUX / "deploy-rootfs.sh").read_text()
-        self.assertIn('if [ "$board" = cronos618 ]; then', dep)
+        self.assertIn('if [ "$board" = cronos618 ] || [ "$board" = checkers618 ]; then', dep)
         # the wireless-regdb license directory only stays in a cronos618 image
         self.assertRegex(dep, r'else\n\trm -rf "\$STAGE/overlay/usr/share/licenses/wireless-regdb"\nfi')
         # the 4.9 Shows have no overlay: no board, so the kbase GPU branch still runs for them
@@ -178,10 +178,14 @@ class KernelInRootfs(unittest.TestCase):
 
     def test_deploy_carries_boot_cronos_img_for_this_board_only(self):
         dep = (LINUX / "deploy-rootfs.sh").read_text()
-        self.assertIn("athena|skylight|thinksmart|cronos618) ;;", dep)
-        self.assertIn('kname=cronos', dep)
+        self.assertIn("athena|skylight|thinksmart|cronos618|checkers618|rook618) ;;", dep)
+        # the 6.18 boards (cronos618, and rook618 since S6) carry boot-<board>.img: cronos for cronos618
+        self.assertIn('if [ "$kboard" = cronos618 ] || [ "$kboard" = checkers618 ] || [ "$kboard" = rook618 ]; then', dep)
+        self.assertIn('kname=${kboard%618}', dep)
+        self.assertIn('cronos618|checkers618) ktgz=$MODULES_TGZ kvar=MODULES_TGZ ;;', dep)
         # the 6.18 image is checked as a released image with the release init, and against a hardening baseline
-        self.assertIn('--board cronos --system --baseline', dep)
+        # (run on a synthetic image for both boards in test_rook618_rootfs.py)
+        self.assertIn('--board "$kname" --system --baseline "$kdir/hardening-baseline-$kname-llvm.json"', dep)
         self.assertIn('boot-$kname.img.sha256', dep)
         # the other boards keep their own name and checker
         self.assertIn('check=$ROOT/tools/linux/$kboard/kernel/check-boot.py how=', dep)
@@ -213,7 +217,8 @@ class KernelInRootfs(unittest.TestCase):
             def ident(cfg_text=None, amz="amz", board="cronos"):
                 if cfg_text is not None:
                     cfg.write_text(cfg_text)
-                sh = (f'HERE={td} REPO={td} KSHA256=abc BOARD={board} USE_LLVM=1 AMZSRC={td / amz}\n{fn}\nkernel_build_id {cfg}\n')
+                sh = (f'HERE={td} REPO={td} KSHA256=abc BOARD={board} USE_LLVM=1 AMZSRC={td / amz}\n'
+                      f'PATCHES=({td}/patches/0001.patch)\n{fn}\nkernel_build_id {cfg}\n')  # the board\'s applied patches
                 r = subprocess.run(["bash", "-c", sh], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)
                 n = int(r.stdout)
@@ -271,6 +276,10 @@ class GpuAndVideoInRootfs(unittest.TestCase):
         f64 = re.search(r'^([a-z0-9|]+)\)\n\tF64=', src, re.M)
         self.assertIsNotNone(f64, 'the ffmpeg64 case branch moved')
         self.assertIn('cronos618', f64.group(1).split('|'))
+        # An ffmpeg that cannot unpack a stream for the decoder stops the build, before it is copied.
+        m = re.search(r'if \[ "\$board" = cronos618 \] && ! \{ grep -aq h264_mp4toannexb "\$F64" && grep -aq hevc_mp4toannexb "\$F64"; \}; then\n'
+                      r'\t\techo "[^"]*" >&2; exit 1\n\tfi\n\tcp "\$F64"', src)
+        self.assertIsNotNone(m, 'an old ffmpeg no longer stops the build')
         gpu = re.search(r'^if (.*); then\n\tG=\$ROOT/bin/techo5-gpu-arm M=\$ROOT/bin/techo5-mesa-arm\.tar\.gz', src, re.M)
         self.assertIsNotNone(gpu, 'the panfrost Mesa branch moved')
         self.assertIn('"$board" = cronos618', gpu.group(1))
@@ -289,9 +298,9 @@ class HardwareVideoDecoder(unittest.TestCase):
         self.assertRegex(m.group(1), r"modprobe mtk-vcodec-legacy [^\n]*\|\| log")  # not fatal either
         # after the vendor tree is in the store, whose lib/ the adoption reads
         self.assertGreater(m.start(), boot.index("vendor tree: /vendor is the store's"))
-        # no other board names it
+        # only the two Show 5s on 6.18 name it
         for p in LINUX.glob("*/overlay/etc/techo5/device.conf"):
-            if "cronos618" not in str(p):
+            if p.parts[-5] not in ("cronos618", "checkers618"):
                 self.assertNotIn("VENDOR_VDEC_STORE", p.read_text(), p)
 
     def test_module_is_in_the_tree_modprobe_indexes(self):
@@ -309,10 +318,13 @@ class HardwareVideoDecoder(unittest.TestCase):
         self.assertIn("techo5-vdec:x:%s:'" % m.group(2), mk)
         self.assertNotIn("techo5-vdec", re.search(r"inet:.*", mk).group(0))  # no network group
         dep = (LINUX / "deploy-rootfs.sh").read_text()
-        d = re.search(r'if \[ "\$board" = cronos618 \]; then\n\tV=\$ROOT/bin/techo5-vdec-arm\n(.*?)\nfi\n', dep, re.S)
+        d = re.search(r'if \[ "\$board" = cronos618 \] \|\| \[ "\$board" = checkers618 \]; then\n\tV=\$ROOT/bin/techo5-vdec-arm\n(.*?)\nfi\n', dep, re.S)
         self.assertIsNotNone(d, "the vdec branch of deploy-rootfs.sh moved")
         self.assertIn('cp "$V" "$STAGE/bin/techo5-vdec"', d.group(1))
         self.assertIn("-j18 -N2", d.group(1))  # checked to be an ELF32 for ARM, static
+        # Missing stops the build: v1.6.85 and v1.6.86 went out without it, and only a line in the log said so.
+        self.assertRegex(d.group(1), r'^\t\[ -e "\$V" \] \|\| \{ echo "[^"]*is missing[^"]*" >&2; exit 1; \}')
+        self.assertRegex(dep, r'elif \[ "\$board" = cronos618 \]; then\n(?:\t\t#.*\n)*\t\techo "[^"]*are missing[^"]*" >&2\n\t\texit 1')
         self.assertNotIn("techo5-vdec", "".join(l for l in dep.splitlines() if "athena" in l and "board" in l))
 
 

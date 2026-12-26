@@ -67,6 +67,10 @@ type CommandReply struct {
 	// Text is what the command says back, which Home Assistant may speak; or, with OK false, why it
 	// did not work.
 	Text string `json:"text,omitempty"`
+	// ListenSeconds asks the device to go on listening for this long, at most MaxListenSeconds, once this
+	// answer has been said (CapListenLonger). It counts only in the answer to a command the assistant
+	// called; anywhere else nothing is made of it.
+	ListenSeconds int `json:"listen_seconds,omitempty"`
 }
 
 // Fire is event.fire: esphome.techo5_addon on Home Assistant's bus, with the add-on's id, name and
@@ -91,10 +95,12 @@ type Dropped struct {
 	Dropped int `json:"dropped"`
 }
 
-// Sound is sound.play: one of Sounds by Name, or a WAV among the add-on's extra files by File.
+// Sound is sound.play: one of Sounds by Name, a WAV among the add-on's extra files by File, or, with
+// sound.upload (upload1), a sound the owner uploaded for it by Upload. Exactly one of the three.
 type Sound struct {
-	Name string `json:"name,omitempty"`
-	File string `json:"file,omitempty"`
+	Name   string `json:"name,omitempty"`
+	File   string `json:"file,omitempty"`
+	Upload string `json:"upload,omitempty"`
 }
 
 // TimerStart is timer.start.
@@ -255,12 +261,13 @@ func Ms(d time.Duration) *int64 {
 type None struct{}
 
 // CommandEvent is a command called from Home Assistant: by the addon_command action, which waits for
-// a CommandReply when Call is not 0, or by the command's button.
+// a CommandReply when Call is not 0, or by the command's button; or by the device's voice assistant,
+// which waits for one too.
 type CommandEvent struct {
 	Call    uint64         `json:"call,omitempty"`
 	Command string         `json:"command"`
 	Args    map[string]any `json:"args,omitempty"`
-	// From is "action" or "button".
+	// From is "action", "button" or "assistant" (FromAssistant).
 	From string `json:"from"`
 }
 

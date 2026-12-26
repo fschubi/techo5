@@ -2,6 +2,7 @@ package seccheck
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -473,7 +474,7 @@ func checkKernelConfig(env Env, isMainline bool, rep *Report, add func(string, s
 		bl = loaded
 		hasBaseline = true
 	} else if env.RequireMainline {
-		bl = DefaultMainlineBaseline()
+		bl = defaultMainlineBaselineForBoard(env.board())
 		hasBaseline = true
 	}
 
@@ -834,6 +835,57 @@ func slotctlRunning(env Env) bool {
 	return false
 }
 
+// isRawNANDUBIBoard reports whether board stores its slots and userdata on UBIFS over raw NAND
+// rather than ext4 on eMMC: the Echo Dot 4th gen (brownie), Echo Pop 1st gen (churro) and the Echo Dot
+// 3rd gen's 2019 refresh (crumpet).
+func isRawNANDUBIBoard(board string) bool {
+	return board == "brownie" || board == "churro" || board == "crumpet"
+}
+
+// ubiRootSource is whether dev is a volume a raw-NAND UBI board's slots are mounted from, with the
+// ones it may be for a failure's text.
+func ubiRootSource(board, dev string) (want string, ok bool) {
+	if board == "crumpet" {
+		return crumpetSource(dev)
+	}
+	return "ubi0:userdata or ubi0:system_b", dev == "ubi0:userdata" || dev == "ubi0:system_b"
+}
+
+// ubiStoreSource is ubiRootSource for the store.
+func ubiStoreSource(board, dev string) (want string, ok bool) {
+	if board == "crumpet" {
+		return crumpetSource(dev)
+	}
+	return "ubi0:userdata", dev == "ubi0:userdata"
+}
+
+// crumpetSource is both for the 2019 Echo Dot 3rd gen, which keeps its slots and its store in Fire OS's
+// spare system volume. init-crumpet finds that volume by its name, so the UBI device's number is not
+// checked (ubi1 on the unit this was read on).
+func crumpetSource(dev string) (want string, ok bool) {
+	ubi, volume, _ := strings.Cut(dev, ":")
+	return "system_b on a ubi device", strings.HasPrefix(ubi, "ubi") && volume == "system_b"
+}
+
+// imageSlotFails checks the root of an Echo Dot 4th gen whose slots are SquashFS images (init-brownie's
+// mount_slot): an overlay of the read-only image and a tmpfs, both kept mounted under /.t5, so nothing
+// written to / reaches the flash.
+func imageSlotFails(root mountEntry, top map[string]mountEntry) []string {
+	var fails []string
+	for _, o := range []string{"lowerdir=/.t5/lower", "upperdir=/.t5/upper/u"} {
+		if !root.hasOpt(o) {
+			fails = append(fails, "/ is an overlay without "+o)
+		}
+	}
+	if m, ok := top["/.t5/lower"]; !ok || m.fstype != "squashfs" || !m.hasOpt("ro") {
+		fails = append(fails, "/.t5/lower is not a read-only squashfs mount")
+	}
+	if m, ok := top["/.t5/upper"]; !ok || m.fstype != "tmpfs" {
+		fails = append(fails, "/.t5/upper is not a tmpfs mount")
+	}
+	return fails
+}
+
 func checkRootAndTmpfsMounts(env Env, add func(string, string, Status, string)) {
 	all, top, err := parseMounts(env.path("proc/mounts"))
 	if err != nil {
@@ -850,16 +902,25 @@ func checkRootAndTmpfsMounts(env Env, add func(string, string, Status, string)) 
 
 	otaActive := false
 	rootMnt, ok := top["/"]
-	// The Echo Pop (churro) boots a slot that is a directory of the store on UBIFS (the Dots' slot layout):
-	// its root and the store are read-write by design, written only by root (boot.sh, slotctl). So there the
-	// root must be on UBIFS, and neither / nor /store has to be read-only (otaActive below); the tmpfs,
-	// debugfs and world-writable checks after this still apply as on every board.
-	ubiSlots := env.board() == "churro"
+	// Raw-NAND UBI Dot boards (Echo Dot 4th gen brownie, Echo Pop 1st gen churro, the Echo Dot 3rd gen's
+	// 2019 refresh crumpet) boot a slot that is a directory of the store on UBIFS: root and /store are read-write UBIFS with noatime by design,
+	// written only by root (boot.sh, slotctl). The tmpfs, debugfs and world-writable checks after this
+	// still apply as on every board.
+	ubiSlots, imageRoot := isRawNANDUBIBoard(env.board()), false
 	if !ok {
 		fails = append(fails, "/ missing from /proc/mounts")
 	} else if ubiSlots {
-		if rootMnt.fstype != "ubifs" {
+		if imageRoot = env.board() == "brownie" && rootMnt.fstype == "overlay"; imageRoot {
+			fails = append(fails, imageSlotFails(rootMnt, top)...)
+		} else if rootMnt.fstype != "ubifs" {
 			fails = append(fails, fmt.Sprintf("/ is %s (want the slot on ubifs)", rootMnt.fstype))
+		} else {
+			if want, ok := ubiRootSource(env.board(), rootMnt.dev); !ok {
+				fails = append(fails, fmt.Sprintf("/ source is %s (want %s)", rootMnt.dev, want))
+			}
+			if !rootMnt.hasOpt("noatime") {
+				fails = append(fails, "/ missing noatime")
+			}
 		}
 		otaActive = true // the store is read-write too: the same slot layout
 	} else if !rootMnt.hasOpt("ro") {
@@ -869,10 +930,23 @@ func checkRootAndTmpfsMounts(env Env, add func(string, string, Status, string)) 
 		}
 	}
 
-	if storeMnt, hasStore := top["/store"]; hasStore && !storeMnt.hasOpt("ro") {
-		if !otaActive && !slotctlRunning(env) {
+	if storeMnt, hasStore := top["/store"]; hasStore {
+		if ubiSlots {
+			if storeMnt.fstype != "ubifs" {
+				fails = append(fails, fmt.Sprintf("/store is %s (want ubifs)", storeMnt.fstype))
+			} else {
+				if want, ok := ubiStoreSource(env.board(), storeMnt.dev); !ok {
+					fails = append(fails, fmt.Sprintf("/store source is %s (want %s)", storeMnt.dev, want))
+				}
+				if !storeMnt.hasOpt("noatime") {
+					fails = append(fails, "/store missing noatime")
+				}
+			}
+		} else if !storeMnt.hasOpt("ro") && !otaActive && !slotctlRunning(env) {
 			fails = append(fails, "/store is not mounted ro")
 		}
+	} else if ubiSlots {
+		fails = append(fails, "/store missing from /proc/mounts")
 	}
 
 	for _, ramDir := range []string{"/run", "/tmp", "/var/log", "/var/tmp", "/dev/shm"} {
@@ -896,6 +970,10 @@ func checkRootAndTmpfsMounts(env Env, add func(string, string, Status, string)) 
 
 	if len(fails) > 0 {
 		add("mounts_root_and_tmpfs", "emmc", Fail, strings.Join(fails, "; "))
+		return
+	}
+	if imageRoot {
+		add("mounts_root_and_tmpfs", "emmc", Pass, "/ a read-only image with its changes in RAM; /run, /tmp, /var/log, /var/tmp, /dev/shm on tmpfs; no debugfs")
 		return
 	}
 	if ubiSlots {
@@ -945,8 +1023,9 @@ func checkUserdataEmmcMounts(env Env, strictMainline bool, add func(string, stri
 
 	var fails []string
 	dataMnt, hasData := top["/data"]
-	// The Echo Pop (churro): /data is UBIFS on raw NAND (UBI wear-levels it; no commit= or discard options).
-	ubiData := env.board() == "churro"
+	// Raw-NAND UBI Dot boards (brownie, churro, crumpet): /data is UBIFS on raw NAND (UBI wear-levels it; no
+	// commit= or discard options).
+	ubiData := isRawNANDUBIBoard(env.board())
 	if !hasData {
 		fails = append(fails, "/data is not mounted")
 	} else if ubiData {
@@ -1082,7 +1161,9 @@ func checkEmmcStat(env Env, isMainline, hasBaseline bool, add func(string, strin
 		}
 	}
 	if flashDev == "" {
-		if hasBaseline || env.RequireMainline {
+		if isRawNANDUBIBoard(env.board()) {
+			add("emmc_stat", "emmc", Skip, "raw NAND / UBI board (no eMMC block device)")
+		} else if hasBaseline || env.RequireMainline {
 			add("emmc_stat", "emmc", Fail, "no eMMC device (sys/block/mmcblk*/device/type == MMC)")
 		} else {
 			add("emmc_stat", "emmc", Skip, "no eMMC block device present")
@@ -1272,6 +1353,15 @@ type procSocket struct {
 	UID         int
 	HasUID      bool
 	TailnetOnly bool
+	Inodes      []string // every socket listening on the port; empty when one of them is not known
+}
+
+// joinInodes is every socket of a and b, or none when either has one that is not known.
+func joinInodes(a, b []string) []string {
+	if len(a) == 0 || len(b) == 0 {
+		return nil
+	}
+	return append(append([]string(nil), a...), b...)
 }
 
 func parseProcNetSockets(path string, isV6 bool, wantState string) ([]procSocket, bool, error) {
@@ -1318,6 +1408,10 @@ func parseProcNetSockets(path string, isV6 bool, wantState string) ([]procSocket
 				hasUID = true
 			}
 		}
+		var inodes []string
+		if len(fields) >= 10 && fields[9] != "0" {
+			inodes = []string{fields[9]}
+		}
 		tailnet := isTailnetProcHex(addrHex, isV6)
 		if prev, exists := byPort[port]; exists {
 			// If a port listens on both a tailnet IP and wildcard/LAN, it is NOT tailnet-only.
@@ -1328,6 +1422,7 @@ func parseProcNetSockets(path string, isV6 bool, wantState string) ([]procSocket
 				prev.UID = uid
 				prev.HasUID = true
 			}
+			prev.Inodes = joinInodes(prev.Inodes, inodes)
 			byPort[port] = prev
 		} else {
 			byPort[port] = procSocket{
@@ -1335,6 +1430,7 @@ func parseProcNetSockets(path string, isV6 bool, wantState string) ([]procSocket
 				UID:         uid,
 				HasUID:      hasUID,
 				TailnetOnly: tailnet,
+				Inodes:      inodes,
 			}
 		}
 	}
@@ -1444,6 +1540,86 @@ func trustedBenchPIDFile(env Env, path string) bool {
 	return !env.IsDefaultRoot() && st.Uid == uint32(os.Geteuid())
 }
 
+// StartTime is when process pid started, in clock ticks since the boot (field 22 of its stat under proc).
+// With the number it names one process: a number alone is given out again.
+func StartTime(proc string, pid int) (string, error) {
+	b, err := os.ReadFile(filepath.Join(proc, strconv.Itoa(pid), "stat"))
+	if err != nil {
+		return "", err
+	}
+	// The name, field 2, is in parentheses and can hold spaces and parentheses of its own.
+	f := strings.Fields(string(b[bytes.LastIndexByte(b, ')')+1:]))
+	if len(f) < 20 {
+		return "", fmt.Errorf("process %d: no start time in its stat", pid)
+	}
+	return f[19], nil
+}
+
+// phoneLine is the process and port the phone's TCP or TLS line says it listens on (feature/phone's
+// portRecord), or zeros, also when that process is gone: the one with its number now has to be the
+// daemon's user's and to have started when the record says.
+func phoneLine(env Env) (pid, port int) {
+	path := env.path("run/techo5/sip-port")
+	if !trustedBenchPIDFile(env, path) {
+		return 0, 0
+	}
+	f := strings.Fields(readTrim(path))
+	if len(f) != 3 {
+		return 0, 0
+	}
+	pid, err1 := strconv.Atoi(f[0])
+	port, err2 := strconv.Atoi(f[1])
+	if err1 != nil || err2 != nil || pid <= 0 || port <= 0 {
+		return 0, 0
+	}
+	if start, err := StartTime(env.path("proc"), pid); err != nil || start != f[2] {
+		return 0, 0
+	}
+	if !trustedOwner(env, env.path(fmt.Sprintf("proc/%d", pid))) {
+		return 0, 0
+	}
+	return pid, port
+}
+
+// isPhoneLine reports whether sock is the phone's own listener: the port the phone recorded, one the
+// kernel hands out, with every socket on it held by the process that recorded it.
+func isPhoneLine(env Env, sock procSocket, ephemeralFloor int) bool {
+	if sock.Port < ephemeralFloor || len(sock.Inodes) == 0 {
+		return false
+	}
+	pid, port := phoneLine(env)
+	if port != sock.Port {
+		return false
+	}
+	dir := env.path(fmt.Sprintf("proc/%d/fd", pid))
+	fds, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	held := map[string]bool{}
+	for _, fd := range fds {
+		if to, err := os.Readlink(filepath.Join(dir, fd.Name())); err == nil {
+			held[to] = true
+		}
+	}
+	for _, inode := range sock.Inodes {
+		if !held["socket:["+inode+"]"] {
+			return false
+		}
+	}
+	return true
+}
+
+// trustedOwner reports whether path is root's, or in a test's root the tester's.
+func trustedOwner(env Env, path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	st, ok := fi.Sys().(*syscall.Stat_t)
+	return ok && (st.Uid == 0 || !env.IsDefaultRoot() && st.Uid == uint32(os.Geteuid()))
+}
+
 func allowedTCPPort(sock procSocket, env Env, ephemeralFloor int, streamingUID int, hasStreamingUID, hasTailnet, benchSSH bool, addonPorts []addonPortRange) bool {
 	// Never allow adb over TCP on Linux images, regardless of AirPlay 2 or add-ons.
 	if sock.Port == 5555 && !env.OnAndroid {
@@ -1463,7 +1639,7 @@ func allowedTCPPort(sock procSocket, env Env, ephemeralFloor int, streamingUID i
 			return true
 		}
 	}
-	return addonAllowsPort(addonPorts, "tcp", sock.Port)
+	return addonAllowsPort(addonPorts, "tcp", sock.Port) || isPhoneLine(env, sock, ephemeralFloor)
 }
 
 func allowedUDPPort(sock procSocket, ephemeralFloor int, hasTailnet bool, addonPorts []addonPortRange) bool {
@@ -1494,6 +1670,7 @@ func mergeSocketTables(a, b []procSocket) []procSocket {
 				prev.UID = s.UID
 				prev.HasUID = true
 			}
+			prev.Inodes = joinInodes(prev.Inodes, s.Inodes)
 			merged[s.Port] = prev
 		} else {
 			merged[s.Port] = s

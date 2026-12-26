@@ -3,6 +3,7 @@ package voice
 import (
 	"context"
 	"log/slog"
+	"sync/atomic"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
@@ -18,7 +19,7 @@ const chunkQueue = 64
 // stream is a reply arriving over the API, chunk by chunk, played as it goes. It belongs to the errand
 // that plays it: the conversation writes chunks and reads the counters once the claim is done.
 type stream struct {
-	chunks chan []byte
+	chunks chan chunk
 
 	// speech is the cushion the reply plays through, which an announcement plays through too: its
 	// Buffer is how much to collect before playing any of it. Home Assistant paces itself to stay 384
@@ -38,9 +39,17 @@ type stream struct {
 	playingAt time.Time
 }
 
+// chunk is a piece of the reply. taken, when the sender keeps count, is told once the errand has the piece:
+// a sender that can outrun the errand (direct voice) holds back by it, so the queue never overflows.
+type chunk struct {
+	data  []byte
+	rate  int // speaker.VoiceRate or speaker.Rate (media.SpeechStream.TakeAt)
+	taken *atomic.Int64
+}
+
 func newStream(splices, underruns uint64, buffer time.Duration) *stream {
 	s := &stream{
-		chunks:      make(chan []byte, chunkQueue),
+		chunks:      make(chan chunk, chunkQueue),
 		splicesAt:   splices,
 		underrunsAt: underruns,
 	}
@@ -56,15 +65,21 @@ func newStream(splices, underruns uint64, buffer time.Duration) *stream {
 
 // send hands a chunk to whoever is playing it. A queue this deep only fills if audio is arriving
 // faster than it plays, in which case a dropped chunk is the least of it. A chunk after the end is
-// dropped: the queue is closed, and a send on it would end the conversation.
-func (s *stream) send(data []byte) {
+// dropped: the queue is closed, and a send on it would end the conversation. It says whether the chunk
+// went in. A rate of 0 is the voice rate, which is what comes over the API.
+func (s *stream) send(data []byte, rate int, taken *atomic.Int64) bool {
+	if rate == 0 {
+		rate = speaker.VoiceRate
+	}
 	if s.ended {
-		return
+		return false
 	}
 	select {
-	case s.chunks <- data:
+	case s.chunks <- chunk{data, rate, taken}:
+		return true
 	default:
 		slog.Warn("reply chunk dropped", "bytes", len(data))
+		return false
 	}
 }
 
@@ -84,12 +99,15 @@ func (s *stream) play(ctx context.Context, p *speaker.Player, started func()) er
 		select {
 		case <-ctx.Done():
 			return nil
-		case data, ok := <-s.chunks:
+		case c, ok := <-s.chunks:
 			if !ok {
 				s.finish(p)
 				return nil
 			}
-			s.take(data, speaker.VoiceRate, p, started)
+			s.take(c.data, c.rate, p, started)
+			if c.taken != nil {
+				c.taken.Add(1)
+			}
 		}
 	}
 }
@@ -104,7 +122,7 @@ func (s *stream) fetch(ctx context.Context, p *speaker.Player, url string, start
 	}
 	s.finish(p)
 	if err != nil && s.bytes > 0 {
-		slog.Warn("the early reply ended early", "err", err, "bytes", s.bytes)
+		slog.Warn("the early reply ended early", "err", media.ShownErr(err, url), "bytes", s.bytes)
 		return nil
 	}
 	return err
@@ -123,7 +141,7 @@ func (s *stream) finish(p *speaker.Player) {
 }
 
 // take is a piece of the reply, 16-bit mono at rate: the voice rate over the API, the rate the fetch
-// says for one fetched from its url (media.FetchVoice).
+// says for one fetched from its url (media.FetchVoice), the rate direct voice says for its own (speech).
 func (s *stream) take(data []byte, rate int, p *speaker.Player, started func()) {
 	// The first chunk is the pipeline delivering, so its limit is done with.
 	if s.bytes == 0 {

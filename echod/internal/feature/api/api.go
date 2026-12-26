@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -24,6 +25,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/android/firewall"
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/activity"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/bluetooth"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/sendspin"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
@@ -206,8 +208,23 @@ func (a *API) call(c component.Call) {
 	} else if c.Secret {
 		slog.Info("home assistant action called", "service", c.Service)
 	} else {
-		slog.Info("home assistant action called", "service", c.Service, "data", c.Data, "templates", c.Templates)
+		slog.Info("home assistant action called", loggable(c)...)
 	}
+}
+
+// loggable is an action as the log may carry it: the words of a reminder or an announcement ("message")
+// and a timer's name ("name") follow Send voice text, as everywhere else (activity.Said), and stand
+// outside data, under keys the log over the API gives as a length (feature/remote).
+func loggable(c component.Call) []any {
+	data := maps.Clone(c.Data)
+	out := []any{"service", c.Service, "data", data, "templates", c.Templates}
+	for _, k := range []struct{ field, key string }{{"message", "message"}, {"name", "label"}} {
+		if words, ok := data[k.field]; ok {
+			delete(data, k.field)
+			out = append(out, k.key, activity.Said(words))
+		}
+	}
+	return out
 }
 
 func (a *API) Name() string { return "api" }

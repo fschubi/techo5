@@ -184,7 +184,7 @@ func (d *Display) nowPlayingUp() bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return pageIdle(d.view.Phase) && !d.menuOpen && !d.sheetOpen
+	return d.viewIdleLocked() && !d.menuOpen && !d.sheetOpen
 }
 
 // pickStation is a tap on the station list: stop, or play the row.
@@ -258,7 +258,7 @@ func (r *roundRenderer) nowPlayingFace(s roundScene) {
 	// The star on the right saves what is playing to favorites, and fills in once it has.
 	r.discAt(starX, starY, starR, r.pressTinted(r.press.on && onStar(at.X, at.Y), button, colText))
 	starColor := color.RGBA{150, 158, 170, 255}
-	if spotStarFilled(rd) {
+	if s.faved {
 		starColor = colMusic
 	}
 	r.starMark(starX, starY, 14, starColor)

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	esphome "github.com/ygelfand/go-esphome-device"
 
@@ -23,6 +24,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 	"github.com/HuskerMinion/techo5/echod/internal/update"
 )
@@ -50,8 +52,22 @@ type Firmware struct {
 	rollback *esphome.Button
 	other    *esphome.TextSensor
 
+	// prompts and promptsYes are on a Dot that still has Fire OS's voice prompts only (makeroom.go): the
+	// first says what removing them means, the second removes them.
+	prompts, promptsYes *esphome.Button
+
+	// image is the owner's actions on a Dot 4 with image slots (image618.go).
+	image *imageEntities
+
 	mu    sync.Mutex
 	found update.Manifest
+
+	// promptsAsked is the offer the owner was last told about, "" for none, and until when a yes counts.
+	// Both belong to whoever holds promptsMu, which one press of the two buttons holds from start to end.
+	promptsMu    sync.Mutex
+	promptsAsked string
+	promptsUntil time.Time
+
 	// appOffered is what a panel's app last said its release server offers, newer than this build, or
 	// "": a panel has no release stream of its own (see askApp).
 	appOffered string
@@ -63,6 +79,10 @@ type Firmware struct {
 	// did not install: for the setup page, which has no update card to watch.
 	at     float32
 	failed string
+
+	// sourceErr is the update source being out of reach, as the update card says it, until a check
+	// reaches it. Nothing else is shown in its place: there is no fallback to GitHub.
+	sourceErr string
 
 	// phase and target describe the update currently being installed.
 	phase  string
@@ -85,9 +105,37 @@ func (u *Firmware) Installing() (bool, float32) {
 	return true, u.at
 }
 
+// SourceChanged forgets what the last check found, which came from the source left (or GitHub), and
+// publishes that, so the card offers nothing from it while the check of the new one runs; and clears
+// the source's last error with it. What the new source has is published when its check answers.
+func (u *Firmware) SourceChanged() {
+	u.mu.Lock()
+	u.found, u.sourceErr = update.Manifest{}, ""
+	u.mu.Unlock()
+	u.publish(update.Manifest{})
+}
+
+// SourceErr is the update source being out of reach at the last check, as the setup page says it, or
+// "".
+func (u *Firmware) SourceErr() string {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.sourceErr
+}
+
 func (u *Firmware) Failed() string {
 	u.mu.Lock()
 	defer u.mu.Unlock()
+	if u.failed == "" {
+		// A Dot 4 on 6.18 whose image-slot store needs the owner (an update installed but never switched to,
+		// or a store no row describes) says so on the card; the buttons of image618.go act on it.
+		if st := update.CurrentImageStatus(); st.Mode {
+			switch st.Phase {
+			case update.ImageChoice, update.ImageBlocked, update.ImageFrozen:
+				return st.Message
+			}
+		}
+	}
 	return u.failed
 }
 
@@ -127,6 +175,8 @@ func build() *Firmware {
 	u := &Firmware{}
 	u.buildAuto()
 	u.buildRollback()
+	u.buildPrompts()
+	u.buildImage()
 
 	u.entity = &esphome.Update{
 		Base: esphome.Base{
@@ -301,29 +351,57 @@ func (u *Firmware) Channel() update.Channel {
 //
 // A fetch that fails leaves the last answer in place, so a device that briefly cannot reach the channel
 // keeps reporting what it knew rather than blanking the card.
-func (u *Firmware) Check(ctx context.Context) {
+func (u *Firmware) Check(ctx context.Context) { _ = u.CheckNow(ctx) }
+
+// CheckNow is Check saying whether it got an answer: the setup page's "Check now" reports a failed
+// check rather than "Nothing newer is waiting".
+func (u *Firmware) CheckNow(ctx context.Context) error {
 	if !update.Published() {
 		askApp(false)
-		return
+		return nil
 	}
-	channel := u.Channel()
+	channel, source := u.Channel(), update.Source()
 
-	found, err := update.Fetch(ctx, channel)
+	found, err := fetchManifest(ctx, channel)
+	if update.Source() != source {
+		// The owner chose another update source, or GitHub again, meanwhile. That one's check has the say, on
+		// what is offered and on what is out of reach.
+		slog.Info("update check for an update source no longer followed; dropped")
+		return nil
+	}
 	if err != nil {
 		// Checking before the clock is set is ordinary just after boot, and the next check follows.
 		if errors.Is(err, update.ErrClock) {
 			slog.Info("update check waits for the clock", "channel", channel.Label())
-			return
+			return err
 		}
-		slog.Error("checking for an update failed", "channel", channel.Label(), "err", err)
-		return
+		slog.Error("checking for an update failed", "channel", channel.Label(), "source", source != "", "err", err)
+		if errors.Is(err, update.ErrExpired) {
+			// An expired manifest is no offer: the answer kept from before goes too, and the card says so. It
+			// was fetched, so an update source out of reach before is not now.
+			u.mu.Lock()
+			u.sourceErr = ""
+			u.mu.Unlock()
+			u.expiredOn(channel)
+		}
+		if errors.Is(err, update.ErrSource) {
+			u.mu.Lock()
+			u.sourceErr = locale.Text("", "update_source_unreachable")
+			found := u.found
+			u.mu.Unlock()
+			u.publish(found)
+		}
+		return err
 	}
+	u.mu.Lock()
+	u.sourceErr = ""
+	u.mu.Unlock()
 
 	// Checks can overlap - on connect, on a channel change, on the schedule - and a slow one for the
 	// channel just left must not replace the answer for the one chosen since.
 	if u.Channel() != channel {
 		slog.Info("update check for a channel no longer followed; dropped", "channel", channel.Label())
-		return
+		return nil
 	}
 	u.mu.Lock()
 	u.found = found
@@ -331,6 +409,7 @@ func (u *Firmware) Check(ctx context.Context) {
 
 	slog.Info("update check", "channel", channel.Label(), "running", layout.Version, "offered", found.Version)
 	u.publish(found)
+	return nil
 }
 
 // command is Home Assistant asking for one of the two things it can ask for. Neither has a reply: what
@@ -359,7 +438,15 @@ func (u *Firmware) Install(ctx context.Context) {
 	u.busy.Add(1)
 	defer u.busy.Add(-1)
 
-	found, err := update.Fetch(ctx, u.Channel())
+	channel := u.Channel()
+	found, err := fetchManifest(ctx, channel)
+	if errors.Is(err, update.ErrExpired) {
+		// The channel's manifest is past its expiry: neither it nor an answer kept from before is installed.
+		// The kept offer goes only if it is still this channel's (a channel chosen meanwhile has its own).
+		slog.Warn("the channel's manifest has expired; nothing is installed", "err", err)
+		u.expiredOn(channel)
+		return
+	}
 	if err != nil {
 		slog.Warn("re-reading the channel failed, using the last check", "err", err)
 		u.mu.Lock()
@@ -405,10 +492,18 @@ func (u *Firmware) Install(ctx context.Context) {
 		slog.Info("install already running; the second request was ignored", "version", found.Version)
 		return
 	}
+	if u.consentNeeded(found, err) {
+		slog.Info("the update waits for the owner's consent", "version", found.Version)
+		return
+	}
 	if err != nil {
 		slog.Error("installing an update failed", "version", found.Version, "err", err)
 
 		message := err.Error()
+		if errors.Is(err, update.ErrSource) {
+			// What the source's address is stays on the device's log, not on the card.
+			message = locale.Text("", "update_source_unreachable")
+		}
 
 		u.mu.Lock()
 		u.failed = found.Version + ": " + message
@@ -435,6 +530,9 @@ func (u *Firmware) Install(ctx context.Context) {
 // goes away, and the restart itself. It goes to the on-device dialog, and the version fields are kept
 // current for whoever reads them.
 func (u *Firmware) phaseReport(found update.Manifest, phase string) {
+	if text, _ := update.MigrationNotice(); text != "" {
+		u.setNotice(text) // D1: what the update removes, for the owner watching the card
+	}
 	u.mu.Lock()
 	u.at, u.phase, u.target = 1, phase, found.Version
 	listener := u.progressListener
@@ -477,7 +575,29 @@ func (u *Firmware) progress(found update.Manifest, at float32) {
 
 // publish is the state with nothing happening, which is also how a failed install stops looking like one
 // that is still running.
+// fetchManifest is update.Fetch (a stand-in in tests).
+var fetchManifest = update.Fetch
+
 func (u *Firmware) publish(found update.Manifest) { u.entity.Set(u.state(found)) }
+
+// expiredOn withdraws the kept offer for an expired manifest of channel, unless the device follows
+// another channel by now: a slow answer for the channel just left must not clear the one chosen since.
+func (u *Firmware) expiredOn(channel update.Channel) {
+	if u.Channel() != channel {
+		slog.Info("expired manifest for a channel no longer followed; dropped", "channel", channel.Label())
+		return
+	}
+	u.withdraw()
+}
+
+// withdraw drops the offer kept from an earlier check and tells Home Assistant there is none: the running
+// version as the latest, so the card stops showing a release that will not be installed.
+func (u *Firmware) withdraw() {
+	u.mu.Lock()
+	u.found = update.Manifest{}
+	u.mu.Unlock()
+	u.publish(update.Manifest{Version: layout.Version})
+}
 
 // state names the channel rather than the version, which Home Assistant already shows twice on its own.
 // The channel is the device's, not the release's, so it is not something a manifest could say.
@@ -493,11 +613,22 @@ func (u *Firmware) state(found update.Manifest) esphome.UpdateState {
 	if latest != "" && !found.Serves() {
 		latest = layout.Version
 	}
+	title, summary := "TECHO5 ("+u.Channel().Label()+" channel)", found.Notes
+	if update.Source() != "" {
+		// The channel does not apply to a source, and what it says is its own: a manifest's notes are
+		// shown, but the source being out of reach is said in their place.
+		title = "TECHO5 (update source)"
+		u.mu.Lock()
+		if u.sourceErr != "" {
+			summary = u.sourceErr
+		}
+		u.mu.Unlock()
+	}
 	return esphome.UpdateState{
 		CurrentVersion: layout.Version,
 		LatestVersion:  latest,
-		Title:          "TECHO5 (" + u.Channel().Label() + " channel)",
-		ReleaseSummary: found.Notes,
+		Title:          title,
+		ReleaseSummary: summary,
 		ReleaseURL:     releaseLink(found),
 	}
 }
@@ -524,7 +655,10 @@ func (u *Firmware) Entities() []esphome.Entity {
 	if _, ok := update.OtherSlot(); ok {
 		entities = append(entities, u.rollback, u.other)
 	}
-	return entities
+	if update.HasFireOSPrompts() {
+		entities = append(entities, u.prompts, u.promptsYes)
+	}
+	return append(entities, u.imageEntityList()...)
 }
 
 // updateRing starts the chase that says an install is running, unless every ring effect is None

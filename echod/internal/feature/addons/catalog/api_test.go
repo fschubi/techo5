@@ -425,6 +425,7 @@ func TestShownCoversTheAPI(t *testing.T) {
 		"cap":     func(v *Version) { v.Capabilities = append(v.Capabilities, "sound") },
 		"command": func(v *Version) { v.Commands = append(v.Commands, "back") },
 		"entity":  func(v *Version) { v.Entities = append(v.Entities, "switch.x") },
+		"library": func(v *Version) { v.Libraries = append(v.Libraries, addonapi.LibraryUse{ID: "books", For: "reading"}) },
 	} {
 		w := mealsVersion("0.1.0")
 		change(&w)
@@ -563,6 +564,31 @@ func TestANameIsPublishable(t *testing.T) {
 		}
 		if err := c.Publishable(); err == nil {
 			t.Errorf("%q is publishable", name)
+		}
+	}
+}
+
+// The entities an answer is about come with the voice events, and a version told of them requires answer1
+// beside voice1.
+func TestAnAnswerVersion(t *testing.T) {
+	for _, c := range []struct {
+		caps, requires []string
+		want           bool
+	}{
+		{[]string{"voice.events", "answer.entities"}, []string{"voice1", "answer1"}, true},
+		{[]string{"voice.events", "answer.entities"}, []string{"voice1"}, false},
+		{[]string{"voice.events"}, []string{"voice1", "answer1"}, false},
+		{[]string{"answer.entities"}, []string{"answer1"}, false},
+	} {
+		cat := valid()
+		a := meals()
+		v := &a.Versions[0]
+		v.Capabilities = append(v.Capabilities, c.caps...)
+		v.Requires = append(v.Requires, c.requires...)
+		cat.Addons = append(cat.Addons, a)
+		b, _ := json.Marshal(cat)
+		if _, err := ParseKnown(b); (err == nil) != c.want {
+			t.Errorf("%v requiring %v: %v", c.caps, c.requires, err)
 		}
 	}
 }
@@ -1053,6 +1079,252 @@ func TestVolumeSetVersion(t *testing.T) {
 	}
 }
 
+// weather.read (weather1) runs on every device family, requires both api1 and weather1, and is skipped by
+// devices built before weather1 rather than refusing the catalog.
+func TestWeatherReadVersion(t *testing.T) {
+	weather := func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapWeatherRead)
+		v.Requires = append(v.Requires, addonapi.LevelWeather1)
+		v.MinTECHO5["spot"] = "v1.7.0"
+		v.MinTECHO5["dot"] = "v1.7.0"
+	}
+	c := valid()
+	a := meals()
+	weather(&a.Versions[0])
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a weather.read version on show, spot and dot: %v", err)
+	}
+	for name, change := range map[string]func(v *Version){
+		"no weather1": func(v *Version) { v.Requires = []string{addonapi.LevelAPI1} },
+		"weather1 without weather.read": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapWeatherRead })
+		},
+		"weather1 without api1": func(v *Version) { v.Requires = []string{addonapi.LevelWeather1} },
+	} {
+		c := valid()
+		a := meals()
+		weather(&a.Versions[0])
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+
+	// A device before weather1 skips the version rather than refusing the catalog.
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelWeather1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where weather1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where weather1 is unknown as %+v", a)
+	}
+}
+
+// calendar.read (calendar1) runs on every device family, requires both api1 and calendar1, and is
+// skipped by devices built before calendar1 rather than refusing the catalog.
+func TestCalendarReadVersion(t *testing.T) {
+	cal := func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapCalendarRead)
+		v.Requires = append(v.Requires, addonapi.LevelCalendar1)
+		v.MinTECHO5["spot"] = "v1.7.0"
+		v.MinTECHO5["dot"] = "v1.7.0"
+	}
+	c := valid()
+	a := meals()
+	cal(&a.Versions[0])
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a calendar.read version on show, spot and dot: %v", err)
+	}
+	for name, change := range map[string]func(v *Version){
+		"no calendar1": func(v *Version) { v.Requires = []string{addonapi.LevelAPI1} },
+		"calendar1 without calendar.read": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapCalendarRead })
+		},
+		"calendar1 without api1": func(v *Version) { v.Requires = []string{addonapi.LevelCalendar1} },
+	} {
+		c := valid()
+		a := meals()
+		cal(&a.Versions[0])
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+
+	// A device before calendar1 skips the version rather than refusing the catalog.
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelCalendar1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where calendar1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where calendar1 is unknown as %+v", a)
+	}
+}
+
+// camera.view (camera1) runs on the Shows and the Spot, requires api1 and camera1, is refused on a Dot,
+// and is skipped by devices built before camera1 rather than refusing the catalog.
+func TestCameraViewVersion(t *testing.T) {
+	list := func(change func(v *Version)) []byte {
+		c := valid()
+		a := meals()
+		v := &a.Versions[0]
+		v.Capabilities = append(v.Capabilities, addonapi.CapCameraView)
+		v.Requires = append(v.Requires, addonapi.LevelCamera1)
+		v.MinTECHO5["spot"] = "v1.7.0"
+		if change != nil {
+			change(v)
+		}
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		return b
+	}
+	b := list(nil)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a camera.view version on show and spot: %v", err)
+	}
+	for name, change := range map[string]func(v *Version){
+		"no camera1": func(v *Version) { v.Requires = []string{addonapi.LevelAPI1} },
+		"camera1 without camera.view": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapCameraView })
+		},
+		"a dot": func(v *Version) { v.MinTECHO5["dot"] = "v1.7.0" },
+	} {
+		if _, err := ParseKnown(list(change)); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelCamera1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where camera1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where camera1 is unknown as %+v", a)
+	}
+}
+
+// listen.longer (listen1) runs on every device family, needs assistant and listen1, and is skipped by
+// devices built before listen1 rather than refusing the catalog.
+func TestListenLongerVersion(t *testing.T) {
+	list := func(change func(v *Version)) []byte {
+		c := valid()
+		a := meals()
+		v := &a.Versions[0]
+		v.Capabilities = append(v.Capabilities, addonapi.CapAssistant, addonapi.CapListenLonger)
+		v.Requires = append(v.Requires, addonapi.LevelAssistant1, addonapi.LevelListen1)
+		v.Assistant = &addonapi.Assistant{Commands: []addonapi.AssistantCommand{{Name: v.Commands[0], Description: "The next step."}}, Sends: "Nothing"}
+		if change != nil {
+			change(v)
+		}
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		return b
+	}
+	b := list(nil)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a listen.longer version: %v", err)
+	}
+	drop := func(s []string, x string) []string {
+		return slices.DeleteFunc(s, func(c string) bool { return c == x })
+	}
+	for name, change := range map[string]func(v *Version){
+		"no listen1":                    func(v *Version) { v.Requires = drop(v.Requires, addonapi.LevelListen1) },
+		"listen1 without listen.longer": func(v *Version) { v.Capabilities = drop(v.Capabilities, addonapi.CapListenLonger) },
+		"no assistant": func(v *Version) {
+			v.Capabilities, v.Requires, v.Assistant = drop(v.Capabilities, addonapi.CapAssistant), drop(v.Requires, addonapi.LevelAssistant1), nil
+		},
+	} {
+		if _, err := ParseKnown(list(change)); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelListen1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where listen1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where listen1 is unknown as %+v", a)
+	}
+}
+
+// sound.upload (upload1) runs on every device family, requires api1 and upload1, needs sound beside it,
+// and is skipped by devices built before upload1 rather than refusing the catalog.
+func TestSoundUploadVersion(t *testing.T) {
+	upload := func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapSound, addonapi.CapSoundUpload)
+		v.Requires = append(v.Requires, addonapi.LevelUpload1)
+		v.MinTECHO5["spot"] = "v1.7.0"
+		v.MinTECHO5["dot"] = "v1.7.0"
+	}
+	c := valid()
+	a := meals()
+	upload(&a.Versions[0])
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a sound.upload version on show, spot and dot: %v", err)
+	}
+	for name, change := range map[string]func(v *Version){
+		"no upload1": func(v *Version) { v.Requires = []string{addonapi.LevelAPI1} },
+		"upload1 without sound.upload": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapSoundUpload })
+		},
+		"sound.upload without sound": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapSound })
+		},
+		"upload1 without api1": func(v *Version) { v.Requires = []string{addonapi.LevelUpload1} },
+	} {
+		c := valid()
+		a := meals()
+		upload(&a.Versions[0])
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+
+	// A device before upload1 skips the version rather than refusing the catalog.
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelUpload1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where upload1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where upload1 is unknown as %+v", a)
+	}
+
+	// addon.json is held to the same: sound.upload only beside sound.
+	if err := ValidCapabilities([]string{addonapi.CapSoundUpload}); err == nil {
+		t.Error("sound.upload alone was taken")
+	}
+	if err := ValidCapabilities([]string{addonapi.CapSound, addonapi.CapSoundUpload}); err != nil {
+		t.Errorf("sound and sound.upload: %v", err)
+	}
+}
+
 // screen.face (face1) requires api1, screen1 and face1, runs on Shows and Spot only (refused on
 // Dots), requires screen, and never goes with screen.hold or panel. addon.json's optional "face"
 // object is accepted only with screen.face.
@@ -1446,6 +1718,182 @@ func TestAudioPlayVersion(t *testing.T) {
 	}
 }
 
+// nowplaying (nowplaying1) goes only with audio.play, requires api1, audio1 and nowplaying1, and is
+// skipped by devices built before nowplaying1 rather than refusing the catalog.
+func TestNowPlayingVersion(t *testing.T) {
+	playing := func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapAudioPlay, addonapi.CapNowPlaying)
+		v.Requires = append(v.Requires, addonapi.LevelAudio1, addonapi.LevelNowPlaying1)
+		v.MinTECHO5["spot"] = "v1.7.0"
+		v.MinTECHO5["dot"] = "v1.7.0"
+	}
+	c := valid()
+	a := meals()
+	playing(&a.Versions[0])
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a nowplaying version on show, spot and dot: %v", err)
+	}
+	for name, change := range map[string]func(v *Version){
+		"no nowplaying1": func(v *Version) { v.Requires = []string{addonapi.LevelAPI1, addonapi.LevelAudio1} },
+		"nowplaying1 without nowplaying": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapNowPlaying })
+		},
+		"nowplaying without audio.play": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapAudioPlay })
+			v.Requires = []string{addonapi.LevelAPI1, addonapi.LevelNowPlaying1}
+		},
+	} {
+		c := valid()
+		a := meals()
+		playing(&a.Versions[0])
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+
+	// A device before nowplaying1 skips the version rather than refusing the catalog.
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelNowPlaying1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where nowplaying1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where nowplaying1 is unknown as %+v", a)
+	}
+}
+
+// assistant (assistant1) goes only with commands, lists commands the version has, asks again for a command
+// more or other words for what is sent out, never through Home Assistant, and is skipped by older devices.
+func TestAssistantVersion(t *testing.T) {
+	gives := func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapAssistant)
+		v.Requires = append(v.Requires, addonapi.LevelAssistant1)
+		v.Assistant = &addonapi.Assistant{Commands: []addonapi.AssistantCommand{{Name: "next", Description: "Reads the next step."}},
+			Sends: "Sends nothing"}
+	}
+	parse := func(change func(v *Version)) ([]byte, error) {
+		c := valid()
+		a := meals()
+		gives(&a.Versions[0])
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		_, err := ParseKnown(b)
+		return b, err
+	}
+	b, err := parse(func(*Version) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, change := range map[string]func(v *Version){
+		"no assistant1":        func(v *Version) { v.Requires = []string{addonapi.LevelAPI1} },
+		"no capability":        func(v *Version) { v.Capabilities = v.Capabilities[:len(v.Capabilities)-1] },
+		"nothing listed":       func(v *Version) { v.Assistant = nil },
+		"no command":           func(v *Version) { v.Assistant.Commands = nil },
+		"a command not listed": func(v *Version) { v.Assistant.Commands[0].Name = "dance" },
+		"a command twice":      func(v *Version) { v.Assistant.Commands = append(v.Assistant.Commands, v.Assistant.Commands[0]) },
+		"no description":       func(v *Version) { v.Assistant.Commands[0].Description = " " },
+		"nothing on what goes": func(v *Version) { v.Assistant.Sends = "" },
+		"hidden words":         func(v *Version) { v.Assistant.Sends = "Sends nothing\u202e" },
+		"without commands": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapCommands })
+			v.Commands = nil
+		},
+	} {
+		if _, err := parse(change); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+
+	// The name the model calls a command by holds the add-on's id too, and the AI services take 64 characters.
+	named := meals().Versions[0]
+	gives(&named)
+	if err := named.valid(strings.Repeat("a", 53), Format); err != nil {
+		t.Errorf("a name of 64 characters: %v", err)
+	}
+	if err := named.valid(strings.Repeat("a", 54), Format); err == nil {
+		t.Error("a name of 65 characters: taken")
+	}
+
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelAssistant1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where assistant1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where assistant1 is unknown as %+v", a)
+	}
+
+	plain, v := mealsVersion("0.1.0"), mealsVersion("0.2.0")
+	gives(&v)
+	before := v.Asks("arm")
+	if more := before.More(plain.Asks("arm")); !slices.Equal(more, []string{"the assistant capability", "the assistant running next", "what it sends out: Sends nothing"}) {
+		t.Errorf("more: %v", more)
+	}
+	for want, change := range map[string]func(v *Version){
+		"the assistant running start_cooking": func(v *Version) {
+			v.Assistant.Commands = append(v.Assistant.Commands, addonapi.AssistantCommand{Name: "start_cooking", Description: "Starts."})
+		},
+		"what it sends out: Sends pictures to Example AI": func(v *Version) { v.Assistant.Sends = "Sends pictures to Example AI" },
+	} {
+		w := mealsVersion("0.3.0")
+		gives(&w)
+		change(&w)
+		w.HARead = []string{"light.example"} // the one thing Home Assistant's Install may agree to
+		asks := w.Asks("arm")
+		if more := asks.More(before); !slices.Contains(more, want) {
+			t.Errorf("more: %v, want %q", more, want)
+		}
+		if asks.OnlyHARead(before) {
+			t.Errorf("%s could be agreed to from Home Assistant", want)
+		}
+		same := v
+		if Shown(meals(), w) == Shown(meals(), same) {
+			t.Errorf("%s left the digest the same", want)
+		}
+	}
+	if more := v.Asks("arm").More(before); len(more) != 0 {
+		t.Errorf("the same again: %v", more)
+	}
+}
+
+// A manifest's assistant is its catalog entry's, and each command's name for the model is short enough.
+func TestAssistantManifest(t *testing.T) {
+	with := func(id, command, sends string) string {
+		s := strings.Replace(mealsManifest, `"entities"],`, `"entities","assistant"],`, 1)
+		s = strings.Replace(s, `{"name":"next"}`, `{"name":"`+command+`"}`, 1)
+		s = strings.Replace(s, `"id":"meals"`, `"id":"`+id+`"`, 1)
+		return strings.TrimSuffix(s, "}") + `,"assistant":{"commands":[{"name":"` + command + `","description":"Reads it."}],"sends":"` + sends + `"}}`
+	}
+	m, err := ParseManifest([]byte(with("meals", "next", "Sends nothing")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := mealsVersion("0.1.0")
+	v.Capabilities = append(v.Capabilities, addonapi.CapAssistant)
+	v.Requires = append(v.Requires, addonapi.LevelAssistant1)
+	v.Assistant = &addonapi.Assistant{Commands: []addonapi.AssistantCommand{{Name: "next", Description: "Reads it."}}, Sends: "Sends nothing"}
+	if err := m.Matches("meals", v, "arm"); err != nil {
+		t.Error(err)
+	}
+	v.Assistant.Sends = "Sends pictures to Example AI"
+	if err := m.Matches("meals", v, "arm"); err == nil {
+		t.Error("other words for what it sends than the catalog's were taken")
+	}
+	if _, err := ParseManifest([]byte(with(strings.Repeat("a", 40), strings.Repeat("b", 30), "Sends nothing"))); err == nil {
+		t.Error("a name too long for the AI services was taken")
+	}
+}
+
 // video.stream (videostream1) requires screen, panel and video.stream (with api1, screen1, panel1
 // and videostream1), is refused without panel, and is skipped by devices built before videostream1.
 func TestVideoStreamVersion(t *testing.T) {
@@ -1581,5 +2029,62 @@ func TestScreenStandInVersion(t *testing.T) {
 	mv.StandsIn = []string{addonapi.StandInWeather}
 	if err := man.Matches("meals", mv, "arm"); err != nil {
 		t.Errorf("manifest matching screen.standin entry: %v", err)
+	}
+}
+
+// look2 (a canvas picture that takes a tap) is in a scene the catalog never sees, so a version may
+// require it when it sends canvas scenes (looks), and not otherwise.
+func TestLook2Required(t *testing.T) {
+	if !(Version{Looks: true}).mayRequire(addonapi.LevelLook2) {
+		t.Error("a version with looks may not require look2")
+	}
+	if (Version{}).mayRequire(addonapi.LevelLook2) {
+		t.Error("a version without looks may require look2")
+	}
+}
+
+// buttons.claim (claim1) requires both api1 and claim1, and is skipped by devices built before claim1
+// rather than refusing the catalog.
+func TestButtonsClaimVersion(t *testing.T) {
+	claim := func(v *Version) {
+		v.Capabilities = append(v.Capabilities, addonapi.CapButtonsClaim)
+		v.Requires = append(v.Requires, addonapi.LevelClaim1)
+		v.MinTECHO5["dot"] = "v1.7.0"
+	}
+	c := valid()
+	a := meals()
+	claim(&a.Versions[0])
+	c.Addons = append(c.Addons, a)
+	b, _ := json.Marshal(c)
+	if _, err := ParseKnown(b); err != nil {
+		t.Fatalf("a buttons.claim version: %v", err)
+	}
+	for name, change := range map[string]func(v *Version){
+		"no claim1": func(v *Version) { v.Requires = []string{addonapi.LevelAPI1} },
+		"claim1 without buttons.claim": func(v *Version) {
+			v.Capabilities = slices.DeleteFunc(v.Capabilities, func(c string) bool { return c == addonapi.CapButtonsClaim })
+		},
+		"claim1 without api1": func(v *Version) { v.Requires = []string{addonapi.LevelClaim1} },
+	} {
+		c := valid()
+		a := meals()
+		claim(&a.Versions[0])
+		change(&a.Versions[0])
+		c.Addons = append(c.Addons, a)
+		b, _ := json.Marshal(c)
+		if _, err := ParseKnown(b); err == nil {
+			t.Errorf("%s: taken", name)
+		}
+	}
+
+	was := Features
+	Features = slices.DeleteFunc(slices.Clone(Features), func(f string) bool { return f == addonapi.LevelClaim1 })
+	got, err := Parse(b)
+	Features = was
+	if err != nil {
+		t.Fatalf("refused where claim1 is unknown: %v", err)
+	}
+	if a, _ := got.Find("meals"); !a.NeedsNewer() {
+		t.Errorf("read where claim1 is unknown as %+v", a)
 	}
 }

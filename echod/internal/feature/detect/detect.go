@@ -330,7 +330,7 @@ func newDetect() *Detect {
 			// and carries the score and cutoff the word crossed at.
 			d.direction.set()
 			prob, cutoff := d.engine.Detection(slot)
-			voice.Get().WakeCrossed(slot, prob, cutoff, time.Now())
+			voice.Get().WakeCrossed(slot, prob, cutoff, time.Now(), d.engine.WordEnded(slot))
 			d.wakeHeard(slot)
 		}
 		switch routeFor(slot, h) {
@@ -409,7 +409,10 @@ func newDetect() *Detect {
 		voice.Get().CandidateStarting(slot)
 	}
 
-	d = &Detect{engine: e, busy: newWakeBusy(led.Get().Busy(), e.Ready), base: base}
+	d = &Detect{engine: e, busy: newWakeBusy(led.Get().Busy(), func(slot int) bool {
+		// Engines down with the microphones score nothing until they come back: nothing to wait for.
+		return e.Ready(slot) || e.Quieted()
+	}), base: base}
 	d.ducker = newDucker()
 	followCallWords(e)
 	d.ducker.watch(e)
@@ -472,7 +475,7 @@ func newDetect() *Detect {
 	mute.Get().Changed.Listen(func(muted bool) {
 		cut := muted && mute.Get().CutHere()
 		was := e.Quieted()
-		e.Quiet(cut)
+		d.quietFor(cut)
 		// The stop word is spared while an alarm or timer rings: it has to stop when told, and the sound
 		// could otherwise hold it for as long as ten seconds. With nothing ringing it settles too, or
 		// the unmute sound could be heard as "stop" and cut itself short, and music with it.
@@ -529,7 +532,7 @@ func newDetect() *Detect {
 		// A device that was muted when it was switched off comes back muted, and the hook below only
 		// fires on a change, so the state has to be read once here as well.
 		if muted, err := mute.Get().Muted(); err == nil {
-			e.Quiet(muted && mute.Get().CutHere())
+			d.quietFor(muted && mute.Get().CutHere())
 		}
 		return nil
 	}
@@ -573,9 +576,8 @@ func (d *Detect) selected() {
 func (d *Detect) Name() string { return "wake" }
 
 func (d *Detect) Start(ctx context.Context) error {
-	// The unit's own Amazon engine is offered where the image can run it (the Dots, and the Shows
-	// and Spot once a copy has been adopted), before the saved choices load, so a unit that chose
-	// it gets it back after a restart.
+	// The unit's own Amazon engine is offered where the image can run it, before the saved choices
+	// load, so a unit that chose it gets it back after a restart.
 	vendorwake.TECHO5Build = layout.VersionString()
 	if vendorwake.Offerable() {
 		d.library().SetVendorWords(vendorWords())
@@ -615,6 +617,10 @@ func (d *Detect) load(ids []string) []string {
 	d.dropMu.Lock()
 	d.vendorOff = nil
 	d.dropMu.Unlock()
+	// A copy of that engine made from a shell is found now, not at the next connection.
+	if vendorwake.Offerable() {
+		d.library().SetVendorWords(vendorWords())
+	}
 	return d.loadLocked(ids)
 }
 
@@ -852,17 +858,37 @@ func (d *Detect) library() *wake.Library {
 // rather than a list captured at boot. This is where a new word arrives.
 func (d *Detect) loadLocked(ids []string) []string { return d.loadFrom(ids, d.library().Ensure) }
 
+// withoutNotSetUp is the selection without the words that are not set up, and why each is left out. They
+// go before the slots are filled, so the other word takes the first one; with no other word the fallback
+// listens, so the device is not left deaf.
+func withoutNotSetUp(ids []string, models []wake.Model) (left, problems []string) {
+	for slot, id := range ids {
+		if m, ok := wake.Find(models, id); ok && m.NotSetUp {
+			problems = append(problems, fmt.Sprintf("Wake word %d (%s): %s", slot+1, id, vendorwake.ErrNotSetUp))
+			continue
+		}
+		left = append(left, id)
+	}
+	// An empty slot is no other word.
+	if len(problems) > 0 && !slices.ContainsFunc(left, func(id string) bool { return id != "" }) {
+		if m, ok := wake.Fallback(models, nil); ok {
+			left = []string{m.ID}
+		}
+	}
+	return left, problems
+}
+
 // loadFrom is loadLocked with the models resolved by resolve: Ensure, which downloads, or OnDisk, which
 // does not.
 func (d *Detect) loadFrom(ids []string, resolve func([]string) []wake.Model) []string {
-	d.asked = slices.Clone(ids)
 	d.busy.begin()
 
 	models := resolve(ids)
+	ids, problems := withoutNotSetUp(ids, models)
+	d.asked = ids
 
 	var accepted []string
 	var loaded []int
-	var problems []string
 	var addonLoaded [wakeword.Slots]*wake.Model
 	for slot := range wakeword.Slots {
 		if slot >= len(ids) || ids[slot] == "" {
@@ -934,6 +960,16 @@ func (d *Detect) loadFrom(ids []string, resolve func([]string) []wake.Model) []s
 		onChanged()
 	}
 	return accepted
+}
+
+// quietFor takes the engines down while the microphones are cut, or brings them back, and a warm-up the
+// ring is showing stops waiting on engines that will score nothing: at a change of mute and at a start
+// that comes back muted alike (techo5-dot#142).
+func (d *Detect) quietFor(cut bool) {
+	d.engine.Quiet(cut)
+	if cut {
+		d.busy.quiet()
+	}
 }
 
 // scored is a word's peak, the Hold after it fired (Engine.OnScored). Last wake score, and the score in

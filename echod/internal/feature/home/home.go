@@ -204,6 +204,10 @@ type Feature struct {
 	forecast  []hass.Day
 	hourly    []hass.Day
 	fetched   time.Time
+	// fetchedOwn is whether that forecast was the device's own (own_weather.go) and not Home Assistant's.
+	fetchedOwn bool
+	// ownF is whether the device's own forecast was asked for in Fahrenheit, as it was fetched.
+	ownF bool
 	// own is the weather now as the device fetched it itself (own_weather.go), for a device with no
 	// Home Assistant; ownAt is when.
 	own   openmeteo.Now
@@ -227,6 +231,13 @@ type Feature struct {
 	// endedID and endedWhy are the last notification's view that went other than by running out, and
 	// how (PictureEnded).
 	endedID, endedWhy string
+	// addonEnded is the number of the last add-on's view that went other than by running out, and
+	// addonEndedWhy why (camera_addon.go).
+	addonEnded    uint64
+	addonEndedWhy string
+	// addonClosed is when each add-on's view was last closed other than by the add-on: only somebody
+	// asking since brings one back.
+	addonClosed map[string]time.Time
 	// camGen numbers the camera views whose frames are fetched (CameraView.gen), and camCancel ends what
 	// the one up fetches with.
 	camGen    uint64
@@ -305,9 +316,9 @@ type Feature struct {
 	// slideshowGen so a hide does not throw away a walk of the library under way (keepGathered filters
 	// Hidden itself).
 	hideGen uint64
-	// slideshowTicks is when slideshowLoop started, its looks every slideshowTick from then; zero
-	// while it is not running.
-	slideshowTicks time.Time
+	// slideshowWake has slideshowLoop work out again when to look: a photo was put up outside it (a
+	// swipe, a hide), and may be due before the look it was waiting for. Nil while it is not running.
+	slideshowWake chan struct{}
 }
 
 // forecastEvery is how often the forecast is refreshed while there is a weather entity.
@@ -321,7 +332,7 @@ func (f *Feature) Run(ctx context.Context) error {
 	go f.metaLoop(ctx)
 	go f.nowPlayingLoop(ctx)
 	if hasScreen {
-		go f.slideshowLoop(ctx)
+		go f.slideshowLoop(ctx, f.advanceSlideshow)
 	}
 	for {
 		f.refreshSources()
@@ -354,7 +365,7 @@ func (f *Feature) refreshForecast() {
 	// Hourly forecast is optional: integrations without hourly support fall back to daily.
 	hours, _ := hass.Get().HourlyForecast(entity)
 	f.mu.Lock()
-	f.forecast, f.hourly, f.fetched = days, hours, time.Now()
+	f.forecast, f.hourly, f.fetched, f.fetchedOwn = days, hours, time.Now(), false
 	f.mu.Unlock()
 	f.Changed.Emit(struct{}{})
 }
@@ -607,7 +618,8 @@ func (f *Feature) want(h config.Home) {
 	var keys []hastate.Key
 	if w := h.WeatherEntity(); w != "" {
 		keys = append(keys, hastate.Key{Entity: w}, hastate.Key{Entity: w, Attribute: "temperature"},
-			hastate.Key{Entity: w, Attribute: "temperature_unit"}, hastate.Key{Entity: w, Attribute: "friendly_name"})
+			hastate.Key{Entity: w, Attribute: "temperature_unit"}, hastate.Key{Entity: w, Attribute: "friendly_name"},
+			hastate.Key{Entity: w, Attribute: "humidity"}, hastate.Key{Entity: w, Attribute: "precipitation_unit"})
 	}
 	// Where the rain map and weather alerts are centered: home, or the zone this device was given.
 	zone := h.HomeZone()
@@ -1169,7 +1181,7 @@ const (
 	DLNAName    = "DLNA"
 )
 
-// Receiver is whether a received track's name is one of the receivers'.
+// Receiver is whether a received track's name is one of the receivers', or an add-on's (media.AddonPrefix).
 func Receiver(from string) bool {
-	return from == AirPlayName || from == SpotifyName || from == DLNAName
+	return from == AirPlayName || from == SpotifyName || from == DLNAName || strings.HasPrefix(from, media.AddonPrefix)
 }

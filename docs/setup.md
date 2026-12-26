@@ -6,6 +6,7 @@ later, and most of it is optional.
 
 Photos, weather, cameras, the screen and the settings lock are for devices with a screen: the Show
 and the Spot. On a Dot, steps 1, 5, 7, 10, 11 and 13 apply, and so does **Wi-Fi quiet hours**, under [Night](#night).
+An Echo Dot 4th gen with clock also has [its clock display](#the-clock-on-an-echo-dot-4th-gen-with-clock).
 
 In the examples the device is named `office`. Use your own device's name: the actions are
 `esphome.<node>_...` and the entities `switch.<node>_...` and so on.
@@ -14,6 +15,9 @@ The setup page, the camera stream and its ONVIF login, and a go2rtc server's log
 network over plain HTTP or RTSP, as most home devices' do: they are made for a home network you
 trust. Somebody on it who records a login can try passwords against it, so give each a long password
 you use nowhere else.
+
+If you filter outbound traffic, [What a TECHO5 device contacts on the internet](network.md) lists the
+hosts each feature uses and which can be turned off.
 
 ## First run
 
@@ -273,8 +277,9 @@ middle of the photo. **Screensaver weather** adds the sky's icon and the tempera
 **Photo countdown** (a switch in Home Assistant, a box on the setup page, a row under Display) shows
 how much of each photo's time has gone, as above.
 While the photos are up, a swipe left goes to the next photo and a swipe right to the one before,
-back through the last 20; the photo swiped to stays up for five minutes before the slideshow carries
-on. Swipes there never change the clock style.
+back through the last 20. The photos on either side are kept ready in memory, so they show at once. The
+photo swiped to stays up for twice the time per photo, five minutes at most, before the slideshow
+carries on. Swipes there never change the clock style.
 
 **Show screensaver** (a button in Home Assistant, on the Show, the Spot and the Panel) puts the
 screensaver up now, as if the screen had been idle for the whole wait, for an automation such as
@@ -854,7 +859,8 @@ HTTP.
   a Spot with a Boneco H400 through the Boneco integration; the Show has not made an LE connection yet.
   Tried on an Echo Dot 5th gen with a Xiaomi Flower Care plant sensor, whose battery Home Assistant
   reads over a connection; the scan goes on during and after it, and Wi-Fi was unaffected. The older
-  Dots scan only, with no switch. Pairing through the Dot 5th gen is offered but has not been tried.
+  Dots scan only, with no switch. Pairing through the Dot 5th gen was tried with a Philips Hue
+  Bluetooth bulb through the Philips Hue BLE integration.
 - **Bluetooth, the rest of it.** A phone playing to the device has one volume, the device's: its
   volume slider moves the device's volume, and the device's buttons and Home Assistant move the
   slider (night volume still caps a raise from the phone), unless **Bluetooth sets the volume** is
@@ -978,6 +984,14 @@ HTTP.
   under the device's configuration. Assist leaves it alone unless you expose it (**Settings → Voice
   assistants → Expose**), so "lights on" in its room doesn't light the ring too. A Home Assistant that
   already had it exposed keeps it that way until you change it there.
+- **Timer countdown color** and **Ringing color** (every device with a light ring, in Home Assistant): the
+  color and brightness of a running timer, and of anything that rings: timers, alarms and critical
+  notifications. **Ringing color** also has the effect, **Pulse** unless you choose another. The ring shows a
+  new color or effect for two seconds. They are lights in Home Assistant, for its color picker, and turning
+  them off changes nothing. A silent timer with a color of its own keeps it.
+- **Timer countdown style** (every device with a ring of LEDs, in Home Assistant): **Circular** shrinks the
+  countdown around the ring, and it ends near the back of the device. **Mirrored** shrinks it on both sides,
+  and it ends in the middle of the front.
 - **Light ring that follows the music** (Echo Dot 2nd, 3rd and 5th generation and Echo 2nd generation, in
   Home Assistant): choose **Follows the Music** in **Ring follows the room**, the same select that
   lights the ring from the sound of the room. While music plays (music, radio, AirPlay, Spotify or
@@ -1080,6 +1094,9 @@ other Shows don't have the switches.
   as *Snoozed until*; reminders are left out, since they are said rather than rung. With no alarm on,
   the line is not there. It is drawn in a dimmer shade of the night clock's red and moves a few pixels
   through the night, so the panel keeps no shadow of it.
+- **Clock shows the next alarm** (Echo Spot, a switch in Home Assistant and a row under Display, on at
+  first): the same line on the Spot, under the time on the night clock, and by day on the **Classic** clock
+  style under the date and weather. The other clock styles fill the round screen and don't have it.
 - **Night warmth** (Show, a switch in Home Assistant, off at first): a warmer, lamp-like white on the
   screen through the night hours. Not on the Spot or the Panel app.
 - **Night mode** switch in Home Assistant: start or end the night now, from a bedtime automation for
@@ -1225,13 +1242,17 @@ other Shows don't have the switches.
   the usual order. Faces that are later removed are skipped, and newly installed add-on faces are
   added at the end. If the current face is unticked, it stays on screen until you swipe, which goes
   to the first ticked face.
-- **Auto-cycle through the chosen faces** (setup page, Screen tab): off by default. Turn it on and
-  pick an interval (1, 2, 5, 10 or 30 minutes; 2 minutes is the default when turned on) to step
-  automatically through the ticked faces in order. Auto-cycle pauses during a voice turn, sheet,
+- **Auto-cycle through the chosen faces** (setup page, Screen tab, or the **Auto-cycle faces**
+  switch under Settings → Display): off by default. Turn it on and type how many seconds each face
+  stays up: 10 seconds at least, 30 seconds when it is turned on without a number typed. Auto-cycle
+  steps through the ticked faces in order. It pauses during a voice turn, sheet,
   alarm or timer ring, Now Playing or any overlay, and while the screen is off or dimmed to the
   night light, and never wakes the screen. Home Assistant's **Clock style** select and the setup
   page keep showing your saved face while auto-cycle displays another one, so nothing is written to
-  flash on each step.
+  flash on each step; a swipe across the clock while auto-cycle is on turns to the next face the
+  same way, showing it without saving it, and the cycle keeps stepping from there. A device that
+  had auto-cycle on with one of the old minute intervals keeps it, at the same pace counted in
+  seconds.
 - **Swipe for volume**: on by default. Turn it off (setup page, Screen, or the switch in Home
   Assistant) so a swipe up or down on the clock, now playing, the weather or the Bluetooth page leaves
   the volume alone (on now playing following another player, that player's volume: see **Now playing
@@ -1276,6 +1297,7 @@ other Shows don't have the switches.
   Assist), or *Nothing*, for a panel you only talk to. On a TECHO5 Panel tablet there is also
   *Apps*, which opens the list of the tablet's other apps over the clock (behind the settings lock
   when it's on).
+  A tap on an empty spot of an add-on's home face does the same; its buttons keep their own taps.
   A voice request under way still takes the tap. On the Spot, a long press still opens the ring
   menu, whichever you pick. Also on the setup page's Screen tab. See
   [Dashboards](dashboards.md) for the rest of a panel setup.
@@ -1322,7 +1344,8 @@ other Shows don't have the switches.
   answering a voice search), that page shows right away under every Turn screen: cue screens leave it
   up as usual, page-replacing screens draw their picture and captions over it, and taps go straight to
   the page. A follow-up question about it is drawn over it the same way; a new request later waits
-  in front of it as usual.
+  in front of it as usual. A page that shows what an answer is about has page-replacing screens draw only
+  their light over it, and any new request takes the screen from it.
 - **Timers** (Show; **Timers on the clock** in Home Assistant): how running timers show on the clock.
   **Line** is the soonest under the date with a thin bar, as before. **Ring** is a ring for each (up
   to three) that empties as it runs, and on the Analog style a wedge on the dial from the minute hand
@@ -1520,6 +1543,11 @@ device's fonts folder over SSH ([Set the SSH authorized keys](actions.md#set-the
   camera stills come back, or restart.
   The v1.0.1 boot image fixes it ([updating the boot image](install.md#updating-the-boot-image)); with
   it, holding the button mutes like a tap. The 2nd gen Show 5 is not affected.
+- **Presence detection on the Echo Dot 4th and 5th gen** (off by default; the same switch, sensor and
+  sensitivity in Home Assistant): the Dot plays a tone too high to hear and listens for somebody moving
+  in the room. **Motion** turns off 30 seconds after the last movement. Nothing is measured while the
+  Dot plays anything else. Keep it away from things that move air: with several computers a few feet
+  away, their fans held Motion on all the time, and the same Dot worked as it should in a quiet room.
 - **Person detection** (Show and Spot, off by default; the **Person detection** switch in
   Home Assistant, which works only with Presence detection on): tells a person from anything else
   that moves, such as a curtain, a pet or the light changing, and can see somebody sitting still.
@@ -1539,8 +1567,9 @@ device's fonts folder over SSH ([Set the SSH authorized keys](actions.md#set-the
   Assistant): cover the camera with your palm, hand on or almost on the lens, for half a second to
   three seconds. It stops a ringing alarm or timer, and Home Assistant gets an `esphome.techo5_gesture`
   event (`gesture: cover`, `device`) for automations. A hand held a few inches away is not counted:
-  the camera cannot tell it from somebody leaning in. While Gestures is on the camera looks eight
-  times a second, which costs a little more than presence alone.
+  the camera cannot tell it from somebody leaning in. On the Spot, hold it for a second or two, and the
+  room needs some light: in a dark room it can't see a cover, and in a dim one it may miss some. While
+  Gestures is on the camera looks eight times a second, which costs a little more than presence alone.
 - **Clap gesture** (every device, off by default; the **Clap gesture** switch in Home
   Assistant): two sharp claps 0.15 to 0.7 seconds apart, then quiet, send Home Assistant an
   `esphome.techo5_gesture` event with `gesture: double_clap` and the `device`, for an automation to
@@ -1668,6 +1697,10 @@ moment after it ends, though, and the first syllables of a request said without 
 before that moment and be lost. Turn this on to reach back a quarter of a second further, as a request
 with no wake sound does. It only takes effect with **Microphone echo cancellation** on, and the end of
 the wake word then reaches speech-to-text with the request.
+
+With one of Amazon's wake words the device knows when the word ended. A request with no wake sound, or
+with this switch on, then starts there instead of a quarter of a second back. The Echo 2nd gen's older
+engine does not say, so there it stays a quarter of a second.
 
 On the setup page (Sound) or in Home Assistant, **Night volume** turns the device down to that
 level as quiet hours start, if it is louder, and back to where it was as they end. Turned up or down
@@ -2009,6 +2042,11 @@ turned down while it speaks and carries on afterwards. The device uses its own H
 for this. Leave the box empty to go back to this device. Anything that is not a `media_player.` id is
 refused.
 
+The same setting is the **Replies play on** text entity in Home Assistant (a configuration entity, empty
+for this device), so an automation can send replies to another player only while it's on, for example an
+amplifier: set it to the player when the amplifier turns on and clear it when it turns off. A value the
+page would refuse changes nothing there either.
+
 What goes and what stays:
 
 - Replies from Home Assistant's voice assistant go to the player.
@@ -2055,6 +2093,11 @@ With a [SearXNG](https://github.com/searxng/searxng) server's address it can als
 the web, like scores, news or opening hours, and read the pages it finds. SearXNG needs its JSON
 format turned on (`search.formats` in its `settings.yml`). Once a request has read the web, a
 calendar or a to-do list, nothing in that request can change anything, so words from outside can't make it act.
+
+An add-on can give the assistant commands of its own, for direct and realtime voice. You agree to that
+when you install the add-on, and the page says what the add-on sends out. An add-on's answer counts as
+words from outside too. After one, only the same add-on's commands can still change anything in that
+conversation.
 
 To set it up, open the setup page, **Voice**, **Voice assistant**:
 
@@ -2158,51 +2201,89 @@ Or, through Home Assistant:
 
 ### Alexa with Amazon's own engine
 
-**Alexa (Amazon's engine)** is one more choice of wake word on devices that have the wake engine
-helpers: "Alexa" heard by Amazon's own wake word engine instead of microWakeWord, run sandboxed on the
-device. TECHO5 ships none of Amazon's files and downloads none. The Echo Dots have it (a Dot that still
-has Fire OS on it copies the engine from its own Fire OS when you choose it,
-[#866](https://github.com/HuskerMinion/techo5/issues/866)), and from this release the Echo Show 5 1st
-and 2nd gen, Echo Show 8 1st and 2nd gen and Echo Spot have it too when you supply your own unit's Fire
-OS backup or update file.
+Want "Alexa" heard the way a stock Echo hears it? Pick **Alexa (Amazon's engine)** as your wake word.
+It runs Amazon's own wake word engine on the device instead of microWakeWord, locked down in a sandbox.
 
-On a Show or Spot (or a Dot without its Fire OS), bring your own file on the setup page under the wake
-words: **Amazon's engine for Alexa: use your own Fire OS files**. The block shows only on images that
-have the wake engine helpers. Once it finishes, **Alexa (Amazon's engine)** becomes choosable in Home
-Assistant without a reboot. Choose one of these, then **Start**:
+TECHO5 doesn't ship or download any of Amazon's files. The engine comes from your own device's Fire OS,
+so you bring the file.
 
-- **This device's own Fire OS backup**: of its system, made before TECHO5 went on it (the
-  installer's backup, or a TWRP backup).
-- **Amazon's full update file for this model**: the `update-kindle-<model>-….bin` Amazon publishes
-  for it. Where to get it is up to you; TECHO5 doesn't point to one.
+**Echo Dots** that still have Fire OS on them copy the engine by themselves when you pick it
+([#866](https://github.com/HuskerMinion/techo5/issues/866)). Nothing else to do.
 
-The file must be for this model. The device checks the model the file names, both in the update's own
-details and in the system inside it, and refuses one made for another model with **This file is for
-athena; this is a cronos.** (the Fire OS names: cronos is the Echo Show 5 2nd gen, athena the Echo Show
-8 2nd gen). An incremental update, an encrypted backup or a file with no engine in it is refused too,
-and nothing is kept.
+**Echo Shows and the Echo Spot** (Show 5 1st and 2nd gen, Show 8 1st and 2nd gen) need a file from you.
+So does a Dot that no longer has Fire OS. Until the engine is on the device, the choice reads
+**Alexa (Amazon, not set up)**. Pick it once the engine is there. Before that the device listens for its
+other wake word instead, or for **Okay Nabu**, and **Wake word problem** says what is missing.
 
-**What it reads, and how long it takes.** The file stays in your browser: the device reads the parts it
-needs over your network, so keep the page open and the computer awake until it says **Done**. From a
-backup image it reads only tens of MB. An update file is large (about 1.4 GB for the Echo Show 5 2nd
-gen), and an Echo Show's is block-based, which the device reads through a few times: about 2.5 GB in all
-for that one, so allow several minutes on Wi-Fi. A file can be up to 4 GB. A job that has stopped
-reading the file stops after 20 minutes; one still reading it goes on, up to an hour after the setup
-page was opened.
+#### Getting the engine onto a Show or Spot
 
-**Other Amazon wake words.** Once the engine is copied, the page lists the other words the file holds
-(Amazon, Computer, Echo and the rest, where your Fire OS has them) as a tick list. Tick the ones you want
-and copy them from the same file: each then becomes choosable, as **Amazon (Amazon's engine)** for
-example. Only the words you tick are copied, so a word the file holds but you didn't tick isn't offered.
+The engine has to come from this exact model. Extra words don't: they can come from another Echo's file
+later ([Other Amazon wake words](#other-amazon-wake-words)).
 
-**What it keeps.** Only the engine (Amazon's wake word library, the libraries it needs and the system's
-linker), the "Alexa" models for US English and the device's language and the words you ticked, about 30
-to 65 MB with Alexa alone: in
-`/store/techo5/vendor-wake` on the Echo Dots, and in `/data/misc/techo5/vendor-wake` on the Echo Shows
-and Echo Spot (where `/store` is read-only at runtime). The file is read in a confined helper that can't
-write files or reach the network, the files it picks out are checked again before anything is kept, and
-nothing is sent anywhere else. A language whose model Amazon keeps in a shared folder (French and
-Italian on the Echo Show 5 2nd gen, for example) gets that model too.
+For the engine, you need one of these:
+
+- the Fire OS backup made when you installed TECHO5 (the installer's backup, or a TWRP backup), or
+- Amazon's full update file for this model (`update-kindle-<model>-….bin`). Where you get it is up to
+  you. TECHO5 doesn't point to one.
+
+Then:
+
+1. Open the device's setup page and find **Amazon's engine and wake words, read on this computer**
+   under the wake words.
+2. Choose your file and click **Read the file on this computer**. Your computer does the reading, so
+   even a big update file only takes seconds.
+3. Click **Copy Amazon's engine and the ticked words** and wait for it to finish.
+4. Pick **Alexa (Amazon's engine)** as the wake word in Home Assistant. No reboot needed.
+
+The file never leaves your network. The device only gets the parts it keeps.
+
+You can also use **Have this device read the file instead**. The device then
+reads it over your network, which takes a lot longer: several minutes for an update file. Keep the
+page open and the computer awake until it says **Done**.
+
+#### Other Amazon wake words
+
+Your file may hold more words than Alexa, like Amazon, Computer or Echo. After reading it, the page lists
+them with tick boxes. Tick the ones you want and they get copied along with the engine. Each one shows
+up as its own choice, like **Amazon (Amazon's engine)**.
+
+**Your file has no other words?** An Echo Dot's file usually holds only Alexa. Once the Dot has Amazon's
+engine, choose the full update file of an Echo Show instead, on the Dot's own setup page. Only the words
+you tick are copied; nothing else in the file is used. Someone put Computer on an Echo Dot 3 this way.
+
+The words on the device are listed above **Save these wake words to this computer**. You pick one as the
+wake word in Home Assistant.
+
+Have words on one Echo that another doesn't? Use **Save these wake words to this computer** on the first
+one. That saves a small word file (no engine in it). Then choose that file on the other Echo, once it has
+Amazon's engine, to add the words there.
+
+#### When the file is refused
+
+| What the page says | What it means |
+| --- | --- |
+| This file is for athena; this is a cronos. | The file is for a different model. The engine has to come from this model's file (cronos is the Show 5 2nd gen, athena the Show 8 2nd gen). Once the engine is on, another Echo's file can still add its extra words. |
+| This is an incremental update. | Use a full update file or a backup instead. |
+| This file has no wake words besides Alexa. | Nothing extra to copy. Alexa itself still works. |
+
+An encrypted backup, or a file with no engine in it, is refused too. Nothing is kept from a refused file.
+
+#### When it never wakes
+
+Some older Fire OS engines don't work with TECHO5. One from Fire OS 6.5.5.9 heard "Alexa" but never woke a
+Show 8 1st gen, and one from 6.5.4 crashed on an Echo Dot 3. The device then turns the word off, and
+**Wake word problem** in Home Assistant says to copy the engine from a newer file.
+
+Use Amazon's full update file for the same model, with a newer Fire OS. 6574.1 worked on that Show 8.
+
+#### What ends up on the device
+
+Only the engine and the models you need: the "Alexa" models for US English and the device's language,
+plus any words you ticked. That's about 30 to 65 MB with Alexa alone. It lives in
+`/store/techo5/vendor-wake` on the Dots and `/data/misc/techo5/vendor-wake` on the Shows and the Spot.
+
+The file is read by a locked-down helper that can't write files or reach the network. Everything it picks
+out is checked again before it's kept, and nothing is sent anywhere.
 
 ### The volume down word
 
@@ -2474,7 +2555,8 @@ your own**, on a device with microphones.
   the floor they were judged by at the end of the log line (`floor=0.35`), and the cutoff in force when
   the word peaked (for a "stop" said just as an answer ends, the one for playback). While the device's own alarm, timer or
   reply sounds, the stop word's floor is 0.20 instead, and a near miss from there hushes the ring or turns the
-  reply down for a moment so the next "stop" is heard. Otherwise they are only listed and logged: they don't
+  reply down for a moment so the next "stop" is heard. A wake word's near miss over the reply doesn't turn it
+  down: with a voice close to the wake word, the reply itself can score as one. Otherwise they are only listed and logged: they don't
   duck the music or get kept as a wake clip, as a near miss from 0.5 up still does.
 - **Watch** draws each word's highest score in the last two seconds as a bar, with a line where its
   cutoff is, and adds what is heard as it happens. Scores just after a wake or an unmute, while the device
@@ -3082,7 +3164,7 @@ the world setting stays. Other devices keep their Wi-Fi driver's own setting.
 
 ### Staying on one band
 
-Every few minutes a Show, the Spot, a Skylight or a ThinkSmart View looks for a stronger 5 GHz radio of your network and moves its link to one it finds.
+Every few minutes a Show, the Spot, a Skylight, a ThinkSmart View or a Smart Clock looks for a stronger 5 GHz radio of your network and moves its link to one it finds.
 On a mesh that steers its devices between its own units, the radio it moves to can be one it cannot join: the
 link is gone until it gives up after half a minute, and tries again half an hour later. A song or a stream does
 not ride that out. The Dots don't do this.
@@ -3209,6 +3291,41 @@ starting**. While first run is still to do, the ring breathes orange instead, fo
 During quiet hours all of it is dimmed, and with every ring effect set to None (see **Wake word effect**)
 there is no walk and no comet at all; the orange of first run still shows.
 
+### The clock on an Echo Dot 4th gen with clock
+
+The Echo Dot 4th gen with clock runs the Echo Dot 4th gen's build, and its LED clock is found when the
+device starts. It shows the time as hours and minutes with a steady colon, in the device's time zone,
+and dashes until the clock has been set from the network. The upper dot at the right-hand end is lit
+while a timer is running, and the lower one while an alarm is set (the next alarm, a snoozed one
+included; reminders are left out). While a timer runs, the clock shows the soonest one's time left
+instead of the time: minutes and seconds under an hour (*04:59*), hours and minutes from an hour up
+(*1:30*, with no leading zero). While a timer rings, it shows *00:00*, blinking once a second. Four
+settings in Home Assistant, under the device's configuration:
+
+- **Clock display** (a switch, on at first): off leaves the whole readout dark, dots and all.
+- **Clock display brightness** (1 to 100%, 40% at first): how bright the clock is, from very dim to the
+  brightest it can be. With adaptive brightness on, this is how bright it gets in a well-lit room, so
+  turn it up or down until it suits you there; it still goes very dim in a dark room.
+- **Clock display adaptive brightness** (a switch, on at first): the clock follows the room's light from
+  the Dot's light sensor, at the brightness above from about 200 lux up and dimmer as the room gets
+  darker, down to the lowest level meant to stay visible in a dark room. The light is averaged over a
+  few seconds, so the clock follows a light switched on or off within a few seconds while a moment's
+  shadow barely moves it. The clock fades from one level to the next over a second, for this, quiet
+  hours and the brightness above alike. Off, the clock stays at the brightness above. On a unit whose
+  light sensor isn't found, it works as off, and the log says so.
+- **Clock format** (*12-hour* at first, or *24-hour*): *12-hour* leaves the hour's leading zero dark
+  (*9:05*), *24-hour* shows it (*09:05*). It is the same setting as a Show's clock format.
+
+During quiet hours the clock is dimmed to 15% of the brightness, as the ring's status lights are; with
+adaptive brightness on too, the dimmer of the two is used. Nothing dims it while a timer or an alarm
+rings.
+
+A Dot without the clock has none of these settings, and neither does one whose clock is on another LED
+chip than the TI LP5036 measured on one unit (2026-12-21): its clock stays dark. For a look at the
+readout itself, with SSH on, `echod tools clock show 12:34` writes it (`--timer` and `--alarm` light
+the dots), `echod tools clock walk` lights one LED at a time, and `echod tools clock off` darkens it.
+The daemon writes over it at its next change, within a minute while **Clock display** is on.
+
 ### Another Wi-Fi on an Echo Dot
 
 An Echo Dot or an Echo 2nd gen has no screen to pick a network on, so it takes one over Bluetooth
@@ -3320,6 +3437,43 @@ leaves the one in use as it is.
   unencrypted. Set the first certificate with the Home Assistant action, or over the VPN. The key is stored on the device only (0600), is never shown, logged or returned,
   and a reset removes it. Writes: one small file per renewal, a few KB.
 
+### Updating from your own network
+
+A device you keep off the internet can get its updates from a folder on your own network. Home Assistant's
+update card and its Install button work as before.
+
+1. On a computer that is online, copy a release into a folder:
+
+   ```
+   tools/mirror-release.sh v1.6.73 /srv/www/techo5
+   ```
+
+   For an Echo Spot or an Echo Dot, add its repository at the end: `HuskerMinion/techo5-spot` or
+   `HuskerMinion/techo5-dot`.
+2. Serve that folder with any web server, such as nginx.
+3. On the setup page, under **Updates**, type its address in **Update from**, for example
+   `http://nas.local/techo5/`, and save.
+
+For the next release, run the script again into the same folder. Leave **Update from** empty to go back to
+GitHub.
+
+While a folder is set, the device doesn't ask GitHub for updates, also when the folder can't be reached: the
+card then says *Can't reach the update source*. The stable and dev channels don't apply.
+
+The folder can't change what gets installed. The device checks the release's signature, and every file
+against it, just as it does for GitHub. An older release is still refused.
+
+| Good to know | |
+| --- | --- |
+| The address | Starts with `http://` or `https://`, with no login, `?` or `#` in it |
+| `https://` with your own certificate authority | Works once you have added it (see "Home Assistant on HTTPS with its own certificate" in [getting-started.md](getting-started.md)) |
+| Redirects | Only within the folder's own host |
+| A web server that can't send part of a file, such as `python3 -m http.server` | Works, but the device downloads the whole release each time, and starts again after a break |
+| A release copied long ago | Can have run out, and is then not offered: copy the newest one |
+| A reset for someone else | Empties the field |
+| A settings file | Doesn't carry it |
+| The Panel app | Doesn't have the field: the app updates itself |
+
 ## 10. Saving the settings
 
 On the setup page, **System**, **Download settings** saves everything the device is set to as a
@@ -3345,7 +3499,7 @@ Bluetooth proxy, video and the addresses allowed to send it video, the diagnosti
 In, sending the room to Home Assistant's wake word engine (streaming or confirming), keeping wake
 word clips and recordings, presence and gestures, the remote API, camera streaming and its login, the
 ambient noise sensor, the clap gesture, nearest device answers, hold on the clock, the update channel
-and automatic updates, live camera video, and a choice of no wake word all stay as they are, and so do its
+and where it updates from, and automatic updates, live camera video, and a choice of no wake word all stay as they are, and so do its
 paired Bluetooth speaker, its amplifier's gain and anything it is in the middle of (a snooze, a
 timer). Wi-Fi networks, SSH keys and a fixed address are not part of the settings and are never in
 the file.
@@ -3468,7 +3622,7 @@ What it answers:
 
 The log has the device's name, serial number, Wi-Fi networks, Bluetooth devices, passwords and keys
 taken out, as the diagnostics download does, along with addresses and logins, and what was said and
-answered replaced by how long it was; it still names rooms and other devices, so treat it as private. Turning the API off or making a new key ends a log being followed. An address that
+answered and the names of timers, alarms and reminders replaced by how long they were; it still names rooms and other devices, so treat it as private. Turning the API off or making a new key ends a log being followed. An address that
 sends requests that do not check out is turned away for a minute after ten of them; nobody else is,
 except that a public IPv6 address is counted with the rest of its /64.
 
@@ -3653,8 +3807,7 @@ the setup connection; try again once Wi-Fi setup has finished.
 Tested on a Show 8 (1st gen, crown) and an Echo Dot 2nd gen (biscuit). It should work on the other
 boards whose Bluetooth is the daemon's — checkers, cronos, athena, the ThinkSmart View, the Spot, the
 Echo 2nd gen, the Dot 3rd gen, the Echo Input and the Echo Dot 5th gen — but not on the Panel, whose
-Bluetooth is Android's, and not yet on the Echo Dot 4th gen, whose Bluetooth does not work yet. The Skylight
-has not been tried.
+Bluetooth is Android's. The Skylight and the Echo Dot 4th gen have not been tried.
 
 ## More
 
@@ -3723,12 +3876,21 @@ Installing is only possible on the setup page, behind its Allow on the device (o
 a Dot), never from Home Assistant, a voice command or the screen, so the warning is always seen. An
 update that asks for more than the version before (a new port, root, or an extra file that is new or
 changed) shows the warning and the box again. Home Assistant gets an **update** entity for each installed add-on, like the firmware's: it can
-install an update from there when the update asks for nothing new, or only for more Home Assistant
-entities to read (`ha_read`): its release summary lists them ("New in this version: ...") before you press Install,
-and Install there agrees to them. That is never so for an add-on that may call Home Assistant actions, since
-an action may act on any entity the add-on reads: its new entities need the setup page. An update that asks for anything else new (a port, root, a command,
-a capability, an action, an extra file) says in its summary what is new and to use the setup page,
-where the warning and the box are. If the listing changes between the summary and the press, the
+install an update from there when the update asks for nothing new, or only for ordinary things: a
+command, an entity, a Home Assistant entity to read (`ha_read`), or a capability whose line on the setup
+page is not in bold. The release summary lists all of it ("New in this version: ...") before you press
+Install, and Install there agrees to it. An automation that installs updates agrees to it too, with
+nobody reading the list.
+
+These always need the setup page, where the warning and the box are:
+
+- a capability in bold, a Home Assistant action, or a library folder
+- a port, root, or a new or changed extra file
+- a new entity to read, for an add-on that may call Home Assistant actions: an action may act on any
+  entity the add-on reads
+- a list too long for the summary, which holds 255 characters
+
+The summary then says to use the setup page. If the listing changes between the summary and the press, the
 install is refused and the summary is asked for again.
 
 How the device runs them:
@@ -3789,6 +3951,18 @@ warning, it gets only those, and an update that uses something new asks for the 
 with settings of its own has them on its card, under **Its settings**, with **Save** and sometimes
 **Test**; they are kept beside the add-on, not in the device's settings or a backup, and a secret
 (a token, a password) is never shown again once saved.
+
+Some add-ons can show a camera on the screen and take still pictures from it. Tick the cameras you allow
+under **Cameras** on the add-on's card. Every camera on the device's list is there, and none is ticked at
+first. The add-on's name is on the screen the whole time, and a tap closes the camera. There is no time
+limit, so an add-on can keep a camera up for as long as you want to watch it.
+
+Some add-ons can have the device listen on after an answer, so you can say "next" without the wake word. Set
+the longest time under **Listening on** on the add-on's card: 20 to 90 seconds, 30 at first. The screen
+shows the add-on's name and the time left. Say "stop" or tap that sign to end it. With
+direct voice it goes on for as long as you keep asking. Realtime voice needs the wake word again after 5
+minutes, and counts its minutes while it waits. Nothing is sent until somebody speaks, but then anybody
+talking near the device is heard, not only you. It doesn't work with Home Assistant's own voice assistant.
 
 An add-on is a program on the device, so TECHO5 trusts it as it trusts itself: a video it sends to the
 device's own DLNA renderer plays without the question on the screen, for example. That is what "access

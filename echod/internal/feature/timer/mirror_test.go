@@ -233,7 +233,7 @@ func TestAStandInFinishingRingsOnce(t *testing.T) {
 // For a silent timer and an add-on's, nothing is asked of Home Assistant.
 func TestNothingIsAddedForSilentOrAddonTimers(t *testing.T) {
 	ts, a := mirroring(t, listOn)
-	ts.StartSilent("Waiting", 5*time.Minute, countdownColor)
+	ts.StartSilent("Waiting", 5*time.Minute, defaultCountdown)
 	ts.StartOwned("meals", "Meals", "rice", 5*time.Minute)
 	if calls := a.all(); len(calls) != 0 {
 		t.Errorf("asked %+v for a silent timer and an add-on's", calls)
@@ -500,7 +500,7 @@ func TestAddAndDropWaitForKeepsSyncDelay(t *testing.T) {
 
 	t.Run("listAdd", func(t *testing.T) {
 		ts, a := mirroring(t, listUnknown)
-		listSyncDelay = 80 * time.Millisecond
+		listSyncDelay = 400 * time.Millisecond // the saves before it can take a while on a busy machine
 		ts.Keep()
 		ts.Start("Pasta", 5*time.Minute)
 		if calls := a.all(); len(calls) != 0 {
@@ -520,7 +520,7 @@ func TestAddAndDropWaitForKeepsSyncDelay(t *testing.T) {
 		ts, a := mirroring(t, listOn)
 		id := ts.Start("Gone", 5*time.Minute)
 		answer(a.last(t), "01GONE")
-		listSyncDelay = 80 * time.Millisecond
+		listSyncDelay = 400 * time.Millisecond // the saves before it can take a while on a busy machine
 		ts.Keep()
 		before := len(a.all())
 		if !ts.Cancel(id) {

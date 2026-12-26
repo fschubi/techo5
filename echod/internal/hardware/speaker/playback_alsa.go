@@ -15,19 +15,21 @@ import (
 // openDevice takes the mixer, the DRAM hold where the board needs one, the routes the card needs
 // before it opens (f.open), and the playback stream in f, the card's own rate and sample width.
 // openDevice also says whether it found the 2nd gen Show 5's mainline card (mt8163cronos), whose
-// playback front end is found by name and needs no DRAM hold.
+// playback front end is found by name and needs no DRAM hold. The Echo Spot's 6.18 card (mt8163rook)
+// and the 1st gen Show 5's (mt8163checkers) are found the same way and need no hold either, but their
+// codecs are set up as on 4.9, so they are not reported as that card.
 func openDevice(f cardFormat) (playback, *alsa.Mixer, *os.File, bool, error) {
 	card, device, holdPath := Card, PlaybackDevice, DRAMHold
 	mainline := false
-	if layout.Board == "cronos" {
-		c, d, found, err := alsa.FindPCM("mt8163cronos", "MultiMedia1_Playback", false)
-		switch pick := cronosPlayback(layout.CronosMainline(), found, err); pick {
+	if id, onMainline := namedPlaybackCard(layout.Board, layout.CronosMainline(), layout.CheckersMainline(), layout.SpotMainline()); id != "" {
+		c, d, found, err := alsa.FindPCM(id, "MultiMedia1_Playback", false)
+		switch pick := namedPlayback(onMainline, found, err); pick {
 		case playNone:
 			return nil, nil, nil, false, ErrNoPlayback
 		case playError:
 			return nil, nil, nil, false, fmt.Errorf("speaker: selecting playback: %w", err)
 		case playFound:
-			card, device, holdPath, mainline = c, d, "", true
+			card, device, holdPath, mainline = c, d, "", id == cronosCardID
 		}
 	}
 	m, err := alsa.OpenMixer(card)
@@ -74,7 +76,7 @@ func openStream(m *alsa.Mixer, f cardFormat) (*alsa.Playback, error) {
 		format = alsa.FormatS24_LE
 	}
 	cfg := alsa.Config{
-		Channels:   Channels,
+		Channels:   f.chans(),
 		Rate:       f.rate,
 		Format:     format,
 		Bits:       f.bits,

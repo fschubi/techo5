@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -72,8 +73,14 @@ func Dial(ctx context.Context, path string) (*Client, error) {
 	return newClient(ctx, conn)
 }
 
-// newClient starts reading conn and says hello: what Dial does once it has a socket, and NewRW does
-// over any stream wrapped as one.
+// newClient says hello and starts reading conn: what Dial does once it has a socket, and NewRW does
+// over any stream wrapped as one. hello goes out before the read loop starts, not after: on a
+// single-threaded runtime — a wasm module on wasip1, which is how the Panel runs its add-ons — a
+// blocking read of the stream parks the whole program, not just the goroutine doing the reading,
+// so a reader started first would freeze the module before its first frame reached the stream and
+// nothing would ever wake it to write it. hello rides out alone; the welcome waits in the stream
+// for the loop that reads it. On a socket, where a read parks only its own goroutine, the same
+// order costs nothing: the answer cannot arrive before the call that asked for it.
 func newClient(ctx context.Context, conn net.Conn) (*Client, error) {
 	c := &Client{conn: conn, pending: map[uint64]chan Response{}, events: make(chan Event, eventsQueue), done: make(chan struct{}), evc: make(chan rawEvent)}
 	if pc, ok := conn.(*pipeConn); ok {
@@ -82,9 +89,14 @@ func newClient(ctx context.Context, conn net.Conn) (*Client, error) {
 		// see pipeConn.onWriteTimeout and end.
 		pc.onWriteTimeout = func() { c.end(ErrClosed) }
 	}
+	id, ch, err := c.send(ctx, OpHello, Hello{API: Version})
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
 	go c.dispatch()
 	go c.read()
-	if err := c.Call(ctx, OpHello, Hello{API: Version}, &c.welcome); err != nil {
+	if err := c.wait(ctx, id, ch, &c.welcome); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -162,7 +174,7 @@ func (c *Client) read() {
 	defer func() { c.end(err) }()
 	for {
 		var b []byte
-		if b, _, err = ReadFrame(c.conn, MaxMessage); err != nil {
+		if b, _, err = ReadFrame(c.conn, MaxImageMessage); err != nil { // a camera.still is longer than MaxMessage
 			return
 		}
 		var f frame
@@ -176,15 +188,22 @@ func (c *Client) read() {
 			case <-c.done:
 				return // the dispatcher is gone; the state ended without this loop
 			}
-			continue
+		} else {
+			c.mu.Lock()
+			ch, ok := c.pending[f.ID]
+			delete(c.pending, f.ID)
+			c.mu.Unlock()
+			if ok {
+				ch <- Response{ID: f.ID, OK: f.OK, Result: f.Result, Error: f.Error}
+			}
 		}
-		c.mu.Lock()
-		ch, ok := c.pending[f.ID]
-		delete(c.pending, f.ID)
-		c.mu.Unlock()
-		if ok {
-			ch <- Response{ID: f.ID, OK: f.OK, Result: f.Result, Error: f.Error}
-		}
+		// One yield per frame, for the runtime with one thread and no async preemption: a wasm
+		// module on wasip1, which is how the Panel runs add-ons. Whoever this frame was for —
+		// the caller waiting on its id, the dispatcher carrying an event to its watcher — is
+		// runnable now, and the next read parks the whole program: go straight back to it and
+		// the module starves on its own reader, answers delivered and never read. Natively the
+		// yield costs a call and changes nothing.
+		runtime.Gosched()
 	}
 }
 
@@ -307,11 +326,22 @@ var callWriteWithin = 5 * time.Second
 // Err, and every waiting Call know it at once, without waiting for a read loop that a blocking stream
 // may never wake.
 func (c *Client) Call(ctx context.Context, op string, args, result any) error {
+	id, ch, err := c.send(ctx, op, args)
+	if err != nil {
+		return err
+	}
+	return c.wait(ctx, id, ch, result)
+}
+
+// send registers a call and writes its frame, answering with the id and the channel its answer
+// will come on. The client's read loop must be running — or be started between send and wait —
+// for the answer to arrive: see newClient.
+func (c *Client) send(ctx context.Context, op string, args any) (uint64, chan Response, error) {
 	var raw json.RawMessage
 	if args != nil {
 		b, err := Marshal(args)
 		if err != nil {
-			return err
+			return 0, nil, err
 		}
 		raw = b
 	}
@@ -319,7 +349,7 @@ func (c *Client) Call(ctx context.Context, op string, args, result any) error {
 	c.mu.Lock()
 	if c.err != nil {
 		c.mu.Unlock()
-		return ErrClosed
+		return 0, nil, ErrClosed
 	}
 	c.next++
 	id := c.next
@@ -331,7 +361,7 @@ func (c *Client) Call(ctx context.Context, op string, args, result any) error {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		return err
+		return 0, nil, err
 	}
 	if len(b) > MaxImageMessage {
 		// Checked before anything is written: the stream is untouched, so this call alone comes
@@ -339,7 +369,7 @@ func (c *Client) Call(ctx context.Context, op string, args, result any) error {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		return ErrTooLarge
+		return 0, nil, ErrTooLarge
 	}
 	c.wmu.Lock()
 	// Looked at again with the write lock held: a Call that failed partway through its frame may
@@ -350,7 +380,7 @@ func (c *Client) Call(ctx context.Context, op string, args, result any) error {
 	c.mu.Unlock()
 	if ended {
 		c.wmu.Unlock()
-		return ErrClosed
+		return 0, nil, ErrClosed
 	}
 	_ = c.conn.SetWriteDeadline(time.Now().Add(callWriteWithin))
 	err = WriteFrame(c.conn, b)
@@ -367,9 +397,14 @@ func (c *Client) Call(ctx context.Context, op string, args, result any) error {
 		c.end(ErrClosed)
 		_ = c.conn.Close()
 		c.wmu.Unlock()
-		return err
+		return 0, nil, err
 	}
 	c.wmu.Unlock()
+	return id, ch, nil
+}
+
+// wait is a call's second half: the answer to the call send made, or ctx ending first.
+func (c *Client) wait(ctx context.Context, id uint64, ch chan Response, result any) error {
 	select {
 	case r, ok := <-ch:
 		if !ok {
@@ -398,6 +433,12 @@ func (c *Client) Call(ctx context.Context, op string, args, result any) error {
 // ReplyCommand answers a command event that waits for one.
 func (c *Client) ReplyCommand(ctx context.Context, call uint64, ok bool, text string) error {
 	return c.Call(ctx, OpCommandReply, CommandReply{Call: call, OK: ok, Text: text}, nil)
+}
+
+// ReplyCommandListen answers a command the assistant called, and asks the device to go on listening for
+// seconds once the answer has been said (CapListenLonger).
+func (c *Client) ReplyCommandListen(ctx context.Context, call uint64, text string, seconds int) error {
+	return c.Call(ctx, OpCommandReply, CommandReply{Call: call, OK: true, Text: text, ListenSeconds: seconds}, nil)
 }
 
 // Fire puts esphome.techo5_addon on Home Assistant's bus.

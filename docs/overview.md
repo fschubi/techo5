@@ -6,7 +6,8 @@ is the state.
 ## What a TECHO5 is
 
 An Amazon Echo (the Show 5 and Show 8, both generations, the Spot, the Dot 2nd to 5th gen, the Echo 2nd
-gen and the Echo Input), a Lenovo ThinkSmart View or a Skylight Calendar 15 running our own Linux image
+gen and the Echo Input), a Lenovo ThinkSmart View, a 1st gen Lenovo Smart Clock or a Skylight Calendar 15
+running our own Linux image
 instead of the vendor's system, or an Android tablet or Meta Portal running the same daemon inside an
 app (TECHO5 Panel). One Go daemon, `echod`, does everything the device does; it is built per device
 family (the Spot, the Dots and the Panel have build tags of their own, see [devices.md](devices.md)), and
@@ -67,7 +68,10 @@ project started on:
   `radar_show` actions open the forecast and the rain map, for a dashboard button or an automation.
 - **Weather alerts** (U.S. and Europe): the official alerts in force at home put a badge on the
   clock (a pill on the Spot) and pills over the rain map; a tap opens the alert's whole text, swiped
-  sideways to the next. Home Assistant's country picks where they come from. In the U.S. they are
+  sideways to the next. On a Show, while none at home is orange or red (Severe or Extreme), the
+  alert's page has **Mark as read**: the clock's badge stays off until the alerts at home change (a
+  new one, a higher level or another event) or end, and the rain map still shows them. It is kept
+  until a restart. Home Assistant's country picks where they come from. In the U.S. they are
   the National Weather Service's, with their storm polygons and counties outlined on the map. In a
   country MeteoAlarm covers they are [MeteoAlarm](https://meteoalarm.org)'s, the national weather
   services' own warnings, yellow, orange or red, in the words the service issued them in: in the

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Offline tests for the Lenovo Smart Clock's store tools: tools/linux/sparrow/vbmeta-linear.py, which
 swaps the clock's dm-verity table for a linear one, and oem-tables.py, which takes the amplifier and
-microphone tables out of Lenovo's OEM app, and the init's A/B-record writer (sparrow_ab_good), run with
-/bin/sh. No unit, no Lenovo files: the vbmeta, the dex and the misc record are made here with the layout
+microphone tables out of Lenovo's OEM app, and the init's A/B-record writer (sparrow_ab_good) and its
+reading of the installer's archive at the start of userdata, run with /bin/sh. No unit, no Lenovo files: the vbmeta, the dex and the misc record are made here with the layout
 the real ones have.
 
     python3 tools/test_sparrow.py
@@ -13,6 +13,7 @@ import os
 import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -32,6 +33,7 @@ def load(name):
 
 vl = load('vbmeta-linear')
 ot = load('oem-tables')
+check_modules = load('check-modules')
 
 VERITY = ('dm="1 vroot none ro 1,0 1031864 verity 1 PARTUUID=$(ANDROID_SYSTEM_PARTUUID) '
           'PARTUUID=$(ANDROID_SYSTEM_PARTUUID) 4096 4096 128983 128983 sha1 ' + 'ab' * 20 + ' ' + 'cd' * 32 +
@@ -265,6 +267,48 @@ def ab_record(a, b, crc=None):
     return body + struct.pack('>I', zlib.crc32(body) if crc is None else crc)
 
 
+class ModuleCheck(unittest.TestCase):
+    """check-modules.py: only modules the stock kernel would take."""
+
+    MAGIC = '4.4.95+ SMP preempt mod_unload modversions aarch64'
+
+    def setUp(self):
+        self.stock = {'kfree': 0x1111, 'module_layout': 0x2222}
+        self.mods = {
+            'a.ko': (self.MAGIC + ' ', {'kfree': 0x1111, 'module_layout': 0x2222}, {'kfree'}, {'hci_up': 0x33}),
+            'b.ko': (self.MAGIC, {'hci_up': 0x33, 'module_layout': 0x2222}, {'hci_up'}, {}),
+        }
+
+    def check(self):
+        return check_modules.check(self.stock, self.MAGIC, self.mods)
+
+    def test_modules_with_the_kernels_versions_pass(self):
+        self.assertEqual(self.check(), [])
+
+    def test_another_version_is_refused(self):
+        self.mods['a.ko'][1]['kfree'] = 0x1112
+        self.assertEqual(len(self.check()), 1)
+
+    def test_a_symbol_the_kernel_lacks_is_refused(self):
+        self.mods['a.ko'][1]['new_call'] = 1
+        self.assertIn('not in the stock kernel', self.check()[0])
+
+    def test_an_import_without_a_version_is_refused(self):
+        self.mods['a.ko'][2].add('memcpy')
+        self.assertIn('has no version', self.check()[0])
+
+    def test_another_vermagic_is_refused(self):
+        self.stock = dict(self.stock)
+        self.mods['b.ko'] = ('4.4.22+ SMP',) + self.mods['b.ko'][1:]
+        self.assertIn('vermagic', self.check()[0])
+
+    def test_the_stock_list_reads(self):
+        with open(os.path.join(SP, 'bt-modules', 'stock-symvers.txt')) as f:
+            rows = [line.split() for line in f]
+        self.assertIn('module_layout', [name for _, name in rows])
+        self.assertTrue(all(len(crc) == 10 and int(crc, 16) for crc, _ in rows))
+
+
 class AbRecord(unittest.TestCase):
     def setUp(self):
         src = open(INIT).read()
@@ -303,6 +347,48 @@ class AbRecord(unittest.TestCase):
                     ab_record([0, 0, 0, 0], [14, 0, 0, 0])):
             r, rec = self.run_it(bad)
             self.assertEqual((r.returncode, rec), (1, bad), r.stdout)
+
+
+class InstallerArchive(unittest.TestCase):
+    """The block that looks at the start of userdata: the installer's tar archive is unpacked and the
+    partition marked for a new filesystem; a blank one is marked; anything else is left alone."""
+
+    def setUp(self):
+        src = open(INIT).read()
+        start = src.index('INSTALLED=\nNEW_DATA=')
+        end = src.index('\nfi\n', start) + 4
+        self.tmp = tempfile.TemporaryDirectory()
+        self.out = os.path.join(self.tmp.name, 'install')
+        self.block = src[start:end].replace('/tmp/install', self.out)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_on(self, head):
+        dev = os.path.join(self.tmp.name, 'userdata')
+        with open(dev, 'wb') as f:
+            f.write(head + bytes(8 << 20))
+        script = 'crumb() { echo "$*"; }\nDATA_DEV="$1"\n' + self.block + '\necho "[$INSTALLED] [$NEW_DATA]"'
+        r = subprocess.run(['/bin/sh', '-c', script, 'sh', dev], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip().splitlines()[-1]
+
+    def test_the_archive_is_unpacked_and_userdata_gets_a_new_filesystem(self):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode='w', format=tarfile.USTAR_FORMAT) as t:
+            for name, data in (('settings/name', b'Kitchen\n'), ('lenovo/amp_init.bin', b'\1' * 3332),
+                               ('lenovo/modules/wlan_drv_gen4_mt7668.ko', b'\2' * (2 << 20))):
+                info = tarfile.TarInfo(name)
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
+        self.assertEqual(self.run_on(buf.getvalue()), "[1] [it holds the installer's archive]")
+        self.assertEqual(open(os.path.join(self.out, 'settings', 'name')).read(), 'Kitchen\n')
+        self.assertEqual(os.path.getsize(os.path.join(self.out, 'lenovo', 'modules', 'wlan_drv_gen4_mt7668.ko')), 2 << 20)
+
+    def test_a_blank_userdata_is_marked_and_a_filesystem_is_left_alone(self):
+        self.assertEqual(self.run_on(b''), '[] [it is blank (all zeros)]')
+        self.assertEqual(self.run_on(bytes(1024) + b'\x53\xef'), '[] []')
+        self.assertFalse(os.path.exists(self.out))
 
 
 if __name__ == '__main__':

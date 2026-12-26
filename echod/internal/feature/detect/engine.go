@@ -183,6 +183,8 @@ type slot struct {
 	// is playing, and a threshold read then carries the canceller's slack (thresholdFor), which is not
 	// what the word had to reach.
 	crossCutoff float64
+	// wordEnded is when the word of the crossing ended, zero when its engine does not say (endBackend).
+	wordEnded time.Time
 
 	// candidate is an utterance over Candidate and under the threshold so far: when it went over, and
 	// the highest it has reached.
@@ -235,9 +237,10 @@ func (e *Engine) Start(context.Context) error {
 // Close drops the engines and everything loaded in them.
 func (e *Engine) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	e.reset()
+	e.mu.Unlock()
+
+	awaitVendorStops()
 	return nil
 }
 
@@ -432,6 +435,18 @@ func (e *Engine) Detection(n int) (probability, cutoff float64) {
 		return 0, 0
 	}
 	return e.slots[n].crossing, e.slots[n].crossCutoff
+}
+
+// WordEnded is when the word of a slot's latest detection ended, or the zero time when its engine does not
+// say: only Amazon's does.
+func (e *Engine) WordEnded(n int) time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if n < 0 || n >= len(e.slots) {
+		return time.Time{}
+	}
+	return e.slots[n].wordEnded
 }
 
 // Margin is how far a slot's latest detection crossed over the cutoff it was judged against, so that words
@@ -801,6 +816,10 @@ func (e *Engine) judge(n int, s *slot, score float64, now time.Time, source *mic
 	// Feedback fires now; the peak is only for the log, and the slot settles when the hold ends.
 	s.holding, s.holdEnds = true, now.Add(Hold)
 	s.crossing, s.peak, s.crossCutoff = score, score, cutoff
+	s.wordEnded = time.Time{}
+	if b, ok := e.backends[s.model.Kind].(endBackend); ok {
+		s.wordEnded = b.endedAt(s.model.ID)
+	}
 	for _, k := range e.keepers {
 		k.fired(n)
 	}
@@ -927,18 +946,8 @@ func (e *Engine) Quieted() bool {
 // the streaming state live, so coming back is the same cold start as a wake word freshly chosen
 // rather than a window holding audio from before the mute and audio from after it, spliced.
 func (e *Engine) Quiet(on bool) {
-	// The engines taken out are closed after the lock is let go: Amazon's engine waits up to 5 s for its
-	// helper (vendorBackend.close), and the audio path must not wait on it.
-	// A backend built meanwhile (an unmute, a word chosen) still waits for these engines: their stop
-	// chain is kept outside the backend (vendorStops).
-	var closing []backend
 	e.mu.Lock()
-	defer func() {
-		e.mu.Unlock()
-		for _, b := range closing {
-			b.close()
-		}
-	}()
+	defer e.mu.Unlock()
 
 	if on == e.quiet {
 		return
@@ -947,7 +956,7 @@ func (e *Engine) Quiet(on bool) {
 
 	if on {
 		for k, b := range e.backends {
-			closing = append(closing, b)
+			b.close()
 			delete(e.backends, k)
 		}
 		// The new backend will be cold. Keep the choice of model, but none of
