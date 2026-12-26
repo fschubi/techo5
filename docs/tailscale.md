@@ -1,129 +1,206 @@
 # Tailscale: reaching a device from away
 
-A TECHO5 device can join your [Tailscale](https://tailscale.com) network (your *tailnet*). That lets
-a device in another house, a relative's or a vacation home, stay in your own Home Assistant: added
-once by its tailnet name, it keeps working wherever it is plugged in, with no ports opened on
-anybody's router.
+Got a device in another house, like a relative's or a vacation home? With [Tailscale](https://tailscale.com)
+it can stay in your own Home Assistant. You add it once by its name on your Tailscale network (your
+*tailnet*). After that it works wherever it's plugged in, and nobody has to open ports on a router.
 
-Every Echo Show, Echo Spot and Skylight image carries Tailscale, off until you give it a key. If you run
-your own [Headscale](https://headscale.net) server, the device can join that instead: see
-[Your own Headscale](#your-own-headscale). If you use NetBird, see [NetBird](netbird.md): it is an add-on now. It needs
-the device's 64-bit kernel: an Echo Show 8 2nd gen still on Amazon's kernel doesn't offer it. The Echo
-Dots don't carry it: they stay in the house.
+Every Echo Show, Echo Spot and Skylight image has Tailscale in it. It's off until you give it a key.
 
-## What it does, and what it doesn't
-
-- **Home Assistant over the tailnet.** Home Assistant reaches the device on its usual encrypted
-  ESPHome connection (port 6053), by the device's tailnet name. Everything works as it does at home:
-  the entities, the actions, voice through your Assist pipeline.
-- **The setup page, only when you open it from Home Assistant.** Over the tailnet, the device's web
-  port answers nothing: no camera, no screen, no announcements or calls between devices, no shared
-  settings. The one exception is **Remote setup** (below), for as long as you turn it on.
-- **SSH, if you turned it on.** The device's SSH server answers on the tailnet too, with the keys you
-  gave it (`ssh_keys`) and nothing else. It is off unless you turn it on.
-- **Nothing else gets in.** The device's firewall lets the tailnet reach only those three ports (6053,
-  8181 and 22) and ping. AirPlay, Spotify Connect, the Music Assistant player and the camera stream
-  answer only the house the device is in.
-- **The device takes nothing from the tailnet.** No DNS, routes or exit node; no Tailscale SSH or
-  Taildrop; and it sends Tailscale no logs. Those parts are left out of the build. Like any Tailscale
-  device, it does tell Tailscale's coordination server its name and its network addresses, so its
-  name shows in your admin console.
-- **Announcements, Drop In and shared settings stay in each house.** A device from away is never
-  one of this house's devices, even on the same tailnet.
+| Your setup | What to know |
+| --- | --- |
+| Echo Show 8 2nd gen on Amazon's kernel | Tailscale isn't offered. It needs the 64-bit kernel. |
+| Echo Dot | It doesn't have Tailscale. Dots stay in the house. |
+| Your own [Headscale](https://headscale.net) server | The device can join that instead. See [Your own Headscale](#your-own-headscale). |
+| NetBird | It's an add-on now. See [NetBird](netbird.md). |
 
 ## Set it up
 
 Do this while the device is still at home, where you can stand at it.
 
-1. **Make sure Home Assistant's link to the device has an encryption key** (the API encryption key
-   you added it with). Without one the device won't turn Tailscale on: over the tailnet, its Home
-   Assistant connection would be open in the clear.
-2. **Make an auth key.** In the Tailscale admin console, **Settings → Keys → Generate auth key**.
-   Make it **pre-approved**, **single-use**, with a short expiry, and give it the tag **`tag:techo5`**
-   (add the tag to your access rules first, below). A tagged device doesn't expire off the tailnet, so
-   it stays on until you remove it in the admin console.
-3. **Give the device the key.** Either:
-   - the setup page: **Network → Tailscale**, paste the key, **Join**. The setup page is plain
-     HTTP on your home network, which is one more reason for a single-use key; or
-   - Home Assistant: the [`tailscale_login` action](actions.md#join-a-tailnet).
+1. **Add the device to Home Assistant at home first.** Until the device has an encryption key, it refuses Home Assistant over the tailnet. Otherwise, anyone on your tailnet could add it first. Home Assistant may call this an invalid key. The device also won't turn Tailscale on without a key.
 
-   The key is used once, to join, and isn't kept. The device's **Tailscale status** sensor then says
-   *Connected as kitchen (100.x.y.z)*, and the screen says it's connected under **Settings →
-   Connections**.
-4. **Add the device to Home Assistant by its tailnet name.** The Home Assistant host has to be on
-   the tailnet too: Tailscale on the host, or Tailscale's Home Assistant add-on. In **Settings →
-   Devices & services → ESPHome**, add the device with its tailnet name (`kitchen`, or
-   `kitchen.your-tailnet.ts.net`) and the same encryption key. Remove the old entry that used its
-   home address.
-5. **Point the device's own Home Assistant address at the tailnet too.** Step 4 lets Home Assistant
-   reach the device (port 6053: entities, actions, voice and camera), while features the device
-   fetches from Home Assistant itself (photos, wallpapers, weather forecasts, calendars and Home
-   Assistant cameras) go the other way, using the Home Assistant URL stored on the device. If that
-   URL is still a home LAN address (`http://192.168.x.y:8123` or `http://homeassistant.local:8123`),
-   it won't resolve once the device is away. Set it to Home Assistant's tailnet address or MagicDNS
-   name (`http://100.x.y.z:8123` or `http://homeassistant.your-tailnet.ts.net:8123`) using
-   **Connect to Home Assistant** on the setup page or the [`home_assistant` action](actions.md), and
-   allow `tag:techo5` to reach `tag:homeassistant` on `tcp:8123` in your [access rules](#access-rules).
-6. **Take it where it goes,** and set up the Wi-Fi there on the device's own Wi-Fi page. That's all
-   anyone there has to do: it rejoins the tailnet by itself.
+   | Your case | What to do |
+   | --- | --- |
+   | It's in your Home Assistant with a key | Go on to step 2. |
+   | You have its key, but Home Assistant isn't on the same network | Go on, and type that key in step 4. The installer keeps it in `backups/<serial>/home-assistant.key`. |
+   | You don't have its key | On the setup page, go to **Network** and choose **Let a Home Assistant add this device**. Within 15 minutes, add it by its home address and leave the key empty. |
 
-The **Tailscale** switch, in Home Assistant and on the screen, stops it and starts it again; stopped,
-the device keeps its place on the tailnet and rejoins when turned back on.
+   Don't open that window if you already have a key that works. It removes the key, and a Home Assistant that has the device loses it.
+2. **Make an auth key.** First add the tag `tag:techo5` to your [access rules](#access-rules). Then, in the
+   Tailscale admin console, go to **Settings → Keys → Generate auth key**. Make the key **pre-approved** and
+   **single-use**, with a short expiry, and give it the tag **`tag:techo5`**. A tagged device doesn't
+   expire. It stays on your tailnet until you remove it in the admin console.
+3. **Give the device the key.** You can do it either way:
+   - On the setup page, go to **Network → Tailscale**, paste the key and choose **Join**. The page is plain
+     HTTP on your home network, so a single-use key is the safe choice.
+   - In Home Assistant, use the [`tailscale_login` action](actions.md#join-a-tailnet).
+
+   The device uses the key once and doesn't keep it. The **Tailscale status** sensor then says
+   *Connected as kitchen (100.x.y.z)*. The screen says it's connected too, under **Settings → Connections**.
+4. **Add the device to Home Assistant by its tailnet name.** The Home Assistant host has to be on the
+   tailnet too, with Tailscale on the host or Tailscale's Home Assistant add-on. Go to **Settings →
+   Devices & services → ESPHome** and add the device by its tailnet name (`kitchen`, or
+   `kitchen.your-tailnet.ts.net`) with the same encryption key. Then remove the old entry that used its home
+   address.
+5. **Give the device a Home Assistant address that works from away.** The device fetches photos,
+   wallpapers, weather forecasts, calendars and Home Assistant cameras itself. A home address like
+   `http://192.168.x.y:8123` or `http://homeassistant.local:8123` won't work once it's away.
+   Use Home Assistant's tailnet address or name instead: `http://100.x.y.z:8123` or
+   `http://homeassistant.your-tailnet.ts.net:8123`. Set it with **Connect to Home Assistant** on the setup
+   page or the [`home_assistant` action](actions.md#connect-the-device-to-home-assistant). In your
+   [access rules](#access-rules), let `tag:techo5` reach `tag:homeassistant` on `tcp:8123`.
+6. **Take it where it goes.** Set up the Wi-Fi there on the device's own Wi-Fi page. That's all anyone
+   there has to do. It rejoins the tailnet by itself.
+
+The **Tailscale** switch turns it off and on again, in Home Assistant and on the screen. While it's off,
+the device keeps its place on the tailnet.
+
+## What it does, and what it doesn't
+
+Entities, actions and voice through your Assist pipeline work as they do at home. The device's firewall
+lets the tailnet reach three ports and ping, and nothing else:
+
+| Port | What it's for | When it answers |
+| --- | --- | --- |
+| 6053 | Home Assistant, over the encrypted ESPHome connection | Once the device has an encryption key |
+| 8181 | The setup page | Only with [Remote setup](#remote-setup) or [Setup page over VPN only](#setup-page-over-vpn-only) |
+| 22 | SSH, with the keys you gave it (`ssh_keys`) | Only if you turned SSH on |
+
+- **These stay in each house:** announcements, Drop In, calls between devices, shared settings, AirPlay,
+  Spotify Connect, the Music Assistant player and the camera stream. A device from away never counts as one of
+  this house's devices, even on the same tailnet.
+- **The device takes nothing from the tailnet.** It uses no DNS, routes or exit node from it, and has no
+  Tailscale SSH or Taildrop. Those parts are left out of the build.
+- **What Tailscale sees:** the device sends it no logs. Like any Tailscale device, it does tell Tailscale's
+  coordination server its name and network addresses, so its name shows in your admin console.
 
 ## Your own Headscale
 
 [Headscale](https://headscale.net) is a control server you run yourself in place of Tailscale's. The
-device runs the same Tailscale client either way; only where it joins changes. Everything above holds,
-with these differences:
+device runs the same Tailscale client, and everything else on this page still holds. These parts differ:
 
-1. **Keep Headscale's default address ranges** (`prefixes` in its `config.yaml`: `100.64.0.0/10` and
-   `fd7a:115c:a1e0::/48`). The device goes by those ranges to tell a request from away from one in the
-   house. On a Headscale numbered anywhere else it won't stay connected: it turns Tailscale off, and
-   its log says why.
+1. **Keep Headscale's default address ranges.** They're `prefixes` in its `config.yaml`: `100.64.0.0/10` and
+   `fd7a:115c:a1e0::/48`. The device uses them to tell a request from away from one in the house. With
+   other ranges it turns Tailscale off, and its log says why.
 2. **Make a pre-auth key** on the Headscale server, single-use with a short expiry:
 
    ```sh
    headscale preauthkeys create --user <user> --expiration 1h
    ```
 
-   Keys from Headscale 0.28 and later start `hskey-auth-`; older ones are a long run of letters and
+   Keys from Headscale 0.28 and later start with `hskey-auth-`. Older ones are a long run of letters and
    digits. Both work.
-3. **Give the device the key and the server's address.** Either:
-   - the setup page: **Network → Tailscale**, paste the key, type the server's address
-     (`https://headscale.example.com`) in **Headscale server**, **Join**; or
-   - Home Assistant: the [`headscale_login` action](actions.md#join-a-headscale-tailnet).
+3. **Give the device the key and the server's address.** You can do it either way:
+   - On the setup page, go to **Network → Tailscale** and paste the key. Type the server's address
+     (`https://headscale.example.com`) in **Headscale server** and choose **Join**.
+   - In Home Assistant, use the [`headscale_login` action](actions.md#join-a-headscale-tailnet).
 
-   A device that was on Tailscale's tailnet leaves it and joins the Headscale like a new device. Joining
-   again with **Headscale server** left empty moves it back to Tailscale's.
-4. **Access rules** go in Headscale's own policy file. Write the same limits as under
-   [Access rules](#access-rules): only Home Assistant reaches port 6053, and only your own devices
-   reach 8181 and 22.
+   A device that was on Tailscale's own tailnet leaves it and joins yours as a new device. To move it back,
+   join again with **Headscale server** left empty.
+4. **Put the access rules in Headscale's own policy file.** Write the same limits as under
+   [Access rules](#access-rules): only Home Assistant reaches port 6053, and only your own devices reach
+   8181 and 22.
 
-The **Tailscale status** sensor and the screen read the same as with Tailscale's server. The setup
-page also names the Headscale the device is on.
+The **Tailscale status** sensor and the screen read the same as with Tailscale's server. The setup page
+also names the Headscale the device is on.
+
+Does your Headscale use a certificate from your own certificate authority? Save that authority on the setup
+page before you join, since saving it restarts the device's software. See
+[A certificate authority of your own](setup.md#a-certificate-authority-of-your-own).
 
 ## Remote setup
 
-The setup page normally needs a press on the device, or **Let in from Home Assistant** for a browser on
-the device's home network ([setup.md](setup.md#the-setup-page)). For a device in another home:
+At home, the setup page needs a press on the device, or **Let in from Home Assistant**
+([setup.md](setup.md#the-setup-page)). For a device in another home, do this:
 
-1. Turn on **Remote setup** in Home Assistant. It opens the setup page and lets the tailnet reach it,
-   for this opening of the page only. It needs an API encryption key.
-2. Open `http://<the device's tailnet address>:8181/setup` in a browser on the tailnet. Use the
-   address (`100.x.y.z`), not the name: the page refuses a request by name from the tailnet.
-3. The page asks to be let in. **Setup page asking** in Home Assistant says where the browser is
-   asking from. If that's yours, press **Let in from Home Assistant**. The device's screen says a
-   browser was let in, so whoever is in the room knows.
-4. When you're done, turn **Remote setup** off, or just close the page. Either way every browser it
-   let in is let go, and the next time the page opens it's the house's own again.
+1. Turn on **Remote setup** in Home Assistant. It opens the setup page and lets the tailnet reach it, just for
+   this opening. It needs an API encryption key.
+2. Open `http://<the device's tailnet address>:8181/setup` in a browser on the tailnet. Use the address
+   (`100.x.y.z`). The page refuses the name.
+3. The page asks to be let in. **Setup page asking** in Home Assistant says where the browser is. If that's
+   yours, press **Let in from Home Assistant**. The device's screen says a browser was let in, so whoever is
+   in the room knows.
+4. When you're done, turn **Remote setup** off or close the page. Every browser it let in is let go. The next
+   time the page opens, only the house can reach it again.
+
+<a id="setup-page-over-the-tailnet-only"></a>
+
+## Setup page over VPN only
+
+The setup page is plain HTTP, so what you type there crosses the home Wi-Fi in clear text. That includes
+the Wi-Fi and SIP passwords and the session cookie. If the device is on a VPN, you can keep the page off the
+home network. It works with Tailscale and with the NetBird add-on.
+
+Turn on **Setup page over VPN only**. It's in Home Assistant, on the setup page's **Network** tab, and on the
+device's own settings screen under **Privacy**. It's off by default.
+
+While it's on:
+
+- Open the page from Home Assistant's **Setup page** switch or the device's settings screen, as usual. You don't
+  need **Remote setup**.
+- Browse to the VPN address on the device's screen, `http://100.x.y.z:8181/setup`. The name doesn't work.
+- Let the browser in with a press on the device, or with **Let in from Home Assistant**, which needs the API
+  encryption key.
+- On the home network, `/setup` and everything under it answers **404**. Announcements and calls between
+  devices, the camera and the screenshot page work as before.
+
+### It can't lock you out
+
+| What happens | What the device does |
+| --- | --- |
+| No VPN: first setup, the VPN is down, Tailscale is off, or the NetBird add-on is removed | The page opens on the home network, as if the switch were off. |
+| The VPN drops while the page is open | The page goes back to the home network at once. |
+| You want to turn the switch off | Use Home Assistant, the **Network** tab over the VPN, or the device's settings screen. The screen needs neither the VPN nor the page. |
+| The device has no screen | Use the switch in Home Assistant, or the setup page over the VPN. |
+
+Turning it off closes the VPN's way to the page, unless **Remote setup** is on. It also lets go of the browsers
+it let in over the VPN.
+
+The setting belongs to the device. It's never in an exported settings file, and restoring a file doesn't change
+it. Dots have no Tailscale, so they have no such switch.
+
+### How the device tells the VPN from the home network
+
+You don't need this to use the switch. It's here if you want to check how it works.
+
+- **It goes by the device's own address.** A request came over the VPN if it reached one of the device's own VPN
+  addresses, in `100.64.0.0/10` or `fd7a:115c:a1e0::/48`. The sender's address and headers don't count. A
+  request that reaches a home address is the home network, even through a VPN subnet route.
+- **Requests from the device itself** (loopback) are let through, unless they carry `X-Forwarded-For`,
+  `X-Real-IP` or `Forwarded`. Those came through a proxy, so they count as the home network and are refused.
+- **It needs a VPN interface.** Tailscale starts with `--tun=tailscale0`, and the NetBird add-on uses `netbird0`.
+  In Tailscale's userspace networking mode there's no interface, so the page would stay on the home network.
+  TECHO5 doesn't start it that way.
+
+### Packets for the VPN address from the home network
+
+Linux accepts a packet for any of its own addresses on any interface. So a computer on the same Wi-Fi could send
+packets to the device's VPN address and pass for the VPN. A firewall guard stops that.
+
+- **What it drops:** packets for the device's own VPN addresses that didn't come in on a VPN interface
+  (`tailscale*`, `netbird*`) or from the device itself (`lo`).
+- **What it leaves alone:** everything else. It matches only the device's own VPN addresses, never the whole
+  `100.64.0.0/10` range, so a home network numbered in that range isn't touched.
+- **Where it is:** a chain called `TECHO5-TSGUARD`, for IPv4 and IPv6, kept as the first rule of INPUT. The
+  device looks each minute and puts it back if something moved it. It's updated when the addresses change and
+  removed with the VPN.
+- **Until it's in:** it goes in within a minute of the VPN coming up. Until then, or if the firewall can't be
+  changed, the page opens on the home network as it does with no VPN. The setup page's HTTPS card doesn't take a
+  key over the VPN either. A guard that couldn't be built in full isn't kept, and the device tries again.
+
+As far as we know, Tailscale's own firewall rule covers a different case: packets *from* tailnet addresses that
+don't come in on its interface. We haven't checked that on a device.
 
 ## Access rules
 
-Without rules of your own, every device on your tailnet can reach those three ports. These rules let
-only your Home Assistant host reach the ESPHome connection, and only the devices of your tailnet's
-admins reach the setup page and SSH. Tag the Home Assistant host `tag:homeassistant`. A new tailnet's
-policy starts with a rule that lets everything reach everything: take that rule out, or these add
-nothing. Then adjust to taste:
+Without rules of your own, every device on your tailnet can reach those three ports. With the rules below, only
+your Home Assistant host reaches the ESPHome connection, and only your tailnet admins' devices reach the setup
+page and SSH.
+
+1. Tag the Home Assistant host `tag:homeassistant`.
+2. Take out the rule that lets everything reach everything. A new tailnet's policy starts with it, and these rules
+   add nothing while it's there.
+3. Add these, and change them to suit you:
 
 ```json
 {
@@ -141,16 +218,15 @@ nothing. Then adjust to taste:
 
 ## Good to know
 
-- **Cost on the device:** about 13 MB in every Show, Spot and Skylight image, used or not, and some
-  memory while it runs. Off, nothing runs.
-- **Voice from away goes through your Home Assistant,** so if your internet or Home Assistant is down,
-  the device far away can't answer. Its clock, alarms and timers keep working.
-- **A diagnostics bundle leaves out** the device's tailnet name and address, and your Headscale's
-  address.
-- **Turning Tailscale off** in Home Assistant from far away cuts your only way to it. Turning it back
-  on then needs somebody there: the switch on the screen.
-- **A device that goes missing** stays on your tailnet until you remove it in the admin console's
-  **Machines**. Remove it there, and it's off for good.
-- Tailscale is built from its own source by
-  [tools/linux/build-tailscaled.sh](../tools/linux/build-tailscaled.sh), pinned to a tested version.
-  Its license (BSD-3-Clause) is in the image at `/usr/share/licenses/tailscale/LICENSE`.
+- **Don't turn Tailscale off from far away.** It cuts your only way to the device. Somebody there then has to turn
+  it back on with the switch on the screen.
+- **Voice from away goes through your Home Assistant.** If your internet or Home Assistant is down, the device
+  can't answer. Its clock, alarms and timers keep working.
+- **If a device goes missing,** remove it in the admin console under **Machines**. Until you do, it stays on your
+  tailnet.
+- **It takes about 13 MB** in every Show, Spot and Skylight image, used or not. It uses some memory while it
+  runs. When it's off, nothing runs.
+- **A diagnostics bundle leaves out** the device's tailnet name and address, and your Headscale's address.
+- **We build Tailscale from its own source** with
+  [tools/linux/build-tailscaled.sh](../tools/linux/build-tailscaled.sh), pinned to a tested version. Its license
+  (BSD-3-Clause) is in the image at `/usr/share/licenses/tailscale/LICENSE`.

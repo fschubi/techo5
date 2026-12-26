@@ -3,6 +3,7 @@
 package display
 
 import (
+	"bytes"
 	"fmt"
 	"image"
 	"image/color"
@@ -125,6 +126,12 @@ func TestRoundScenesDraw(t *testing.T) {
 		"nowplaying-paused": {now: at, phase: "idle", nowPlaying: true, paused: true, radio: home.Radio{Chosen: "Morning News"}},
 		"nowplaying-music-assistant": {now: at, phase: "idle", nowPlaying: true, playing: true,
 			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true}},
+		"nowplaying-modes-off": {now: at, phase: "idle", nowPlaying: true, playing: true,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true,
+				Modes: home.PlayModes{Entity: "media_player.kitchen", CanShuffle: true, CanRepeat: true, Repeat: "off"}}},
+		"nowplaying-modes-on": {now: at, phase: "idle", nowPlaying: true, playing: true,
+			radio: home.Radio{Playing: true, Now: "Music Assistant", Title: "Some Jazz", Artist: "The Quartet", Music: true,
+				Modes: home.PlayModes{Entity: "media_player.kitchen", CanShuffle: true, CanRepeat: true, Shuffle: true, Repeat: "one"}}},
 		"nowplaying-music-assistant-radio": {now: at, phase: "idle", nowPlaying: true, playing: true,
 			radio: home.Radio{Playing: true, Now: "Music Assistant  ·  YES 933", Title: "Take It Easy", Artist: "Eagles", Music: true}},
 		"radio-list":    {now: at, phase: "idle", playing: true, menuOpen: true, menuMode: modeRadio, radioSel: 2, radio: home.Radio{Configured: true, Source: "local", Sources: 2, Now: "KXYZ 101.1", Stations: []string{"KAAA 90.1", "KXYZ 101.1", "The Mountain 99.5 Classic Rock and More", "KBBB 104.3"}}},
@@ -320,6 +327,27 @@ func TestRoundScenesDraw(t *testing.T) {
 			eq: &eqView{level: night, peak: nightPk, night: true, style: style, phase: "replying"}}
 	}
 
+	// Slideshow pass 2 previews: long-press hide sheet (screensaver and background), memories collage,
+	// and memory single photo caption.
+	spotPhoto := image.NewRGBA(image.Rect(0, 0, side, side))
+	for y := range side {
+		for x := range side {
+			spotPhoto.SetRGBA(x, y, color.RGBA{uint8(x * 200 / side), uint8(y * 160 / side), 110, 255})
+		}
+	}
+	scenes["slideshow-hide-sheet"] = roundScene{now: at, phase: "idle",
+		slideshowScreensaver: spotPhoto, slideshowOverlay: config.SlideshowOverlayOff,
+		photoHide: &photoHideView{photoID: "media-source://media_source/local/trips/p1.jpg", folderID: "media-source://media_source/local/trips"}}
+	scenes["slideshow-hide-sheet-bg"] = roundScene{now: at, phase: "idle", weather: sky,
+		slideshow: spotPhoto,
+		photoHide: &photoHideView{photoID: "media-source://media_source/local/trips/p1.jpg", folderID: "media-source://media_source/local/trips", fromBg: true}}
+	scenes["slideshow-collage"] = roundScene{now: at, phase: "idle",
+		slideshowScreensaver: spotPhoto, slideshowOverlay: config.SlideshowOverlayOff,
+		slideshowCollageTitle: home.CollageTitle("en", []int{2023, 2020, 2018})}
+	scenes["slideshow-memory-caption"] = roundScene{now: at, phase: "idle",
+		slideshowScreensaver: spotPhoto, slideshowOverlay: config.SlideshowOverlayOff,
+		slideshowCaptions: []home.PhotoCaption{{Place: "Omaha", When: time.Date(2018, 9, 16, 12, 0, 0, 0, time.Local), YearsAgo: 8}}}
+
 	dir := os.Getenv("SPOT_PREVIEW")
 	for name, s := range scenes {
 		img := image.NewRGBA(image.Rect(0, 0, side, side))
@@ -445,5 +473,63 @@ func TestSpotMusicLabelFallsBackToStation(t *testing.T) {
 	}
 	if got, want := r.musicLabel("PLAYING", "Music Assistant"), "PLAYING · MUSIC ASSISTANT"; got != want {
 		t.Errorf("musicLabel(plain) = %q, want %q", got, want)
+	}
+}
+
+// On the Spot, a reading with temperature and no condition (#1039) renders the temperature centered
+// without a stray cloud icon or "unknown" text on both the clock face and the weather face.
+func TestSpotWeatherEmptyConditionRendersWithoutIcon(t *testing.T) {
+	previewFont(t)
+
+	iconImg := image.NewRGBA(image.Rect(0, 0, 120, 120))
+	blank := append([]byte(nil), iconImg.Pix...)
+	ir := newRoundRenderer(iconImg)
+	for _, cond := range []string{"", "unknown", "unavailable"} {
+		ir.weatherIcon(cond, 60, 60, 24)
+		if !bytes.Equal(iconImg.Pix, blank) {
+			t.Errorf("weatherIcon(%q) painted pixels on a blank canvas", cond)
+		}
+	}
+	ir.weatherIcon("cloudy", 60, 60, 24)
+	if bytes.Equal(iconImg.Pix, blank) {
+		t.Error("weatherIcon(\"cloudy\") painted nothing")
+	}
+
+	at := time.Date(2026, 9, 16, 14, 7, 0, 0, time.Local)
+	drawSpot := func(s roundScene) []byte {
+		img := image.NewRGBA(image.Rect(0, 0, side, side))
+		faceState.set = false
+		newRoundRenderer(img).draw(s)
+		return img.Pix
+	}
+
+	clockNone := drawSpot(roundScene{now: at, phase: "idle", style: styleFacts{chosen: true}})
+	clockTempOnly := drawSpot(roundScene{now: at, phase: "idle", style: styleFacts{chosen: true}, weather: home.Weather{Temp: "72°"}})
+	clockUnknown := drawSpot(roundScene{now: at, phase: "idle", style: styleFacts{chosen: true}, weather: home.Weather{Condition: "unknown", Temp: "72°"}})
+	clockCloudy := drawSpot(roundScene{now: at, phase: "idle", style: styleFacts{chosen: true}, weather: home.Weather{Condition: "cloudy", Temp: "72°"}})
+
+	if bytes.Equal(clockTempOnly, clockNone) {
+		t.Error("Spot clock with temperature and empty condition drew no temperature")
+	}
+	if !bytes.Equal(clockTempOnly, clockUnknown) {
+		t.Error("Spot clock rendered unknown condition differently from empty condition")
+	}
+	if bytes.Equal(clockTempOnly, clockCloudy) {
+		t.Error("Spot clock with empty condition matched cloudy rendering")
+	}
+
+	pageTempOnly := drawSpot(roundScene{now: at, phase: "idle", menuOpen: true, menuMode: modeWeather, weather: home.Weather{Temp: "72°"}})
+	pageUnknown := drawSpot(roundScene{now: at, phase: "idle", menuOpen: true, menuMode: modeWeather, weather: home.Weather{Condition: "unknown", Temp: "72°"}})
+	pageCloudy := drawSpot(roundScene{now: at, phase: "idle", menuOpen: true, menuMode: modeWeather, weather: home.Weather{Condition: "cloudy", Temp: "72°"}})
+	pageEmpty := drawSpot(roundScene{now: at, phase: "idle", menuOpen: true, menuMode: modeWeather})
+
+	if bytes.Equal(pageTempOnly, pageEmpty) {
+		t.Error("Spot weather face with temperature and empty condition fell back to empty state")
+	}
+	if !bytes.Equal(pageTempOnly, pageUnknown) {
+		t.Error("Spot weather face rendered unknown condition differently from empty condition")
+	}
+	if bytes.Equal(pageTempOnly, pageCloudy) {
+		t.Error("Spot weather face with empty condition matched cloudy rendering")
 	}
 }

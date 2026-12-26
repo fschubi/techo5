@@ -79,6 +79,10 @@ type Engine struct {
 	// OnDetect runs on a detection, off the audio path.
 	OnDetect func(slot int)
 
+	// OnVendorStop runs, off the audio path, when a vendor backend reports STOP right after its
+	// accepted wake word.
+	OnVendorStop func(id string)
+
 	// OnNearMiss runs when an utterance peaked over NearMiss and fell away without firing, with the peak
 	// it reached, off the audio path. A near miss is the only sign the device gets that somebody tried
 	// and was not heard, which is the one moment when getting out of their way is worth something.
@@ -179,6 +183,8 @@ type slot struct {
 	// is playing, and a threshold read then carries the canceller's slack (thresholdFor), which is not
 	// what the word had to reach.
 	crossCutoff float64
+	// wordEnded is when the word of the crossing ended, zero when its engine does not say (endBackend).
+	wordEnded time.Time
 
 	// candidate is an utterance over Candidate and under the threshold so far: when it went over, and
 	// the highest it has reached.
@@ -231,9 +237,10 @@ func (e *Engine) Start(context.Context) error {
 // Close drops the engines and everything loaded in them.
 func (e *Engine) Close() error {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	e.reset()
+	e.mu.Unlock()
+
+	awaitVendorStops()
 	return nil
 }
 
@@ -428,6 +435,18 @@ func (e *Engine) Detection(n int) (probability, cutoff float64) {
 		return 0, 0
 	}
 	return e.slots[n].crossing, e.slots[n].crossCutoff
+}
+
+// WordEnded is when the word of a slot's latest detection ended, or the zero time when its engine does not
+// say: only Amazon's does.
+func (e *Engine) WordEnded(n int) time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if n < 0 || n >= len(e.slots) {
+		return time.Time{}
+	}
+	return e.slots[n].wordEnded
 }
 
 // Margin is how far a slot's latest detection crossed over the cutoff it was judged against, so that words
@@ -659,6 +678,18 @@ func (e *Engine) score(frame []int16, source *mic.Source) {
 		}
 		e.judge(i, s, score, now, source)
 	}
+	for _, b := range e.backends {
+		sb, ok := b.(stopBackend)
+		if !ok {
+			continue
+		}
+		for _, id := range sb.stopped() {
+			if e.OnVendorStop != nil {
+				id := id
+				safe.Go("vendor wake stop", func() { e.OnVendorStop(id) })
+			}
+		}
+	}
 }
 
 // dropFailed takes the wake words a backend gave up on during feed out of their slots, so a slot does
@@ -785,6 +816,10 @@ func (e *Engine) judge(n int, s *slot, score float64, now time.Time, source *mic
 	// Feedback fires now; the peak is only for the log, and the slot settles when the hold ends.
 	s.holding, s.holdEnds = true, now.Add(Hold)
 	s.crossing, s.peak, s.crossCutoff = score, score, cutoff
+	s.wordEnded = time.Time{}
+	if b, ok := e.backends[s.model.Kind].(endBackend); ok {
+		s.wordEnded = b.endedAt(s.model.ID)
+	}
 	for _, k := range e.keepers {
 		k.fired(n)
 	}

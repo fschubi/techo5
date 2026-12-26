@@ -33,6 +33,9 @@ type device struct {
 	audio map[string]*played // the track each add-on started last, by add-on
 }
 
+// NowPlaying takes an audio.play add-on's now playing (nowplaying.go).
+func (d *device) NowPlaying(id string, n addonapi.NowPlaying) error { return d.host.nowPlaying(id, n) }
+
 // AddonEvent is the event an add-on's event.fire puts on Home Assistant's bus.
 const AddonEvent = "esphome.techo5_addon"
 
@@ -41,7 +44,7 @@ func (d *device) Info() addonapi.Device {
 	w, h := screenW, screenH
 	screenMu.Unlock()
 	l := deviceLocale()
-	return addonapi.Device{Family: addons.Family(), Board: layout.Board, Width: w, Height: h, Language: language(),
+	return addonapi.Device{Family: addons.Family(), Board: layout.Board, Name: config.Get().Device.Name, Width: w, Height: h, Language: language(),
 		Version: layout.Version, TimeZone: l.TimeZone, Clock24: l.Clock24, Units: l.Units, TextSize: l.TextSize}
 }
 

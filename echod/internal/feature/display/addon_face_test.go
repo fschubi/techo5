@@ -69,7 +69,7 @@ func (h *fakeFaceHost) lastState() (addonFaceFrame, bool) {
 
 func useFaceHost(t *testing.T) (*fakeFaceHost, *Display, *esphome.Select) {
 	t.Helper()
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	h := &fakeFaceHost{loaded: true, audio: map[string]bool{}, radio: map[string]bool{}}
 	d := &Display{poke: make(chan struct{}, 1)}
 	sel := clockStyleSelect(d)
@@ -349,4 +349,13 @@ func TestAddonFaceScrollResetsWhenAddonChanges(t *testing.T) {
 	if v := d.addonFaceNow(sh, "face_b", at); v == nil || v.scrolls[0] != 0 {
 		t.Fatalf("face_b after new Set kept scroll: %+v", v)
 	}
+}
+
+// standInTurn counts the voice turns a tap would start.
+func standInTurn(t *testing.T) *int {
+	t.Helper()
+	was, n := tapStartsTurn, 0
+	tapStartsTurn = func() { n++ }
+	t.Cleanup(func() { tapStartsTurn = was })
+	return &n
 }

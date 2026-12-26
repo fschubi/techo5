@@ -54,18 +54,34 @@ const (
 // voice.transcripts capabilities) and Home Assistant reads and calls (ha.read and ha.call), and
 // "hold1", holding the screen (screen.hold), "turn1", a look for the turn screen (turn.style),
 // "turn2", turn2 pack fields beside turn.style (heading, words, font, pack fps), "skin1", a skin for
-// the whole screen (screen.skin), "face1", an add-on's page as the home screen (screen.face),
+// the whole screen (screen.skin), "face1", an add-on's page as the home screen (screen.face), "standin1", an add-on's page in place of one
+// of the device's own (screen.standin, stands_in),
 // "device1", stage 4: the buttons, the device's state and its alarms (buttons, device.state,
 // alarms.read), which a version with voice.events may also require for the turn and near_miss events,
 // "page1", the page's options: the whole screen (screen.full) and no tile in the drawer ("drawer":
 // false), "card1", the card's forms (a line card, "form": "line"), which a version with the screen
 // may require, "sound1", add-on tone filters (sound.tone, #927), on every device, "radio1", the
 // device's built-in radio (radio.control), on the Shows and the Spot, and "look1", picture layouts
-// (canvas root blocks on screen.face or screen.full pages, "looks": true), and "mic1", room audio
-// (mic.listen, docs/mic1-plan.md), on every device. A version that
+// (canvas root blocks on screen.face or screen.full pages, "looks": true), "mic1", room audio
+// (mic.listen, docs/mic1-plan.md), on every device, "wake1", add-on wake words (wake.detect,
+// docs/addon-wake-plan.md), on every device, "boards2", naming a board added to Boards
+// after the first list (newerBoards: the ThinkSmart View, the Dot 4 and the Dot 5), which an older
+// device would refuse the whole catalog for, "boards3", likewise for the boards added after those
+// (newerBoards3: the Echo 4th gen), which a device that knows boards2 would still refuse, "boards4", likewise
+// again (newerBoards4: the 2019 Echo Dot 3rd gen), and "audio1", an add-on's own audio (audio.play), on
+// every device, and "category1", an entity's category (Entity.Category), which an older device would
+// refuse the manifest for, "text1", a text entity, a domain an older device does not know, and
+// "place1", the page of the device the entities are on (Version.Place), "upload1", sounds the owner
+// uploads for the add-on on its card (sound.upload), on every device, "calendar1", reading the
+// calendars this device shows (calendar.read), on every device, and "nowplaying1", what an add-on's
+// own audio plays shown with its buttons (nowplaying), "assistant1", commands the device's voice
+// assistant may call (assistant), and "answer1", the entities an answer is about (answer.entities,
+// answer.control), on every device, and "camera1", showing the cameras the owner ticks for it
+// (camera.view), on the Shows and the Spot, and "listen1", listening on after an answer it gives the
+// voice assistant (listen.longer), on every device. A version that
 // requires anything else is for a newer TECHO5, and is skipped. Each feature here is a field a version may use only when it requires the
 // feature: a device before stage 2 does not know the screen capability, and would refuse the catalog.
-var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelTurn2, addonapi.LevelSkin1, addonapi.LevelFace1, addonapi.LevelLibrary1, addonapi.LevelDevice1, addonapi.LevelPage1, addonapi.LevelCard1, addonapi.LevelSound1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelMic1}
+var Features = []string{"files", addonapi.LevelAPI1, addonapi.LevelScreen1, addonapi.LevelVoice1, addonapi.LevelHold1, addonapi.LevelPanel1, addonapi.LevelVideoStream1, addonapi.LevelTmp1, addonapi.LevelTurn1, addonapi.LevelTurn2, addonapi.LevelSkin1, addonapi.LevelFace1, addonapi.LevelStandin1, addonapi.LevelLibrary1, addonapi.LevelDevice1, addonapi.LevelPage1, addonapi.LevelCard1, addonapi.LevelSound1, addonapi.LevelVolume1, addonapi.LevelClaim1, addonapi.LevelWeather1, addonapi.LevelCalendar1, addonapi.LevelUpload1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelLook2, addonapi.LevelMic1, addonapi.LevelWake1, addonapi.LevelAudio1, addonapi.LevelCategory1, addonapi.LevelText1, addonapi.LevelPlace1, featureBoards2, featureBoards3, featureBoards4, addonapi.LevelNowPlaying1, addonapi.LevelAssistant1, addonapi.LevelAnswer1, addonapi.LevelCamera1, addonapi.LevelListen1}
 
 // Catalog is the whole file.
 type Catalog struct {
@@ -165,6 +181,16 @@ type Version struct {
 	// than refusing its canvas scenes at runtime.
 	Looks bool `json:"looks,omitempty"`
 
+	// Place ("place1") is the page of the device in Home Assistant the add-on's entities go on
+	// (addonapi.Pages), as its addon.json says (Manifest.Place). The signed catalog gives it, so which
+	// add-ons are on a page of the device's own is decided where they are listed.
+	Place string `json:"place,omitempty"`
+
+	// StandsIn names the device's pages the add-on can stand in for, as its addon.json says
+	// (Manifest.StandsIn; requires "standin1"): for now only "weather", the forecast page. The
+	// consent screen says so, and the owner still chooses it on the page's select.
+	StandsIn []string `json:"stands_in,omitempty"`
+
 	// API is the add-on API level the version speaks, as its addon.json says (requires "api1"), and
 	// Capabilities what it uses of it, each a line on the consent screen. Commands are the names of the
 	// commands it declares and Entities its entities as domain.id ("sensor.step"), which the consent
@@ -182,6 +208,11 @@ type Version struct {
 	// Libraries are the library folders it asks for, as its addon.json lists them (requires
 	// "library1"), each named with what it is for on the consent screen.
 	Libraries []addonapi.LibraryUse `json:"libraries,omitempty"`
+
+	// Assistant is the commands the device's voice assistant may call and what they send out, as its
+	// addon.json says (requires "assistant1"), named on the consent screen. A reviewer checks what it
+	// says of what is sent out against what the add-on does.
+	Assistant *addonapi.Assistant `json:"assistant,omitempty"`
 
 	// Icon is the add-on's mark on the device's screen (its tile under the Add-ons tab, its item on the
 	// Spot's dial, its page's name bar and its card's label), a Material Design Icons name as Home
@@ -260,7 +291,7 @@ func FilesMB(files []File) int64 {
 
 // validFiles checks a version's extra files: for an architecture it has a binary for, each a plain
 // name given once, pinned, a few of them and not too large; and the same names for every build.
-func (v Version) validFiles(what string) error {
+func (v Version) validFiles(what string, link linkRule) error {
 	var first []string
 	firstArch := ""
 	for _, arch := range Arches {
@@ -289,7 +320,7 @@ func (v Version) validFiles(what string) error {
 				}
 			}
 			seen[f.Name] = true
-			if err := pinned(f.Binary); err != nil {
+			if err := pinned(f.Binary, link); err != nil {
 				return fmt.Errorf("catalog: %s's extra file %s for %s: %w", what, f.Name, arch, err)
 			}
 			// Each one is held to the cap on its own before it is added: a few sizes near 2^63 would
@@ -338,10 +369,33 @@ var Families = []string{"show", "spot", "dot"}
 
 // Boards are the boards a version can name, by family.
 var Boards = map[string][]string{
-	"show": {"cronos", "checkers", "crown", "athena", "skylight"},
+	"show": {"cronos", "checkers", "crown", "athena", "skylight", "thinksmart"},
 	"spot": {"rook"},
-	"dot":  {"biscuit", "radar", "donut", "cupcake"},
+	"dot":  {"biscuit", "radar", "donut", "cupcake", "brownie", "cannoli", "churro", "laser", "crumpet"},
 }
+
+// newerBoards joined Boards after devices shipped with the first list. A device from before them
+// refuses a catalog that has a version naming one, so such a version requires featureBoards2 and an
+// older device skips just that version.
+var newerBoards = []string{"thinksmart", "brownie", "cannoli", "churro"}
+
+// featureBoards2 is the feature a version requires when it names one of newerBoards.
+const featureBoards2 = "boards2"
+
+// newerBoards3 joined Boards after devices shipped knowing boards2 and newerBoards: such a device would
+// refuse a catalog with a version naming one, so that version requires featureBoards3 and the device
+// skips it.
+var newerBoards3 = []string{"laser"}
+
+// featureBoards3 is the feature a version requires when it names one of newerBoards3.
+const featureBoards3 = "boards3"
+
+// newerBoards4 joined Boards after devices shipped knowing boards3 and newerBoards3, so a version naming
+// one requires featureBoards4, for the same reason.
+var newerBoards4 = []string{"crumpet"}
+
+// featureBoards4 is the feature a version requires when it names one of newerBoards4.
+const featureBoards4 = "boards4"
 
 // Arches are the architectures a binary can be for.
 var Arches = []string{"arm", "arm64"}
@@ -361,6 +415,7 @@ var Reserved = []Port{
 	{Proto: "tcp", Port: 8940}, {Proto: "tcp", Port: 8181}, {Proto: "tcp", Port: 5000}, {Proto: "udp", From: 6001, To: 6010},
 	{Proto: "tcp", Port: 4070}, {Proto: "tcp", Port: 8554}, {Proto: "udp", Port: 3702}, {Proto: "udp", Port: 1900},
 	{Proto: "tcp", Port: 7000}, {Proto: "udp", From: 319, To: 320}, {Proto: "udp", Port: 68}, {Proto: "udp", Port: 546},
+	{Proto: "tcp", Port: 8443},
 }
 
 // Parse reads a catalog, as a device does, and checks every entry in it, refusing the whole file for
@@ -438,8 +493,9 @@ func dropUnknown(b []byte, skip bool) ([]byte, map[int][]string, error) {
 		seen := map[string]bool{}
 		for _, v := range versions {
 			var peek struct {
-				Version  string   `json:"version"`
-				Requires []string `json:"requires"`
+				Version  string          `json:"version"`
+				Requires []string        `json:"requires"`
+				Place    json.RawMessage `json:"place"`
 			}
 			if err := json.Unmarshal(v, &peek); err != nil {
 				return nil, nil, fmt.Errorf("catalog: add-on %d's versions: %w", i+1, err)
@@ -452,6 +508,10 @@ func dropUnknown(b []byte, skip bool) ([]byte, map[int][]string, error) {
 			seen[peek.Version] = true
 			unknown := slices.DeleteFunc(slices.Clone(peek.Requires), func(f string) bool { return slices.Contains(Features, f) })
 			if len(unknown) == 0 {
+				// A device without place1 refuses the whole catalog for the key, whatever it holds.
+				if emptyValue(peek.Place) {
+					return nil, nil, fmt.Errorf(`catalog: %s %s has an empty "place"; leave the key out`, id, peek.Version)
+				}
 				kept = append(kept, v)
 				continue
 			}
@@ -533,7 +593,11 @@ func (c Catalog) Valid() error {
 }
 
 // valid checks one add-on and every version of it, in a catalog of the format given.
-func (a Addon) valid(format int) error {
+func (a Addon) valid(format int) error { return a.validWith(format, webLink) }
+
+// validWith is valid with the rule its downloads' links are held to: webLink for the catalog, and for an
+// entry of the owner's own fetched from their network, plainLink (ParseEntry).
+func (a Addon) validWith(format int, link linkRule) error {
 	switch {
 	case !ValidID(a.ID):
 		return fmt.Errorf("catalog: %q is not an add-on id (lowercase letters, digits and dashes)", a.ID)
@@ -556,14 +620,16 @@ func (a Addon) valid(format int) error {
 			return fmt.Errorf("catalog: %s %s is listed twice", a.ID, v.Version)
 		}
 		seen[v.Version] = true
-		if err := v.valid(a.ID, format); err != nil {
+		if err := v.validWith(a.ID, format, link); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (v Version) valid(id string, format int) error {
+func (v Version) valid(id string, format int) error { return v.validWith(id, format, webLink) }
+
+func (v Version) validWith(id string, format int, link linkRule) error {
 	what := id + " " + v.Version
 	if err := update.ValidVersion(v.Version); err != nil {
 		return fmt.Errorf("catalog: %s: %w", what, err)
@@ -594,15 +660,15 @@ func (v Version) valid(id string, format int) error {
 		if !slices.Contains(Arches, arch) {
 			return fmt.Errorf("catalog: %s has a binary for %q, which is not an architecture (%s)", what, arch, strings.Join(Arches, ", "))
 		}
-		if err := pinned(b); err != nil {
+		if err := pinned(b, link); err != nil {
 			return fmt.Errorf("catalog: %s's %s binary: %w", what, arch, err)
 		}
 	}
-	if err := v.validFiles(what); err != nil {
+	if err := v.validFiles(what, link); err != nil {
 		return err
 	}
 	if v.Manifest != nil {
-		if err := pinned(*v.Manifest); err != nil {
+		if err := pinned(*v.Manifest, link); err != nil {
 			return fmt.Errorf("catalog: %s's manifest: %w", what, err)
 		}
 	}
@@ -610,6 +676,9 @@ func (v Version) valid(id string, format int) error {
 		return fmt.Errorf("catalog: %s: %w", what, err)
 	}
 	if err := v.validAPI(); err != nil {
+		return fmt.Errorf("catalog: %s: %w", what, err)
+	}
+	if err := v.Assistant.ValidAssistantTools(id); err != nil {
 		return fmt.Errorf("catalog: %s: %w", what, err)
 	}
 	if err := v.validIcon(); err != nil {
@@ -623,6 +692,9 @@ func (v Version) valid(id string, format int) error {
 	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapScreenSkin) {
 		return fmt.Errorf("catalog: %s uses the screen.skin capability, and names the dot, which has no screen", what)
 	}
+	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapScreenStandIn) {
+		return fmt.Errorf("catalog: %s uses the %s capability, and names the dot, which has no screen", what, addonapi.CapScreenStandIn)
+	}
 	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapScreenFace) {
 		return fmt.Errorf("catalog: %s uses the %s capability, and names the dot, which has no screen", what, addonapi.CapScreenFace)
 	}
@@ -635,6 +707,10 @@ func (v Version) valid(id string, format int) error {
 	// not for it, and its owner would be asked to agree to a radio the device does not have.
 	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapRadioControl) {
 		return fmt.Errorf("catalog: %s uses the %s capability, and names the dot, which has no radio page", what, addonapi.CapRadioControl)
+	}
+	// Nor a screen to show a camera on.
+	if _, dot := v.MinTECHO5["dot"]; dot && slices.Contains(v.Capabilities, addonapi.CapCameraView) {
+		return fmt.Errorf("catalog: %s uses the %s capability, and names the dot, which has no screen", what, addonapi.CapCameraView)
 	}
 	// A version that names the skylight and holds the screen is refused: the Skylight's volume keys share
 	// one ADC channel and are never reported down together, so a held screen could not be released from
@@ -652,10 +728,21 @@ func (v Version) valid(id string, format int) error {
 		return fmt.Errorf("catalog: %s runs as root and sets tmp_mb", what)
 	case Hidden(v.Drawer) && !slices.Contains(v.Capabilities, addonapi.CapScreen):
 		return fmt.Errorf(`catalog: %s says "drawer": false, and has no page (the screen capability)`, what)
+	case v.Place != "" && !slices.Contains(addonapi.Pages, v.Place):
+		return fmt.Errorf("catalog: %s places the add-on on %q, which is not one of %s", what, v.Place, strings.Join(addonapi.Pages, ", "))
+	case v.Place != "" && len(v.Entities) == 0 && len(v.Commands) == 0:
+		return fmt.Errorf(`catalog: %s sets "place" and lists no entities or commands`, what)
 	case v.Looks && !slices.Contains(v.Capabilities, addonapi.CapScreenFace) && !slices.Contains(v.Capabilities, addonapi.CapScreenFull):
 		return fmt.Errorf(`catalog: %s says "looks": true, which needs %s or %s`, what, addonapi.CapScreenFace, addonapi.CapScreenFull)
+	case slices.Contains(v.Capabilities, addonapi.CapScreenStandIn) && len(v.StandsIn) == 0:
+		return fmt.Errorf(`catalog: %s uses the %s capability and names no page in "stands_in"`, what, addonapi.CapScreenStandIn)
+	case len(v.StandsIn) > 0 && !slices.Contains(v.Capabilities, addonapi.CapScreenStandIn):
+		return fmt.Errorf(`catalog: %s names "stands_in", which needs the %s capability`, what, addonapi.CapScreenStandIn)
 	case v.DiskMB <= 0:
 		return fmt.Errorf("catalog: %s gives no disk use", what)
+	}
+	if err := addonapi.ValidStandsIn(v.StandsIn); err != nil {
+		return fmt.Errorf("catalog: %s: %w", what, err)
 	}
 	return nil
 }
@@ -677,11 +764,17 @@ func (v Version) uses() []string {
 		len(v.HARead) > 0 || len(v.HACall) > 0 {
 		f = append(f, addonapi.LevelVoice1)
 	}
+	if slices.Contains(v.Capabilities, addonapi.CapAnswerEntities) {
+		f = append(f, addonapi.LevelAnswer1)
+	}
 	if slices.Contains(v.Capabilities, addonapi.CapScreenHold) {
 		f = append(f, addonapi.LevelHold1)
 	}
 	if slices.Contains(v.Capabilities, addonapi.CapPanel) {
 		f = append(f, addonapi.LevelPanel1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapVideoStream) {
+		f = append(f, addonapi.LevelVideoStream1)
 	}
 	if v.TmpMB > 0 {
 		f = append(f, addonapi.LevelTmp1)
@@ -692,8 +785,44 @@ func (v Version) uses() []string {
 	if slices.Contains(v.Capabilities, addonapi.CapSoundTone) {
 		f = append(f, addonapi.LevelSound1)
 	}
+	if slices.Contains(v.Capabilities, addonapi.CapVolumeSet) {
+		f = append(f, addonapi.LevelVolume1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapButtonsClaim) {
+		f = append(f, addonapi.LevelClaim1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapWeatherRead) {
+		f = append(f, addonapi.LevelWeather1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapCalendarRead) {
+		f = append(f, addonapi.LevelCalendar1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapCameraView) {
+		f = append(f, addonapi.LevelCamera1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapListenLonger) {
+		f = append(f, addonapi.LevelListen1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapSoundUpload) {
+		f = append(f, addonapi.LevelUpload1)
+	}
 	if slices.Contains(v.Capabilities, addonapi.CapMicListen) {
 		f = append(f, addonapi.LevelMic1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapWakeDetect) {
+		f = append(f, addonapi.LevelWake1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapAudioPlay) {
+		f = append(f, addonapi.LevelAudio1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapNowPlaying) {
+		f = append(f, addonapi.LevelNowPlaying1)
+	}
+	if slices.Contains(v.Capabilities, addonapi.CapAssistant) || v.Assistant != nil {
+		f = append(f, addonapi.LevelAssistant1)
+	}
+	if slices.ContainsFunc(v.Entities, func(e string) bool { return strings.HasPrefix(e, addonapi.DomainText+".") }) {
+		f = append(f, addonapi.LevelText1)
 	}
 	if slices.Contains(v.Capabilities, addonapi.CapScreenSkin) {
 		f = append(f, addonapi.LevelSkin1)
@@ -701,11 +830,17 @@ func (v Version) uses() []string {
 	if slices.Contains(v.Capabilities, addonapi.CapScreenFace) {
 		f = append(f, addonapi.LevelFace1)
 	}
+	if slices.Contains(v.Capabilities, addonapi.CapScreenStandIn) || len(v.StandsIn) > 0 {
+		f = append(f, addonapi.LevelStandin1)
+	}
 	if slices.Contains(v.Capabilities, addonapi.CapRadioControl) {
 		f = append(f, addonapi.LevelRadio1)
 	}
 	if slices.Contains(v.Capabilities, addonapi.CapScreenFull) || Hidden(v.Drawer) {
 		f = append(f, addonapi.LevelPage1)
+	}
+	if v.Place != "" {
+		f = append(f, addonapi.LevelPlace1)
 	}
 	if v.Looks {
 		f = append(f, addonapi.LevelLook1)
@@ -716,6 +851,24 @@ func (v Version) uses() []string {
 	if slices.Contains(v.Capabilities, addonapi.CapButtons) || slices.Contains(v.Capabilities, addonapi.CapDeviceState) ||
 		slices.Contains(v.Capabilities, addonapi.CapAlarmsRead) {
 		f = append(f, addonapi.LevelDevice1)
+	}
+	for _, b := range v.Boards {
+		if slices.Contains(newerBoards, b) {
+			f = append(f, featureBoards2)
+			break
+		}
+	}
+	for _, b := range v.Boards {
+		if slices.Contains(newerBoards3, b) {
+			f = append(f, featureBoards3)
+			break
+		}
+	}
+	for _, b := range v.Boards {
+		if slices.Contains(newerBoards4, b) {
+			f = append(f, featureBoards4)
+			break
+		}
 	}
 	return f
 }
@@ -733,6 +886,14 @@ func (v Version) mayRequire(f string) bool {
 		return slices.Contains(v.Capabilities, addonapi.CapTurnStyle)
 	case addonapi.LevelCard1:
 		return slices.Contains(v.Capabilities, addonapi.CapScreen)
+	case addonapi.LevelLook2:
+		// A picture that takes a tap is in a canvas scene, which the catalog cannot see: a version with
+		// looks may say it needs one.
+		return v.Looks
+	case addonapi.LevelCategory1:
+		// Only the manifest lists categories, so the catalog cannot infer it; Manifest.Matches holds
+		// the manifest to it.
+		return len(v.Entities) > 0
 	}
 	return false
 }
@@ -803,7 +964,7 @@ var refPattern = regexp.MustCompile(`^[a-z_]+\.[a-z][a-z0-9_]{0,31}$`)
 // the capabilities, and the commands and entities there exactly when their capabilities are.
 func (v Version) validAPI() error {
 	declares := len(v.Capabilities) > 0 || len(v.Commands) > 0 || len(v.Entities) > 0 || len(v.HARead) > 0 || len(v.HACall) > 0 ||
-		len(v.Libraries) > 0
+		len(v.Libraries) > 0 || v.Assistant != nil
 	switch {
 	case v.API == 0 && declares:
 		return errors.New("it lists capabilities, commands or entities without an api level")
@@ -833,6 +994,11 @@ func (v Version) validAPI() error {
 		return errors.New("ha_call is listed with the ha.call capability, and only with it")
 	case has(addonapi.CapLibraryRead) != (len(v.Libraries) > 0):
 		return errors.New("libraries are listed with the library.read capability, and only with it")
+	case has(addonapi.CapAssistant) != (v.Assistant != nil):
+		return errors.New("assistant is listed with the assistant capability, and only with it")
+	}
+	if err := v.Assistant.Valid(v.Commands); err != nil {
+		return err
 	}
 	if err := addonapi.ValidLibraryUses(v.Libraries); err != nil {
 		return err
@@ -906,10 +1072,14 @@ func (v Version) namesBoard(board string) bool {
 	return false
 }
 
-// pinned is a download described well enough to be checked: an https link, a hash and a size.
-func pinned(b update.Binary) error {
+// linkRule is what a download's link is held to.
+type linkRule func(string) bool
+
+// pinned is a download described well enough to be checked: a link (https, by the catalog's rule), a
+// hash and a size.
+func pinned(b update.Binary, link linkRule) error {
 	switch {
-	case !webLink(b.URL):
+	case !link(b.URL):
 		return errors.New("its url is not an https link")
 	case len(b.SHA256) != 64 || strings.Trim(b.SHA256, "0123456789abcdef") != "":
 		return errors.New("its sha256 is not 64 lowercase hex characters")
@@ -1116,6 +1286,10 @@ type Asks struct {
 	// Libraries are the library folders' uses, as "id: what it is for"; a new or changed use asks
 	// again.
 	Libraries []string `json:"libraries,omitempty"`
+	// Assistant is the commands the voice assistant may call, and Sends what they send out and to whom:
+	// other words for it ask again, whatever they say.
+	Assistant []string `json:"assistant,omitempty"`
+	Sends     string   `json:"sends,omitempty"`
 }
 
 // FilePin is an extra file as it was agreed to.
@@ -1128,7 +1302,10 @@ type FilePin struct {
 func (v Version) Asks(arch string) Asks {
 	a := Asks{Ports: slices.Clone(v.Ports), Root: v.Root, Capabilities: slices.Clone(v.Capabilities),
 		Commands: slices.Clone(v.Commands), Entities: slices.Clone(v.Entities),
-		HARead: slices.Clone(v.HARead), HACall: slices.Clone(v.HACall)}
+		HARead: slices.Clone(v.HARead), HACall: slices.Clone(v.HACall), Assistant: v.Assistant.Names()}
+	if v.Assistant != nil {
+		a.Sends = v.Assistant.Sends
+	}
 	for _, u := range v.Libraries {
 		a.Libraries = append(a.Libraries, u.ID+": "+u.For)
 	}
@@ -1197,7 +1374,42 @@ func (a Asks) More(before Asks) []string {
 			more = append(more, "a library folder for "+l)
 		}
 	}
+	for _, c := range a.Assistant {
+		if !slices.Contains(before.Assistant, c) {
+			more = append(more, "the assistant running "+c)
+		}
+	}
+	if a.Sends != "" && a.Sends != before.Sends {
+		more = append(more, "what it sends out: "+a.Sends)
+	}
 	return more
+}
+
+// OnlyHARead is whether the only thing a asks beyond what was agreed to in before is more Home
+// Assistant entities to read (ha_read): at least one new entity, and nothing else new. Anything else,
+// even one more port, makes it false; something taken away does not. An add-on that may call actions
+// (ha_call) never counts: a call may act on any entity the add-on reads, so a new read is a new target
+// for its actions too (a lock it may unlock), which "reading" would not tell the owner.
+func (a Asks) OnlyHARead(before Asks) bool {
+	if len(a.HACall) > 0 {
+		return false
+	}
+	rest := a
+	rest.HARead = nil
+	return len(a.More(before)) > 0 && len(rest.More(before)) == 0
+}
+
+// OnlyOrdinary is whether everything a asks beyond what was agreed to in before is ordinary: at least one
+// new command, entity, Home Assistant entity to read or capability that ordinary says is one, and
+// nothing else new. As in OnlyHARead, a new read does not count for an add-on that may call actions.
+func (a Asks) OnlyOrdinary(before Asks, ordinary func(capability string) bool) bool {
+	if len(a.HACall) > 0 && len((Asks{HARead: a.HARead}).More(before)) > 0 {
+		return false
+	}
+	rest := a
+	rest.Commands, rest.Entities, rest.HARead = nil, nil, nil
+	rest.Capabilities = slices.DeleteFunc(slices.Clone(a.Capabilities), ordinary)
+	return len(a.More(before)) > 0 && len(rest.More(before)) == 0
 }
 
 // Same is whether two lists of ports open the same ports, in any order.

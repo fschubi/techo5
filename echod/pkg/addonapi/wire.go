@@ -33,6 +33,12 @@ const Version = 1
 const (
 	LevelAPI1    = "api1"
 	LevelScreen1 = "screen1"
+	// LevelAudio1 is playing audio of its own (audio.play): audio.sock, as the panel's, for as long as
+	// the add-on runs, on every device.
+	LevelAudio1 = "audio1"
+	// LevelNowPlaying1 is what an audio.play add-on plays shown on the device, with its buttons
+	// (nowplaying.set and the transport event, nowplaying.go).
+	LevelNowPlaying1 = "nowplaying1"
 	// LevelVoice1 is stage 3's: the voice (voice.events, voice.transcripts) and Home Assistant reads
 	// and calls (ha.read, ha.call).
 	LevelVoice1 = "voice1"
@@ -120,6 +126,12 @@ const (
 	// asked, receive calibrated touch and Back events while it holds it, and play 48 kHz stereo PCM
 	// through the device's speaker; it is in bold, and needs CapScreen.
 	CapPanel = "panel"
+	// CapAudioPlay lets the add-on be an audio source: audio.sock beside its API socket, for as long as
+	// it runs, takes the PCM CapPanel's does, without a screen. A connection is playback.
+	CapAudioPlay = "audio.play"
+	// CapNowPlaying ("nowplaying1") lets an audio.play add-on say what it plays, for Now Playing and the
+	// sensors, and have the device's transport buttons sent to it. It needs CapAudioPlay.
+	CapNowPlaying = "nowplaying"
 	// CapVoiceEvents is stage 3's ("voice1"): when somebody talks to the device, as the screen's cue
 	// follows it (voice events), never what is said. CapVoiceTranscripts adds the words heard and the
 	// reply to them; it is a line of its own, in bold, and needs CapVoiceEvents.
@@ -137,9 +149,9 @@ const (
 const CapTurnStyle = "turn.style"
 
 // Capabilities is every capability this level knows, in the order the consent screen lists them.
-var Capabilities = []string{CapCommands, CapEvents, CapSpeak, CapSound, CapSoundTone, CapTimers, CapKeepAwake, CapSettings,
-	CapEntities, CapMedia, CapRadioControl, CapScreen, CapScreenFull, CapScreenFace, CapScreenHold, CapPanel, CapTurnStyle, CapScreenSkin, CapVoiceEvents, CapVoiceTranscripts, CapMicListen, CapHARead, CapHACall, CapLibraryRead,
-	CapButtons, CapDeviceState, CapAlarmsRead}
+var Capabilities = []string{CapCommands, CapAssistant, CapListenLonger, CapEvents, CapSpeak, CapSound, CapSoundUpload, CapSoundTone, CapVolumeSet, CapTimers, CapKeepAwake, CapSettings,
+	CapEntities, CapMedia, CapRadioControl, CapAudioPlay, CapNowPlaying, CapScreen, CapScreenFull, CapScreenFace, CapScreenStandIn, CapScreenHold, CapPanel, CapVideoStream, CapTurnStyle, CapScreenSkin, CapVoiceEvents, CapVoiceTranscripts, CapAnswerEntities, CapAnswerControl, CapMicListen, CapWakeDetect, CapHARead, CapHACall, CapLibraryRead, CapCameraView,
+	CapButtons, CapButtonsClaim, CapDeviceState, CapAlarmsRead, CapWeatherRead, CapCalendarRead}
 
 // Ops an add-on can ask for.
 const (
@@ -163,6 +175,10 @@ const (
 	OpMediaResume   = "media.resume"
 	OpMediaStop     = "media.stop"
 	OpMediaStatus   = "media.status"
+
+	// With the nowplaying capability (nowplaying.go).
+	OpNowPlayingSet  = "nowplaying.set"
+	OpTransportReply = "transport.reply"
 
 	// Stage 2, with the screen capability (and screen.hold for hold/release).
 	OpSceneSet      = "scene.set"
@@ -194,11 +210,14 @@ const (
 // Events the daemon sends.
 const (
 	EventCommand       = "command"
+	EventTransport     = "transport"
 	EventTimer         = "timer"
 	EventSettings      = "settings"
 	EventSettingsTest  = "settings.test"
 	EventEntityCommand = "entity.command"
 	EventMediaState    = "media.state"
+	// EventAudioState is whether the device holds an audio.play add-on's stream (AudioState).
+	EventAudioState = "audio.state"
 
 	// Stage 2, with the screen capability.
 	EventTouch       = "touch"
@@ -229,7 +248,8 @@ const (
 	CodeBusy        = "busy"
 	CodeUnavailable = "unavailable"
 	CodeInternal    = "internal"
-	// CodeNotFound is a library path that is not there (library1) or a radio station not on the list (radio1).
+	// CodeNotFound is a library path that is not there (library1), a radio station not on the list
+	// (radio1), or a wake word id not registered by this add-on (wake1).
 	CodeNotFound = "not_found"
 )
 
@@ -437,6 +457,8 @@ type Device struct {
 	// Family is "show", "spot" or "dot"; Board the model's board ("cronos", "rook" and the rest).
 	Family string `json:"family"`
 	Board  string `json:"board,omitempty"`
+	// Name is the device's own name, the one it announces; empty from a release that does not tell it.
+	Name string `json:"name,omitempty"`
 	// Width and Height are the screen's, in pixels; 0 on a device without one.
 	Width  int `json:"width"`
 	Height int `json:"height"`

@@ -13,6 +13,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/timer"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/buttons"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi/serve"
 )
@@ -59,6 +61,7 @@ type Host struct {
 
 	mu            sync.Mutex
 	entities      map[string]*addonEntities // by add-on id
+	tracks        map[string]*track         // what each audio.play add-on says it plays (nowplaying.go)
 	releasedCombo time.Time                 // when the last volume-combo press ended a screen hold
 
 	turnMu     sync.Mutex
@@ -66,6 +69,11 @@ type Host struct {
 
 	watch deviceWatch // stage 4's looks at the device (device1.go)
 	mic   hostMic     // room audio tap and Home Assistant sensor (mic.go)
+	wake  *hostWake   // add-on wake words (wake.go)
+
+	answers *answers // the entities an answer is about (answer.go)
+
+	camera *deviceCamera // the camera viewer (camera.go); nil without a screen
 }
 
 var (
@@ -110,8 +118,14 @@ func Get() *Host {
 		shared.startTurn()
 		// Add-ons' tone filters (sound1, #927), available on every device (Shows, Spot and Dots).
 		shared.startTone()
+		shared.startVolume()
+		// Add-ons read the device's forecast (weather1) and calendar (calendar1), on every device.
+		shared.startWeather()
+		shared.startCalendar()
 		// Add-ons' room audio (mic1), available on every device with microphones (Shows, Spot and Dots).
 		shared.startMic()
+		// Add-ons' wake words (wake1), available on every device with microphones (Shows, Spot and Dots).
+		shared.startWake()
 		// Libraries (library1), on the Shows and the Spot: the owner's folders, by add-on and use.
 		if hasScreen() {
 			lib := libraries.Get()
@@ -124,12 +138,16 @@ func Get() *Host {
 			lib.SetOnStateChange(func(id string, _ addonapi.LibraryStatus) { shared.srv.LibraryChanged(id) })
 			// Built-in radio (radio1), on the Shows and the Spot (the devices with a Radio page).
 			shared.startRadio()
+			// The camera viewer (camera1), with the cameras the owner ticks for each add-on.
+			shared.startCamera()
 		}
 		// The device's voice, for the add-ons granted voice.events: once, for the one host that serves.
 		voice.Changed.Listen(shared.voiceChanged)
 		// Both volume buttons held together end an add-on's hold on the screen, and a short tap on
 		// Action sends Back to an add-on that owns the panel.
 		buttons.Claim(shared.actionClaimed)
+		// Presses of the action button an add-on claimed (claim1).
+		shared.startClaims()
 		buttons.Get().Events.Listen(shared.buttonEvent)
 		// Stage 4: turns, near misses, buttons, the device's state, its alarms, its locale, reboots.
 		shared.startDevice()
@@ -137,15 +155,36 @@ func Get() *Host {
 	return shared
 }
 
+// audioIdle is how long an audio.play add-on's stream may send nothing before the speaker is given
+// back: a paused player that keeps audio.sock open must not keep what it displaced suspended.
+const audioIdle = 3 * time.Second
+
+// audioDelay is how long what an audio.play add-on's stream has been read takes to be heard: the add-on
+// audio ring, the speaker's own buffers and what the path adds after them.
+func audioDelay() time.Duration {
+	return panelRingFrames*time.Second/speaker.Rate + speaker.OutputLatency + speaker.Get().LateBy()
+}
+
 func newHost(dir string, root func() string, allowed func(uint32) bool, d *device) *Host {
-	h := &Host{settings: &settingsStore{root: root}, dev: d, entities: map[string]*addonEntities{},
+	h := &Host{settings: &settingsStore{root: root}, dev: d, entities: map[string]*addonEntities{}, tracks: map[string]*track{},
 		grants: func() []addons.APIGrant { return nil }, names: func() map[string]string { return nil },
 		icons: func() map[string]string { return nil }, noDrawer: func() map[string]bool { return nil }}
 	d.host = h
 	h.srv = serve.New(dir, d, allowed)
 	h.srv.FetchImage = fetchImage
+	// Not silenced in quiet hours, unlike a panel's: the night volume holds it, as it does music.
+	h.srv.Audio = func(ctx context.Context, id string, r io.Reader, held func(bool)) {
+		pa := newPanelAudio(nil)
+		pa.tell, pa.track = held, h.track(id)
+		pa.run(ctx, r, audioIdle)
+	}
+	h.srv.AudioDelay = audioDelay
+	// Not on the write loop, which emits: telling an add-on writes to its socket.
+	speaker.Get().OnLate.Listen(func(struct{}) { go h.srv.AudioDelayChanged() })
 	h.ha = newHALink()
 	h.srv.HA = h.ha
+	h.answers = h.newAnswers()
+	h.srv.AnswerControl = h.answers.control
 	timer.Get().Owned.Listen(h.timerEvent)
 	hastate.Get().Changed.Listen(func(u hastate.Update) { h.srv.HAChanged(u.Entity, u.Attribute, u.Value) })
 	component.Subscribed.Listen(func(struct{}) { h.ha.subscribed() })
@@ -161,30 +200,79 @@ func (h *Host) Name() string { return "add-on API" }
 // Assistant reconnects to list them.
 func (h *Host) Open(g addons.APIGrant) (string, error) {
 	h.ensureEntities(g)
-	path, err := h.srv.Open(serve.Grant{ID: g.ID, UID: g.UID, Caps: screenCaps(g.Capabilities()), Commands: g.Man.Commands,
-		Entities: g.Man.Entities, Settings: g.Man.Settings, Files: g.Man.Files, BinDir: g.BinDir,
-		HARead: haReads(g), HACall: haCalls(g), Libraries: g.Man.Libraries, Levels: g.Requires,
-		FaceTime: g.Man.Face != nil && g.Man.Face.Time, Looks: g.Man.Looks})
-	if err == nil && has(g.Capabilities(), addonapi.CapTurnStyle) {
-		h.notifyTurnStyles()
-	}
-	if err == nil && has(g.Capabilities(), addonapi.CapScreenSkin) {
-		SkinsChanged.Emit(struct{}{})
-	}
-	if err == nil && has(g.Capabilities(), addonapi.CapScreenFace) {
-		FacesChanged.Emit(struct{}{})
+	path, err := h.srv.Open(serveGrant(g))
+	if err == nil {
+		h.notifyScreenGrants(g)
 	}
 	return path, err
 }
 
+// Serve serves the API to an add-on over one stream instead of a socket, as the Panel's wasm host
+// bridges a module's standard input and output: the grant is prepared as Open prepares one, and the
+// stream is served until it ends — which is when the module exits. Identity is the module this
+// host started: there is no socket for anything else to connect to, and a sandboxed module has no
+// way to name one. The screen's notices go out before the stream is served, since ServePipe blocks
+// until the add-on is gone; a grant a stream cannot carry (serve.ErrStreamCaps) is refused by
+// ServePipe before anything is registered, and the notice costs nothing.
+func (h *Host) Serve(g addons.APIGrant, rw io.ReadWriteCloser) error {
+	h.ensureEntities(g)
+	h.notifyScreenGrants(g)
+	return h.srv.ServePipe(serveGrant(g), rw)
+}
+
+// notifyScreenGrants is what the screen re-reads once an add-on that draws has been granted the API:
+// the turn styles to offer, the skins, the faces, and the add-ons standing in for pages.
+func (h *Host) notifyScreenGrants(g addons.APIGrant) {
+	if has(g.Capabilities(), addonapi.CapTurnStyle) {
+		h.notifyTurnStyles()
+	}
+	if has(g.Capabilities(), addonapi.CapScreenSkin) {
+		SkinsChanged.Emit(struct{}{})
+	}
+	if has(g.Capabilities(), addonapi.CapScreenFace) {
+		FacesChanged.Emit(struct{}{})
+	}
+	if has(g.Capabilities(), addonapi.CapScreenStandIn) {
+		StandInsChanged.Emit(struct{}{})
+	}
+}
+
+// serveGrant is an installed add-on as the API serves it.
+func serveGrant(g addons.APIGrant) serve.Grant {
+	return serve.Grant{ID: g.ID, UID: g.UID, Caps: screenCaps(g.Capabilities()), Commands: g.Man.Commands,
+		Assistant: assistantCommands(g),
+		Entities:  g.Man.Entities, Settings: g.Man.Settings, Files: g.Man.Files, BinDir: g.BinDir,
+		UploadsDir: g.UploadsDir,
+		HARead:     haReads(g), HACall: haCalls(g), Libraries: g.Man.Libraries, Levels: g.Requires,
+		FaceTime: g.Man.Face != nil && g.Man.Face.Time, Looks: g.Man.Looks, StandsIn: g.Man.StandsIn}
+}
+
 // Close takes an add-on's socket away as it stops: its connections and keep-awake holds go with it.
 func (h *Host) Close(id string) { h.srv.Close(id) }
+
+// Updated is an add-on update that has committed (after its trial passed, or while stopped). If
+// the new version no longer holds wake.detect, any saved wake word slots owned by it are cleared; if it
+// no longer holds sound.upload, the sounds uploaded for it are deleted; if it no longer holds camera.view,
+// the cameras ticked for it are taken away; if it no longer holds listen.longer, how long it may is forgotten.
+func (h *Host) Updated(g addons.APIGrant) {
+	if !has(g.Capabilities(), addonapi.CapWakeDetect) {
+		h.wakeClearSaved(g.ID)
+	}
+	if !has(g.Capabilities(), addonapi.CapCameraView) {
+		h.cameraForget(g.ID)
+	}
+	if !has(g.Capabilities(), addonapi.CapListenLonger) {
+		listenForget(g.ID)
+	}
+	h.dropUploads(g)
+}
 
 // Removed is an add-on gone from the device: its timers are canceled, and what it played stopped, and
 // its entities are not made again (Home Assistant reads the list again on the reconnect the removal
 // asks for).
 func (h *Host) Removed(id string) {
 	h.srv.Close(id)
+	h.wakeClearSaved(id)
 	if n := timer.Get().CancelAllOwned(id); n > 0 {
 		slog.Info("addonhost: a removed add-on's timers were canceled", "addon", id, "count", n)
 	}
@@ -192,6 +280,9 @@ func (h *Host) Removed(id string) {
 	h.mu.Lock()
 	delete(h.entities, id)
 	h.mu.Unlock()
+	h.dropTrack(id)
+	h.cameraForget(id)
+	listenForget(id)
 	if hasScreen() {
 		// Its folders are the owner's choice for it alone: a later install starts without them.
 		if err := libraries.Get().UnassignAddon(id); err != nil {
@@ -230,7 +321,7 @@ func (h *Host) Settings(id string) (*addonapi.Settings, map[string]any, bool) {
 	if !ok || g.Man.Settings == nil || !has(g.Capabilities(), addonapi.CapSettings) {
 		return nil, nil, false
 	}
-	return g.Man.Settings, h.settings.load(id, g.Man.Settings), true
+	return g.Man.Settings, h.settings.load(g.Dir, id, g.Man.Settings), true
 }
 
 func has(caps []string, c string) bool {
@@ -253,7 +344,8 @@ func (h *Host) SaveSettings(id string, form func(string) string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	changed, err := h.settings.save(id, values)
+	g, _ := h.grant(id) // Settings said it is there: its folder is where its settings go
+	changed, err := h.settings.save(g.Dir, id, values)
 	if err != nil || !changed {
 		return changed, err
 	}

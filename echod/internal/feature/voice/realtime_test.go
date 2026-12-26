@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -23,7 +24,9 @@ type fakeSession struct {
 	ended   int
 	goOns   int
 	results []string
+	notes   []string
 	closed  bool
+	hold    bool // Note sends nothing, as Gemini's does outside an activity
 	events  chan realtime.Event
 }
 
@@ -43,6 +46,16 @@ func (s *fakeSession) ToolResult(id, name, out string) error {
 	s.mu.Unlock()
 	return nil
 }
+func (s *fakeSession) Note(text string) error {
+	s.mu.Lock()
+	if s.hold {
+		s.mu.Unlock()
+		return realtime.ErrNoteHeld
+	}
+	s.notes = append(s.notes, text)
+	s.mu.Unlock()
+	return nil
+}
 func (s *fakeSession) Continue() error               { s.mu.Lock(); s.goOns++; s.mu.Unlock(); return nil }
 func (s *fakeSession) Events() <-chan realtime.Event { return s.events }
 func (s *fakeSession) Close() error {
@@ -59,6 +72,7 @@ func (s *fakeSession) Close() error {
 type fakeGate struct {
 	from, read bool
 	ran        []string
+	addon      func(ctx context.Context) (string, bool) // addon_cam_look's run, when there is one
 }
 
 func (g *fakeGate) Tools() []llm.Tool {
@@ -70,6 +84,16 @@ func (g *fakeGate) Run(c llm.ToolCall) string {
 		g.read = true
 	}
 	return "ran " + c.Function.Name
+}
+func (g *fakeGate) Addon(c llm.ToolCall) (func(context.Context) (string, bool), string, bool) {
+	if g.addon == nil || c.Function.Name != "addon_cam_look" {
+		return nil, "", false
+	}
+	if g.from {
+		return nil, "refused", true
+	}
+	g.read = true
+	return g.addon, "", true
 }
 func (g *fakeGate) Allow(readOnly bool) (bool, string) {
 	if g.from && !readOnly {
@@ -332,7 +356,7 @@ func (m *clashMCP) Tools(context.Context) ([]mcp.Tool, error) {
 func TestAStreamAfterItsEnd(t *testing.T) {
 	st := newStream(0, 0, 0)
 	st.done()
-	st.send([]byte{1, 2})
+	st.send([]byte{1, 2}, 0, nil)
 	st.done()
 }
 
@@ -564,4 +588,264 @@ func TestAStartForAStoppedTurnOpensNothing(t *testing.T) {
 	// The next turn's start opens one.
 	_ = g.r.startFrom(g.r.generation())
 	g.waitDial(t)
+}
+
+// slowMCP is Home Assistant running a script that takes longer than haToolWait: its call answers once
+// released, and says whether its context was still live then, and how long it was given.
+type slowMCP struct {
+	fakeMCP
+	release  chan struct{}
+	out      string
+	failed   bool
+	finished chan error // the call's context's error when it answered
+	gave     chan time.Duration
+}
+
+func newSlowMCP(out string, failed bool) *slowMCP {
+	return &slowMCP{release: make(chan struct{}), out: out, failed: failed,
+		finished: make(chan error, 1), gave: make(chan time.Duration, 1)}
+}
+
+func (m *slowMCP) Call(ctx context.Context, name string, _ map[string]any) (string, bool, error) {
+	if d, ok := ctx.Deadline(); ok {
+		m.gave <- time.Until(d)
+	} else {
+		m.gave <- 0
+	}
+	<-m.release
+	m.finished <- ctx.Err()
+	return m.out, m.failed, nil
+}
+
+// slowHA is a rig whose Home Assistant is m, with haToolWait short and haCallCap long.
+func slowHA(t *testing.T, m *slowMCP) *rtRig {
+	t.Helper()
+	g := newRTRig(t)
+	g.r.mcpFor = func(string) mcpClient { return m }
+	wasWait, wasCap := haToolWait, haCallCap
+	haToolWait, haCallCap = 30*time.Millisecond, 5*time.Second
+	t.Cleanup(func() { haToolWait, haCallCap = wasWait, wasCap })
+	return g
+}
+
+func (s *fakeSession) snapshot() (results, notes []string, ended int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.results...), append([]string(nil), s.notes...), s.ended
+}
+
+func lateKept(g *rtRig) int {
+	g.r.mu.Lock()
+	defer g.r.mu.Unlock()
+	if g.r.turn == nil {
+		return 0
+	}
+	return len(g.r.turn.late)
+}
+
+// A Home Assistant script slower than haToolWait (#1084) is answered as still running, not as failed; the
+// call goes on in the background with haCallCap, and how it finished goes to the model with the next end
+// of speech in the same session (a follow-up), before the turn's end, once.
+func TestASlowHomeAssistantToolFinishesLate(t *testing.T) {
+	for _, c := range []struct {
+		name, out string
+		failed    bool
+		want      string
+	}{
+		{"success", "Started the truck", false, "Its result: Started the truck)"},
+		{"failure", "The vehicle did not answer", true, "Its result: error: The vehicle did not answer)"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			m := newSlowMCP(c.out, c.failed)
+			g := slowHA(t, m)
+			_ = g.r.Start("")
+			s := g.waitDial(t)
+			_ = g.r.End()
+			s.events <- realtime.Event{Kind: realtime.Call, CallID: "c1", Name: "HassTurnOn", Args: `{}`}
+			waitUntilT(t, func() bool { r, _, _ := s.snapshot(); return len(r) == 1 })
+			if r, _, _ := s.snapshot(); r[0] != "HassTurnOn="+stillRunning {
+				t.Fatalf("answered %q, want it still running", r[0])
+			}
+			if gave := <-m.gave; gave < 4*time.Second {
+				t.Errorf("the call was given %v, want haCallCap", gave)
+			}
+
+			// The model says it is under way; the follow-up keeps the session; the script finishes.
+			if err := g.r.resume(g.r.generation()); err != nil {
+				t.Fatal(err)
+			}
+			close(m.release)
+			if err := <-m.finished; err != nil {
+				t.Fatalf("the call was cut off: %v", err)
+			}
+			waitUntilT(t, func() bool { return lateKept(g) == 1 })
+			if _, notes, _ := s.snapshot(); len(notes) != 0 {
+				t.Fatalf("told before the turn's end: %v", notes)
+			}
+			_ = g.r.End()
+			_, notes, ended := s.snapshot()
+			if len(notes) != 1 || !strings.Contains(notes[0], "HassTurnOn") || !strings.Contains(notes[0], c.want) {
+				t.Fatalf("notes %q, want one with %q", notes, c.want)
+			}
+			if ended != 2 {
+				t.Fatalf("ends of speech %d, want 2", ended)
+			}
+			// Told once.
+			_ = g.r.resume(g.r.generation())
+			_ = g.r.End()
+			if _, notes, _ := s.snapshot(); len(notes) != 1 {
+				t.Fatalf("told again: %q", notes)
+			}
+		})
+	}
+}
+
+// An add-on's command (#1191) slower than haToolWait is answered as still running too, and how it went is
+// told with the next end of speech; a quick one is answered at once, and one refused does not run.
+func TestAnAddonsCommandInRealtime(t *testing.T) {
+	g := slowHA(t, newSlowMCP("", false))
+	logs := captureInfoLogs(t)
+	release := make(chan string, 3)
+	g.gate.addon = func(ctx context.Context) (string, bool) {
+		if d, ok := ctx.Deadline(); !ok || time.Until(d) < addonLate-5*time.Second {
+			t.Errorf("the command was not given its time in the background")
+		}
+		out := <-release
+		return out, strings.HasPrefix(out, "no ")
+	}
+	_ = g.r.Start("")
+	s := g.waitDial(t)
+	look := func() string {
+		before, _, _ := s.snapshot()
+		s.events <- realtime.Event{Kind: realtime.Call, CallID: "c", Name: "addon_cam_look", Args: `{}`}
+		waitUntilT(t, func() bool { r, _, _ := s.snapshot(); return len(r) > len(before) })
+		r, _, _ := s.snapshot()
+		return r[len(before)]
+	}
+	if got := look(); got != "addon_cam_look="+addonRunning {
+		t.Fatalf("a slow command was answered %q", got)
+	}
+	release <- "A red mug"
+	waitUntilT(t, func() bool { return lateKept(g) == 1 })
+	_ = g.r.End()
+	if _, notes, _ := s.snapshot(); len(notes) != 1 || !strings.Contains(notes[0], "add-on command addon_cam_look") ||
+		!strings.Contains(notes[0], "Its result: A red mug)") {
+		t.Errorf("notes %q", notes)
+	}
+	if got := look(); got != "addon_cam_look=refused" {
+		t.Errorf("a refused command was answered %q", got)
+	}
+	g.gate.from = false
+	release <- "no camera"
+	if got := look(); got != "addon_cam_look=error: no camera" {
+		t.Errorf("a quick command that failed was answered %q", got)
+	}
+	// The answer is the add-on's words, never logged.
+	if got := logs.String(); strings.Contains(got, "red mug") || strings.Contains(got, "no camera") {
+		t.Errorf("an answer was logged:\n%s", got)
+	}
+}
+
+// A session that ends before the script finishes does not end the call: Home Assistant would stop the
+// script with it. The outcome is only logged, and never goes into a later turn's session.
+func TestASlowHomeAssistantToolOutlivesItsSession(t *testing.T) {
+	m := newSlowMCP("Started the truck", false)
+	g := slowHA(t, m)
+	_ = g.r.Start("")
+	s := g.waitDial(t)
+	_ = g.r.End()
+	s.events <- realtime.Event{Kind: realtime.Call, CallID: "c1", Name: "HassTurnOn", Args: `{}`}
+	waitUntilT(t, func() bool { r, _, _ := s.snapshot(); return len(r) == 1 })
+	<-m.gave
+
+	_ = g.r.Stop()
+	g.r.counting.Wait()
+	_ = g.r.Start("")
+	s2 := g.waitDial(t)
+	waitUntilT(t, func() bool { g.r.mu.Lock(); defer g.r.mu.Unlock(); return g.r.turn != nil })
+
+	close(m.release)
+	if err := <-m.finished; err != nil {
+		t.Fatalf("the call ended with its session: %v", err)
+	}
+	time.Sleep(50 * time.Millisecond) // the outcome is handled on a goroutine of its own
+	if n := lateKept(g); n != 0 {
+		t.Fatalf("an ended session's outcome kept for the next: %d", n)
+	}
+	_ = g.r.End()
+	_, n1, _ := s.snapshot()
+	_, n2, _ := s2.snapshot()
+	if len(n1)+len(n2) != 0 {
+		t.Fatalf("told after its session ended: %q %q", n1, n2)
+	}
+}
+
+// With Send voice text off, what a tool was asked and what it answered stay out of the log, which goes into
+// the diagnostics: the device's own tools and Home Assistant's, answered in time or late. With it on, they
+// are logged.
+func TestRealtimeToolWordsFollowSendVoiceText(t *testing.T) {
+	call := realtime.Event{Kind: realtime.Call, CallID: "c", Args: `{"name":"porch light"}`}
+	for _, c := range []struct {
+		name        string
+		kept        bool
+		args, reply int // how often each is in the log
+	}{
+		{"on", false, 4, 1},
+		{"off", true, 0, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			logs := captureInfoLogs(t)
+			keep := func() {
+				if err := config.Set().Security().WordsKept(c.kept); err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = config.Set().Security().WordsKept(false) })
+			}
+
+			g := newRTRig(t)
+			keep()
+			_ = g.r.Start("")
+			s := g.waitDial(t)
+			for _, name := range []string{"set_timer", "HassTurnOn"} {
+				call.Name = name
+				s.events <- call
+			}
+			waitUntilT(t, func() bool { r, _, _ := s.snapshot(); return len(r) == 2 })
+
+			m := newSlowMCP("done", false)
+			g = slowHA(t, m)
+			keep()
+			_ = g.r.Start("")
+			s = g.waitDial(t)
+			s.events <- call
+			waitUntilT(t, func() bool { r, _, _ := s.snapshot(); return len(r) == 1 })
+			close(m.release)
+			waitUntilT(t, func() bool { return lateKept(g) == 1 })
+
+			got := logs.String()
+			if n := strings.Count(got, "porch light"); n != c.args {
+				t.Errorf("the arguments were logged %d times, want %d:\n%s", n, c.args, got)
+			}
+			if n := strings.Count(got, "ran set_timer"); n != c.reply {
+				t.Errorf("the tool's answer was logged %d times, want %d:\n%s", n, c.reply, got)
+			}
+			for name, want := range map[string]int{"set_timer": 1, "HassTurnOn": 3} {
+				if n := strings.Count(got, "name="+name+" "); n != want {
+					t.Errorf("%s was named %d times, want %d:\n%s", name, n, want, got)
+				}
+			}
+		})
+	}
+}
+
+// A Home Assistant tool that answers within haToolWait is answered as before, with its own result.
+func TestAQuickHomeAssistantToolIsWaitedFor(t *testing.T) {
+	g := newRTRig(t)
+	_ = g.r.Start("")
+	s := g.waitDial(t)
+	s.events <- realtime.Event{Kind: realtime.Call, CallID: "c1", Name: "HassTurnOn", Args: `{}`}
+	waitUntilT(t, func() bool { r, _, _ := s.snapshot(); return len(r) == 1 })
+	if r, _, _ := s.snapshot(); r[0] != "HassTurnOn=done HassTurnOn" {
+		t.Fatalf("answered %q", r[0])
+	}
 }

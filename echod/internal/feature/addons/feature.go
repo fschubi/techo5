@@ -1,7 +1,9 @@
 // Package addons installs, runs, updates and removes add-ons: programs others make for TECHO5, which
 // run on the device from userdata (docs/setup.md, Add-ons). It installs only what the signed catalog
 // names (feature/addons/catalog), only from the setup page, where the warning is read and the box is
-// ticked, and runs each add-on as a user of its own with only the ports it declared opened.
+// ticked, and runs each add-on as a user of its own with only the ports it declared opened. The one
+// thing it installs that the catalog does not name is an add-on of the owner's own, from an entry they
+// give the setup page the address of, held to the catalog's checks and to more (own.go).
 //
 // It is the managed way to do what rc.local does by hand, which keeps working as it did: the card lists
 // what it can see of hand-installed programs, and changes nothing about them.
@@ -14,6 +16,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"slices"
 	"strings"
@@ -59,6 +62,10 @@ type Feature struct {
 
 	mu       sync.Mutex
 	entities map[string]*esphome.Update // by add-on id
+	// summarized is, by add-on id, the listing (Offer.Shown) the update entity's summary last told
+	// Home Assistant about: an Install from Home Assistant that agrees to new Home Assistant reads is
+	// to what that summary said, and is refused (ErrChanged) when the listing is not that any more.
+	summarized map[string]string
 }
 
 var (
@@ -69,7 +76,7 @@ var (
 // Get is the device's add-ons.
 func Get() *Feature {
 	once.Do(func() {
-		f := &Feature{Manager: newManager(Root, realClock{}, runTool), entities: map[string]*esphome.Update{}}
+		f := &Feature{Manager: newManager(Root, realClock{}, runTool), entities: map[string]*esphome.Update{}, summarized: map[string]string{}}
 		f.changed = f.publish
 		// A loopback controller of the DLNA renderer stands for the owner when it is an installed
 		// add-on's: the owner agreed to it, and its warning says add-ons can drive the device.
@@ -81,9 +88,10 @@ func Get() *Feature {
 
 func (f *Feature) Name() string { return "addons" }
 
-// Supported is whether add-ons run on this device: not on a Panel (Here), and on a Dot only while it
-// runs TECHO5's Linux, which has rc.local and the firewall this needs, rather than Fire OS.
-func Supported() bool { return Here && !layout.OnAndroid() }
+// Supported is whether add-ons run on this device: on a Dot only while it runs TECHO5's Linux,
+// which has rc.local and the firewall this needs, rather than Fire OS (Run checks) — and on a Panel
+// only as wasm modules, which is how the Panel runs them at all (wasmHost).
+func Supported() bool { return Here && (!layout.OnAndroid() || wasmHost) }
 
 // Run is the supervisor's, on a device that runs add-ons.
 func (f *Feature) Run(ctx context.Context) error {
@@ -96,6 +104,9 @@ func (f *Feature) Run(ctx context.Context) error {
 
 // Family is the catalog's name for this build's devices: "show", "spot" or "dot".
 func Family() string { return family }
+
+// ownMark is what follows the name of an add-on of the owner's own in Home Assistant.
+const ownMark = " (your own)"
 
 // objectID is an add-on's update entity: addon_<id>, the id's dashes as underscores.
 func objectID(id string) string { return "addon_" + strings.ReplaceAll(id, "-", "_") }
@@ -126,10 +137,14 @@ func listedOf(rec record, man catalog.Manifest) []string {
 	if man.API == 0 {
 		return out
 	}
-	g := APIGrant{ID: rec.ID, Name: rec.Name, UID: rec.UID, Man: man, Agreed: rec.Agreed, Requires: rec.Requires}
+	g := APIGrant{ID: rec.ID, Name: rec.Name, UID: rec.UID, Man: man, Agreed: rec.Agreed, Requires: rec.Requires, Place: rec.Place}
 	caps := g.Capabilities()
 	for _, c := range caps {
 		out = append(out, "cap:"+c)
+	}
+	// A new page moves the entities and buttons, which Home Assistant learns with the list.
+	if rec.Place != "" {
+		out = append(out, "place:"+rec.ID+":"+rec.Place)
 	}
 	if slices.Contains(caps, addonapi.CapCommands) {
 		for _, c := range man.Commands {
@@ -172,21 +187,32 @@ func (f *Feature) Entities() []esphome.Entity {
 	out := make([]esphome.Entity, 0, len(installed))
 	for _, s := range installed {
 		keep[s.ID] = true
+		name := "Add-on " + s.Name
+		if s.Own {
+			name += ownMark
+		}
 		e, ok := f.entities[s.ID]
-		if !ok {
+		// Made again when its name is not the one it would have now: an add-on of the owner's own removed
+		// and the catalog's of the same id installed, or the other way, is not the entity it was.
+		if !ok || e.Base.Name != name {
 			id := s.ID
 			e = &esphome.Update{
-				Base:      esphome.Base{ObjectID: objectID(id), Name: "Add-on " + s.Name, Icon: "mdi:puzzle"},
+				Base:      esphome.Base{ObjectID: objectID(id), Name: name, Icon: "mdi:puzzle"},
 				OnCommand: func(cmd esphome.UpdateCommand) { f.command(id, cmd) },
 			}
 			f.entities[id] = e
 		}
-		e.Set(entityState(s))
+		e.Set(f.stateFor(s))
 		out = append(out, e)
 	}
 	for id := range f.entities {
 		if !keep[id] {
 			delete(f.entities, id)
+		}
+	}
+	for id := range f.summarized {
+		if !keep[id] {
+			delete(f.summarized, id)
 		}
 	}
 	return out
@@ -206,9 +232,61 @@ func (f *Feature) publish(entitiesChanged bool) {
 	defer f.mu.Unlock()
 	for _, s := range f.Installed() {
 		if e, ok := f.entities[s.ID]; ok {
-			e.Set(entityState(s))
+			e.Set(f.stateFor(s))
 		}
 	}
+}
+
+// stateFor is entityState, remembering which listing it told Home Assistant about. f.mu is held. An
+// update that asks for more is remembered only when the summary listed them: one that cannot be installed
+// here, or that was rolled back, says that instead, and Install must not agree to a list never shown
+// once the problem clears (it is refused, ErrChanged, until a summary with the list is published).
+func (f *Feature) stateFor(s Status) esphome.UpdateState {
+	listed := s.Update != nil && s.Update.Problem == "" && s.RolledBack != s.Update.Version
+	if s.Update != nil && (len(s.Update.More) == 0 || s.Update.ByHA && listed) {
+		f.summarized[s.ID] = s.Update.Shown
+	} else {
+		delete(f.summarized, s.ID)
+	}
+	return entityState(s)
+}
+
+// updateSummary is the release summary of an update that asks for something new, and whether Home
+// Assistant's Install may agree to it: only when everything new is ordinary (Offer.Ordinary) and all of
+// it, with the sentence that Install agrees, fits in what Home Assistant keeps, so the owner has seen
+// all of what they agree to. offer calls it for that decision, so the text and the permission are one.
+func updateSummary(o *Offer) (text string, byHA bool) {
+	if o.Ordinary {
+		text = "New in this version: " + strings.Join(summaryWords(o.More), "; ") + ". Install here agrees to it."
+		if len([]rune(text)) <= maxSummary {
+			return text, true
+		}
+	}
+	if o.OnlyReads {
+		return fmt.Sprintf("This update reads %d new Home Assistant entities. Install it from the device's setup page, where its warning and the list are shown.", len(o.More)), false
+	}
+	text = "New in this version: " + strings.Join(o.More, ", ") + ". It asks for more than the version installed: install it from the device's setup page, where its warning is shown."
+	if len([]rune(text)) > maxSummary {
+		text = fmt.Sprintf("This update asks for %d new things. Install it from the device's setup page, where its warning and the list are shown.", len(o.More))
+	}
+	return text, false
+}
+
+// maxSummary is the longest release summary Home Assistant keeps: it drops a longer one, which the
+// card then shows as empty.
+const maxSummary = 255
+
+// clipSummary shortens a summary to what Home Assistant keeps, at a word.
+func clipSummary(s string) string {
+	r := []rune(s)
+	if len(r) <= maxSummary {
+		return s
+	}
+	cut := string(r[:maxSummary-1])
+	if i := strings.LastIndex(cut, " "); i > maxSummary/2 {
+		cut = cut[:i]
+	}
+	return cut + "…"
 }
 
 // entityState is what an add-on's update entity says: the version installed and the newest the catalog
@@ -218,7 +296,20 @@ func entityState(s Status) esphome.UpdateState {
 	st := esphome.UpdateState{CurrentVersion: s.Version, LatestVersion: s.Version, Title: s.Name,
 		ReleaseURL: s.Repo}
 	inProgress := s.Working != "" && s.Working != "removing"
+	if s.Own {
+		st.Title = s.Name + ownMark
+	}
 	switch {
+	case s.Own:
+		// Said in Home Assistant as on the setup page, and never installed from here (ErrOwnSetup).
+		st.ReleaseSummary = "Your own add-on: it is not from TECHO5's add-on catalog and has not been looked over. " +
+			"It is checked for updates and updated only from the device's setup page."
+		if s.Update != nil {
+			st.LatestVersion = s.Update.Version
+			if !inProgress {
+				st.Title = s.Name + ownMark + ": install from setup page"
+			}
+		}
 	case s.Withdrawn != "":
 		st.ReleaseSummary = "No longer listed in TECHO5's add-on catalog: " + s.Withdrawn +
 			". Removing it from the device's setup page is suggested."
@@ -236,15 +327,16 @@ func entityState(s Status) esphome.UpdateState {
 			}
 			st.ReleaseSummary = "This update cannot be installed here: " + s.Update.Problem + "."
 		case len(s.Update.More) > 0:
-			if !inProgress {
+			text, byHA := updateSummary(s.Update)
+			if !byHA && !inProgress {
 				st.Title = s.Name + ": install from setup page"
 			}
-			st.ReleaseSummary = "This update asks for more than the version installed (" + strings.Join(s.Update.More, ", ") +
-				"). Install it from the device's setup page, where its warning is shown."
+			st.ReleaseSummary = text
 		}
 	case s.RolledBack != "":
 		st.ReleaseSummary = s.RolledBack + " did not stay up, so " + s.Version + " was put back."
 	}
+	st.ReleaseSummary = clipSummary(st.ReleaseSummary)
 	// An update being installed shows as one, with its download's progress, whichever page asked for
 	// it: the card in Home Assistant otherwise sits on Install for the minute of the download and the
 	// minute of the trial.
@@ -263,10 +355,20 @@ func updateNote(s Status, err error) (ScreenNote, bool) {
 		return ScreenNote{}, false
 	}
 	switch {
+	case errors.Is(err, ErrOwnSetup):
+		return ScreenNote{
+			Title:   s.Name,
+			Message: s.Name + " is your own add-on: update it on the setup page.",
+		}, true
 	case errors.Is(err, ErrAsksMore) && s.Update != nil:
 		return ScreenNote{
 			Title:   s.Name,
 			Message: s.Name + " " + s.Update.Version + " asks for more: approve it on the setup page.",
+		}, true
+	case errors.Is(err, ErrChanged) && s.Update != nil:
+		return ScreenNote{
+			Title:   s.Name,
+			Message: s.Name + " " + s.Update.Version + " changed since Home Assistant showed it: look at it again.",
 		}, true
 	case errors.Is(err, ErrCannotInstall) && s.Update != nil && s.Update.Problem != "":
 		return ScreenNote{
@@ -289,7 +391,10 @@ func (f *Feature) command(id string, cmd esphome.UpdateCommand) {
 		safe.Go("add-on catalog check", func() { _ = f.Refresh(context.Background()) })
 	case esphome.UpdateInstall:
 		safe.Go("add-on update from Home Assistant", func() {
-			err := f.Update(context.Background(), id, "", false, true)
+			f.mu.Lock()
+			shown := f.summarized[id]
+			f.mu.Unlock()
+			err := f.Update(context.Background(), id, shown, false, true)
 			if err != nil {
 				slog.Warn("addons: an update asked for from Home Assistant was not installed", "id", id, "err", err)
 				for _, s := range f.Installed() {

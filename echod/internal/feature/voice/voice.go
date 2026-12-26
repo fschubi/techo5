@@ -23,6 +23,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/mute"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
@@ -90,6 +91,9 @@ var urlUnreachable atomic.Bool
 // askReconnect has Home Assistant connect again once the device is idle; a test has its own.
 var askReconnect = func() { wakeword.ReconnectWhenIdle() }
 
+// reconnectNow does it at once if the device is idle; a test has its own.
+var reconnectNow = func() { wakeword.ReconnectNow() }
+
 // replyURLFailed is a reply fetched from its url once it was written that failed before any audio:
 // replies are asked for over the API from the next connection, which is had once the device is idle.
 // Once until restart. Where replies play on another player, the stream would not reach it and is not
@@ -133,6 +137,13 @@ type Voice struct {
 	turn      *conversation
 	effect    *esphome.Action
 	wakeCalls wakeCallSelects // Call on wake word (wakecall_select.go)
+
+	// wakeSelectMu serializes owner wake word selections (OnSetActiveWakeWords and ChooseWakeWord)
+	// against detect.ReconcileAddonWords so a reconcile cannot interleave between load() and the
+	// state.json save and leave running slots desynced from saved slots.
+	wakeSelectMu sync.Mutex
+	wakeLoad     func([]string) []string
+	wakeSelected func()
 }
 
 var (
@@ -163,6 +174,11 @@ func OwnsPress(fn func() bool) {
 	owner.fn = fn
 }
 
+// PressOwned is whether a press of the action button now would be somebody else's (OwnsPress): the
+// setup page, a house word or first run waiting for one. An add-on's claim on the button stands back
+// for it (addonhost).
+func PressOwned() bool { return pressOwned() }
+
 // pressOwned is whether the press now being handled is somebody else's.
 func pressOwned() bool {
 	owner.mu.Lock()
@@ -177,7 +193,7 @@ func pressOwned() bool {
 // What the device can hear is not stored — it is worked out on every configuration request, because
 // models arrive and are deleted while the device runs.
 func build() *Voice {
-	ours := wake.Lib().Ours()
+	ours := wake.Lib().AssistantModels()
 	active := activeWakeWords(ours, wakeword.Slots)
 
 	v := &Voice{
@@ -188,6 +204,7 @@ func build() *Voice {
 		},
 	}
 	v.turn = newConversation(v.vs)
+	ring.Answers(func() bool { return hearing(v.turn.Phase()) })
 	v.turn.words.Store(&active)
 	slog.Info("wake words", "ours", len(ours), "active", active)
 	warnRepeatedWord()
@@ -206,6 +223,11 @@ func build() *Voice {
 	// A call taking the microphones is seen at once, not at the next tick, so the wake word audio sent
 	// after it starts from its end (busyAt).
 	phone.Get().Changed.Listen(func(phone.State) { v.turn.post(event{kind: evWatch}) })
+
+	// A recorded announcement asked for right after this device spoke a reply or an announcement
+	// starts where the speech ended, with no tone of its own (#970). announce cannot import this
+	// package, so it is handed the answer.
+	announce.SetQuietSince(v.QuietSince)
 
 	wakeword.Requested.Listen(v.Start)
 	wakeword.CancelRequested.Listen(func(struct{}) { v.CancelRequest() })
@@ -241,6 +263,14 @@ func build() *Voice {
 }
 
 func (v *Voice) Name() string { return "conversation" }
+
+// QuietSince is when the room was last clear of this device's own speech, which is a reply or an
+// announcement from Home Assistant and nothing else that sounds (not a ring, a timer, a chime or the
+// failure tone): now while one is still playing, the end of it plus what the speaker and the room
+// still carry afterwards (#960's rule, which can be a moment ahead of now), and zero if none has
+// been spoken since the daemon started. The microphones' history from that time on has none of the
+// speech in it. It is safe to call from any goroutine.
+func (v *Voice) QuietSince() time.Time { return v.turn.spokeSince() }
 
 // Actions is voice_effect (ShowEffect).
 func (v *Voice) Actions() []*esphome.Action {
@@ -324,7 +354,9 @@ func (v *Voice) HomeAssistant() bool { return v.vs.Subscribed() }
 // A wake word said over a ringing alarm or timer silences it first, the way a button press does:
 // whoever says it at a ringing alarm wants it quiet, and should not have to know the one word that
 // stops it. The turn goes on, over a quiet room, and "stop" in it ends the ring (see stopsRing).
-func (v *Voice) Start(slot int) { v.open(slot, false, time.Time{}, wakeClarity{}, time.Time{}, false) }
+func (v *Voice) Start(slot int) {
+	v.open(slot, false, time.Time{}, wakeClarity{}, time.Time{}, false, 0)
+}
 
 // CancelRequest is the Cancel request button: it ends a request that is running, whichever
 // assistant it is for and whatever step it is at, as a tap on the action button ends one, and like
@@ -341,12 +373,12 @@ func (v *Voice) CancelRequest() {
 
 // Woke is Start for the wake word itself, which is the one way a turn can be opened by mistake: by a
 // sound that was not the word (see Mistaken).
-func (v *Voice) Woke(slot int) { v.open(slot, true, time.Time{}, wakeClarity{}, time.Time{}, false) }
+func (v *Voice) Woke(slot int) { v.open(slot, true, time.Time{}, wakeClarity{}, time.Time{}, false, 0) }
 
 // WokeAt is Woke for a wake word heard at at and acted on later, once the devices that heard it agreed
 // which answers (feature/nearest). The turn sends what was said in between, from the history.
 func (v *Voice) WokeAt(slot int, at time.Time) {
-	v.open(slot, true, at, wakeClarity{}, time.Time{}, false)
+	v.open(slot, true, at, wakeClarity{}, time.Time{}, false, 0)
 }
 
 // WokeClear is WokeAt for a wake word Nearest device weighed against the other devices, having heard it
@@ -358,14 +390,25 @@ func (v *Voice) WokeClear(slot int, at time.Time, dB float64) {
 // WokeChimed is WokeClear for a wake word whose sound ChimeNow played as it was heard, at chimed (#727):
 // the turn opens without a second one, and times what it sends from that one. Zero chimed is WokeClear.
 func (v *Voice) WokeChimed(slot int, at time.Time, dB float64, chimed time.Time) {
-	v.open(slot, true, at, wakeClarity{dB: dB, measured: true}, chimed, false)
+	v.open(slot, true, at, wakeClarity{dB: dB, measured: true}, chimed, false, 0)
 }
 
 // WokeOver is WokeChimed for a wake word won while a device in the contest had a turn running (#102):
 // the turn opens without wake word audio, since another device's reply may be underneath the word in
 // the microphones and Home Assistant's verifier would reject it.
 func (v *Voice) WokeOver(slot int, at time.Time, dB float64, chimed time.Time) {
-	v.open(slot, true, at, wakeClarity{dB: dB, measured: true}, chimed, true)
+	v.open(slot, true, at, wakeClarity{dB: dB, measured: true}, chimed, true, 0)
+}
+
+// WokeAddon opens a turn for an add-on wake word carrying its exact crossing token so stale add-on
+// crossings are never matched by another woke start.
+func (v *Voice) WokeAddon(slot int, at time.Time, token uint64) {
+	v.open(slot, true, at, wakeClarity{}, time.Time{}, false, token)
+}
+
+// WokeAddonClear is WokeAddon for an add-on wake word that won nearest-device arbitration.
+func (v *Voice) WokeAddonClear(slot int, at time.Time, dB float64, chimed time.Time, overTurn bool, token uint64) {
+	v.open(slot, true, at, wakeClarity{dB: dB, measured: true}, chimed, overTurn, token)
 }
 
 // ChimeNow plays the wake sound for a wake word in slot heard just now, ahead of the turn it may open,
@@ -385,7 +428,9 @@ func (v *Voice) WokeOver(slot int, at time.Time, dB float64, chimed time.Time) {
 //   - not for a slot that calls a contact, which makes no wake sound; nor with the microphones taken or
 //     muted, where no turn opens; nor for a slot, or in quiet hours, with no sound at all;
 //   - not for a slot after the first with no wake word to reach its pipeline by, which the turn refuses
-//     without a sound (start).
+//     without a sound (start);
+//   - not when Home Assistant's Voice Support will check this wake (willCheckWake): the turn holds the
+//     sound until Voice Support accepts or the fallback elapses, so a turned-down wake stays silent (#954).
 func (v *Voice) ChimeNow(slot int) time.Time {
 	if micTaken() || ring.IsSounding() || wakeCallApplies(slot) || v.turn.Busy() || !wakeword.Tones(slot, false) {
 		return time.Time{}
@@ -394,6 +439,9 @@ func (v *Voice) ChimeNow(slot int) time.Time {
 		return time.Time{}
 	}
 	if muted, err := mute.Get().Muted(); err == nil && muted {
+		return time.Time{}
+	}
+	if v.turn.willCheckWake(slot) {
 		return time.Time{}
 	}
 	wakeChime(slot, false)
@@ -427,7 +475,7 @@ func (v *Voice) CanAnswer(slot int) bool {
 	return slot >= 0 && slot < len(v.ActiveWakeWords())
 }
 
-func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chimed time.Time, overTurn bool) {
+func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chimed time.Time, overTurn bool, wakeToken uint64) {
 	if micTaken() {
 		slog.Info("wake word ignored: the microphones are taken", "by", heldBy())
 		return
@@ -447,28 +495,41 @@ func (v *Voice) open(slot int, woke bool, at time.Time, heard wakeClarity, chime
 		return
 	}
 	if woke {
-		if at.IsZero() && !overTurn {
+		if at.IsZero() && !overTurn && wakeToken == 0 {
 			v.turn.Woke(slot)
 		} else {
 			if at.IsZero() {
 				at = time.Now()
 			}
-			v.turn.postWoke(slot, at, heard, chimed, overTurn)
+			v.turn.postWokeToken(slot, at, heard, chimed, overTurn, wakeToken)
 		}
 		return
 	}
 	v.turn.Start(slot)
 }
 
+// hearing is whether a turn in phase p may still bring words that answer a silenced ring (ring.Answers):
+// they come in while it listens, or while it waits on the pipeline.
+func hearing(p phase) bool { return p == phaseListening || p == phaseThinking }
+
 // Busy reports whether a turn is running, for anything that has to leave the speaker alone while one
 // is.
 func (v *Voice) Busy() bool { return v.turn.Busy() }
 
+// Replying reports whether the turn's answer is being said.
+func (v *Voice) Replying() bool { return v.turn.Phase() == phaseReplying }
+
+// Listening reports whether a voice turn is currently listening to the microphone. While listening,
+// a reported add-on wake word is part of the user's command and is ignored rather than interrupting.
+// Not longer listening (longer.go), which one takes over.
+func (v *Voice) Listening() bool { return v.turn.Phase() == phaseListening && !v.turn.inLonger.Load() }
+
 // Interruptible reports whether a wake word heard now takes the turn over: thinking or replying. While
-// listening, one is part of what is being said and is ignored (conversation.start).
+// listening, one is part of what is being said and is ignored (conversation.start), but in longer
+// listening.
 func (v *Voice) Interruptible() bool {
 	p := v.turn.Phase()
-	return p == phaseThinking || p == phaseReplying
+	return p == phaseThinking || p == phaseReplying || (p == phaseListening && v.turn.inLonger.Load())
 }
 
 // Cancel stops a turn that is running, for a gesture that turned out to mean something else: the
@@ -532,6 +593,13 @@ func SetShownHere(fn func(heard string) bool) { shownHere = fn }
 // would be worse than not listening for it at all. Nothing is playing then, so there is nothing the word
 // could sensibly mean.
 func (v *Voice) Interrupt() {
+	// In longer listening (listen1) "stop" ends the listening, and nothing else: the music under a recipe
+	// was playing all along, and nobody has said a wake word to stop it.
+	if v.turn.Phase() == phaseListening && v.turn.inLonger.Load() && !ring.IsSounding() {
+		slog.Info("stop word: ending the longer listening")
+		v.turn.Cancel()
+		return
+	}
 	// "<wake word>, stop" over a video: the turn's listening screen covered it and paused it under it,
 	// so nothing sounds, and the music below cannot find it either; the video is what was meant. While
 	// the turn thinks too, as the stop word can be heard only once the speaker has finished, and
@@ -566,6 +634,14 @@ func (v *Voice) Interrupt() {
 		}
 	}
 	v.Stop()
+}
+
+// Sounding reports whether the stop word has something to stop: a ring, the device's own speech or
+// another sound of its own, a video, or music. An add-on's "<word>, stop" (wake.report with stop,
+// docs/addon-api.md) is refused without it, so "Alexa, stop the timer" said with nothing sounding
+// stays a request to Home Assistant.
+func (v *Voice) Sounding() bool {
+	return ring.IsSounding() || speaker.Sound().Busy() || speaker.Get().VoiceSounding() || videoRunning() || musicPlaying()
 }
 
 // LookHere says the answer being given put something on the screen, so it is not followed by
@@ -691,6 +767,15 @@ func heldBy() string {
 	return y.name
 }
 
+// WithWakeSelectLock runs fn while holding Voice's wake-selection lock, serializing add-on slot
+// reconciliation against Home Assistant and settings-sheet wake word changes so running and saved
+// selections cannot diverge.
+func (v *Voice) WithWakeSelectLock(fn func()) {
+	v.wakeSelectMu.Lock()
+	defer v.wakeSelectMu.Unlock()
+	fn()
+}
+
 // OnWakeWord is called when Home Assistant changes the selection, so the engine can follow. It is
 // given every slot: load reports which of them it accepted, and only those are echoed back as
 // active, because Home Assistant takes the echo as authoritative and reverts a slot whose word is
@@ -699,47 +784,119 @@ func heldBy() string {
 //
 // selected is called after the slots have been written, for whatever else a new selection changes.
 func (v *Voice) OnWakeWord(load func(ids []string) []string, selected func()) {
-	v.vs.OnSetActiveWakeWords = func(ids []string) {
-		accepted := load(ids)
-		v.setActiveWakeWords(accepted)
+	v.wakeSelectMu.Lock()
+	v.wakeLoad = load
+	v.wakeSelected = selected
+	v.wakeSelectMu.Unlock()
 
-		for slot := range wakeword.Slots {
-			id := ""
-			if slot < len(accepted) {
-				id = accepted[slot]
-			}
-			if err := config.Set().Wake(slot).ID(id); err != nil {
-				slog.Error("saving the wake word failed", "slot", slot+1, "err", err)
-			}
-		}
-		// Nothing asked for is "No wake word", which must survive a restart; something asked for and
-		// refused is not, and leaves the start-up default to do its job.
-		if err := config.Set().NoneChosen(len(ids) == 0); err != nil {
-			slog.Error("saving the wake word choice failed", "err", err)
-		}
-		if len(accepted) != len(ids) {
-			slog.Warn("some wake words were refused", "asked", ids, "running", accepted)
+	v.vs.OnSetActiveWakeWords = func(ids []string) {
+		v.wakeSelectMu.Lock()
+		v.applyWakeWordSelectionLocked(ids, load, false)
+		running := v.ActiveWakeWords()
+		v.wakeSelectMu.Unlock()
+		// Another word took the place of one that is not set up. Home Assistant shows "No wake word" for
+		// that until it asks again. home-assistant/core#192714 or home-assistant/core#188435 should fix it
+		// there: once the oldest Home Assistant we support has either, this block, wakeword.ReconnectNow
+		// and idleReconnect.now can go.
+		if len(running) > 0 && !slices.Contains(ids, running[0]) {
+			reconnectNow()
 		}
 		warnRepeatedWord()
-		selected()
+		if selected != nil {
+			selected()
+		}
+	}
+}
+
+func (v *Voice) applyWakeWordSelectionLocked(ids []string, load func(ids []string) []string, explicitSlot0 bool) {
+	prevActive := v.ActiveWakeWords()
+	prevSaved := config.Get().Wake
+	accepted := load(ids)
+	v.setActiveWakeWords(accepted)
+
+	models := wake.Lib().AssistantModels()
+	release := config.HoldWrites()
+	for slot := range wakeword.Slots {
+		prevShown := ""
+		if slot < len(prevActive) {
+			prevShown = prevActive[slot]
+		}
+		id := ""
+		if slot < len(accepted) {
+			id = accepted[slot]
+		}
+		sw := prevSaved.Slot(slot)
+		// When a slot is only showing a fallback for an offline add-on word and Home Assistant
+		// echoes that fallback back unchanged (for instance, the owner changed the other slot in
+		// Home Assistant), keep the saved add-on choice in state.json. An explicit owner pick of
+		// slot 0 through ChooseWakeWord (setup page or device settings sheet) saves the chosen
+		// built-in word even when it matches the fallback currently shown.
+		if !(explicitSlot0 && slot == 0) && len(ids) > 0 && savedSlotIsAddon(sw) && sw.ID != prevShown && id == prevShown {
+			continue
+		}
+		addon := ""
+		if id != "" {
+			if m, ok := wake.Find(models, id); ok && m.Kind == wake.KindAddon {
+				addon = m.Addon
+			}
+		}
+		if err := config.Set().Wake(slot).Choice(id, addon); err != nil {
+			slog.Error("saving the wake word failed", "slot", slot+1, "err", err)
+		}
+	}
+	// Nothing asked for is "No wake word", which must survive a restart; something asked for and
+	// refused is not, and leaves the start-up default to do its job.
+	if err := config.Set().NoneChosen(len(ids) == 0); err != nil {
+		slog.Error("saving the wake word choice failed", "err", err)
+	}
+	release()
+	if len(accepted) != len(ids) {
+		slog.Warn("some wake words were refused", "asked", ids, "running", accepted)
 	}
 }
 
 // ChooseWakeWord puts id in the first slot from the device itself — the settings sheet — by the same
-// path Home Assistant's selection takes, keeping a second slot if one is set. The API then reconnects,
-// because Home Assistant reads the selection once per connection and would otherwise keep showing
-// the old word.
+// path Home Assistant's selection takes, keeping a second slot if one is set (including a saved
+// add-on word whose add-on is offline or just reconnected). The API then reconnects, because Home
+// Assistant reads the selection once per connection and would otherwise keep showing the old word.
 func (v *Voice) ChooseWakeWord(id string) {
-	set := v.vs.OnSetActiveWakeWords
-	if set == nil || id == "" {
+	if id == "" {
+		return
+	}
+	v.wakeSelectMu.Lock()
+	load := v.wakeLoad
+	selected := v.wakeSelected
+	if load == nil {
+		set := v.vs.OnSetActiveWakeWords
+		v.wakeSelectMu.Unlock()
+		if set == nil {
+			return
+		}
+		ids := []string{id}
+		if cur := v.ActiveWakeWords(); len(cur) > 1 && cur[1] != id {
+			ids = append(ids, cur[1])
+		}
+		slog.Info("wake word chosen on the device", "id", id)
+		set(ids)
+		component.Reconnect.Emit(struct{}{})
 		return
 	}
 	ids := []string{id}
-	if cur := v.ActiveWakeWords(); len(cur) > 1 && cur[1] != id {
+	cur := v.ActiveWakeWords()
+	if len(cur) > 1 && cur[1] != id {
 		ids = append(ids, cur[1])
+	} else if sw := config.Get().Wake.Slot(1); savedSlotIsAddon(sw) && sw.ID != id {
+		if m, ok := wake.Find(wake.Lib().AssistantModels(), sw.ID); ok && m.Kind == wake.KindAddon && m.Addon == sw.Addon {
+			ids = append(ids, sw.ID)
+		}
 	}
 	slog.Info("wake word chosen on the device", "id", id)
-	set(ids)
+	v.applyWakeWordSelectionLocked(ids, load, true)
+	v.wakeSelectMu.Unlock()
+	warnRepeatedWord()
+	if selected != nil {
+		selected()
+	}
 	component.Reconnect.Emit(struct{}{})
 }
 

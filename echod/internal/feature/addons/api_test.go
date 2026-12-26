@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -43,6 +45,16 @@ func (f *fakeAPI) Removed(id string) {
 	f.mu.Unlock()
 }
 
+// Serve makes the fake a StreamAPI too, for the Panel's shape of the supervisor (api_panel_test.go):
+// it records the grant and the stream it was handed, and ends.
+func (f *fakeAPI) Serve(g APIGrant, rw io.ReadWriteCloser) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.opened = append(f.opened, g)
+	f.events = append(f.events, "serve "+g.ID)
+	return nil
+}
+
 func (f *fakeAPI) saw() []string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -66,6 +78,9 @@ func (r *rig) apiVersion(id, ver string) catalog.Version {
 // the capabilities it was agreed to; the socket goes when it stops, and what it set on the device when
 // it is removed. Its settings stay with its state when that is kept.
 func TestAnAPIAddonIsGivenItsSocket(t *testing.T) {
+	if wasmHost {
+		t.Skip("a Panel serves the API over a stream, not a socket (TestAnAPIAddonIsGivenItsStream)")
+	}
 	r := newRig(t)
 	api := &fakeAPI{}
 	r.m.SetAPI(api)
@@ -397,5 +412,70 @@ func TestAnAddonIsToldWhyItStops(t *testing.T) {
 	want := []string{"meals stop " + stopGrace.String(), "meals remove " + stopGrace.String()}
 	if got := api.told(); !slices.Equal(got, want) {
 		t.Errorf("told %v, want %v", got, want)
+	}
+}
+
+// The place is kept with the install and follows the version: an update that gives, moves or takes a
+// page reaches the grant and asks Home Assistant to read the list again.
+func TestAnUpdateMovesThePlace(t *testing.T) {
+	r := newRig(t)
+	r.m.SetAPI(&fakeAPI{})
+	var mu sync.Mutex
+	relists := 0
+	r.m.changed = func(entities bool) {
+		if entities {
+			mu.Lock()
+			relists++
+			mu.Unlock()
+		}
+	}
+	count := func() int { mu.Lock(); defer mu.Unlock(); return relists }
+	makeVer := func(ver, place string) catalog.Version {
+		v := r.version("meals", ver, []byte("{}"))
+		v.Requires, v.API, v.Place = []string{"api1"}, 1, place
+		if place != "" {
+			v.Requires = append(v.Requires, addonapi.LevelPlace1)
+		}
+		v.Capabilities, v.Commands = []string{"commands"}, []string{"next"}
+		b, _ := json.Marshal(catalog.Manifest{
+			ID: "meals", Version: ver, Command: []string{"meals"}, Ports: v.Ports, MemoryMB: v.MemoryMB,
+			API: 1, Capabilities: v.Capabilities, Place: place,
+			Commands: []addonapi.Command{{Name: "next"}},
+		})
+		m := r.assets.put("/meals/"+ver+"/addon.json", b)
+		v.Manifest = &m
+		return v
+	}
+	var versions []catalog.Version
+	for i, place := range []string{"playback", "ring", ""} {
+		ver := fmt.Sprintf("0.%d.0", i+1)
+		versions = append(versions, makeVer(ver, place))
+		r.serve(catalog.Catalog{Format: 2, Serial: int64(i + 1), Addons: []catalog.Addon{entry("meals", versions...)}})
+		before := count()
+		if i == 0 {
+			r.run()
+			if err := r.m.Install(context.Background(), "meals", ver, r.shown("meals", ver), true); err != nil {
+				t.Fatal(err)
+			}
+			r.waitState("meals", StateRunning)
+		} else {
+			if err := r.m.Refresh(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- r.m.Update(context.Background(), "meals", "", false, true) }()
+			eventually(t, ver+" to start", func() bool { return r.procs.count() == i+1 })
+			r.clock.waitPending(t, 1, trialFor)
+			r.clock.Advance(trialFor)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+		}
+		if g, ok := r.m.APIGrantOf("meals"); !ok || g.Place != place {
+			t.Errorf("%s: the grant's place is %q, want %q", ver, g.Place, place)
+		}
+		if count() == before {
+			t.Errorf("%s: no relist", ver)
+		}
 	}
 }

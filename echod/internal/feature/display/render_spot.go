@@ -14,6 +14,7 @@ import (
 	"golang.org/x/image/font"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/alarm"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/dashboard"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
@@ -94,16 +95,20 @@ type roundScene struct {
 	dashMode   config.DashboardMode
 	dash       dashboard.View
 	drawn      dashboard.Drawn
+	picFx      skyFx // the weather over its pictures that ask for it (picture_weather.go)
 	dashScroll int
 	dashAdjust dashAdjusting
+	rooms      roomsView
 
 	now            time.Time
 	phase          string // idle, listening, thinking, replying, lingering
 	heard, reply   string
-	failed         string  // why the request failed, while its line lingers in the answer's place (turn_failed.go)
-	said           float64 // how much of the reply the voice has said, 0 to 1 (voice.Spoken)
-	eq             *eqView // a turn's picture, when turns are drawn as the wave or the bars
-	cue            string  // a turn's phase, when turns are a cue over the face and phase is idle (turn_cue.go)
+	failed         string     // why the request failed, while its line lingers in the answer's place (turn_failed.go)
+	said           float64    // how much of the reply the voice has said, 0 to 1 (voice.Spoken)
+	eq             *eqView    // a turn's picture, when turns are drawn as the wave or the bars
+	longer         longerView // longer listening under way, its sign (turn_longer.go)
+	cue            string     // a turn's phase, when turns are a cue over the face and phase is idle (turn_cue.go)
+	turnOver       bool       // a page-replacing turn screen drawn over an add-on's page opened during this turn (turn_cue.go)
 	muted          bool
 	mutedSubtle    bool   // the muted ring drawn thin and dim (mutering_spot.go)
 	linkDown       string // what the device has lost, its Wi-Fi or Home Assistant, for the clock faces to say (link_status.go)
@@ -138,6 +143,8 @@ type roundScene struct {
 	radioSel   int
 	radar      home.RadarView
 	radarOn    bool
+	// faved is whether the music face's star is filled (display_spot_strip.go).
+	faved bool
 
 	camera     home.CameraView
 	showCamera bool
@@ -196,6 +203,10 @@ type roundScene struct {
 	slideshowClockAt string
 	// slideshowCaptions are when and where the screensaver's photo was taken, to write over it.
 	slideshowCaptions []home.PhotoCaption
+	// slideshowCollageTitle is the "On this day · 2018 · 2015" line for a memories collage.
+	slideshowCollageTitle string
+	// photoHide is the long-press hide sheet over a slideshow photo (photo_hide_spot.go).
+	photoHide *photoHideView
 	// saverWeather puts the weather with the screensaver's clock (#502).
 	saverWeather bool
 	// saverCountdown draws how much of the photo's time has gone, saverDone of it (#656).
@@ -256,12 +267,15 @@ type roundScene struct {
 	sunrise     float64
 	sunriseFace bool
 
-	// redClock is the night as the red clock alone, in redStyle (render_night_spot.go), where nothing
-	// else has to be shown.
-	redClock bool
-	redStyle string
+	// redClock is the night as the red clock alone, in redStyle at redBrightness (render_night_spot.go),
+	// where nothing else has to be shown.
+	redClock      bool
+	redStyle      string
+	redBrightness int
 	// nightInfo has a notification shown on the night clock, in the night's tone (render_night_spot.go).
 	nightInfo bool
+	// nextAlarm is the alarm the clock says, by day and by night (night_alarm_spot.go); nil for none.
+	nextAlarm *alarm.Upcoming
 
 	// style is what the clock style in force shows beyond the time (clock_style.go).
 	style styleFacts
@@ -278,6 +292,9 @@ type roundScene struct {
 	video         video.State
 	showVideo     bool
 	videoLive     bool
+	videoHeld     bool // as the Show's scene has it
+	videoKeep     bool // as the Show's scene has it
+	videoWaiting  bool // as the Show's scene has it
 	videoControls bool
 	videoSeek     seekView
 	videoFit      bool
@@ -350,6 +367,8 @@ type roundRenderer struct {
 	// canvas goes over the picture (render_video_spot.go).
 	videoZones []videoZone
 	videoOver  image.Rectangle
+	// covers is the lines and rings drawn each frame, as pixels and coverage (cover_spot.go).
+	covers coverCache
 	// seekBars is the video's bar to seek on, as the Show's renderer has it (seekbar.go).
 	seekBars seekBars
 }
@@ -401,7 +420,10 @@ func (r *roundRenderer) draw(s roundScene) {
 	}
 	r.videoOver = image.Rectangle{}
 	r.setCaptionsAt(image.Rectangle{}) // until a frame draws them (render_cue_spot.go)
+	r.picSky.begin(s.picFx, s.now)
+	defer r.picturesEnd()
 	// Where an add-on's page, face or card was is nothing to tap once something else is drawn there.
+	defer r.longerSign(s) // over everything, whatever the frame turns out to be
 	r.addonForget(&r.addon, s.addonPage == nil, s.addonCard == nil)
 	faceDrawn := false
 	defer func() {
@@ -567,6 +589,7 @@ func (r *roundRenderer) draw(s roundScene) {
 		if s.slideshow != nil {
 			r.slideshowBackground(s.slideshow)
 			r.artWeather(s)
+			r.collageTitleSpot(s)
 		}
 		// The face wanders a few pixels against image retention (clock_drift_spot.go); the Call button,
 		// drawn after it, stays put.
@@ -578,6 +601,9 @@ func (r *roundRenderer) draw(s roundScene) {
 			r.callDrawn = true
 		}
 		r.addonCardSpot(s)
+	}
+	if s.photoHide != nil && !s.menuOpen {
+		r.photoHideFace(s.photoHide)
 	}
 	if s.menuOpen {
 		r.press.on = s.press.on
@@ -717,6 +743,17 @@ func (r *roundRenderer) classicClockFace(s roundScene) {
 		r.centered(r.body, fmt.Sprintf(tr("timer_left_s"), clockDuration(t.Left)), line, colTimer)
 		line += 34
 	}
+	// The next alarm, unless what still comes under it would then not fit the circle.
+	after := 0
+	for _, more := range []string{s.missed, s.slideshowTrouble} {
+		if more != "" {
+			after += 34
+		}
+	}
+	if next := nightAlarmText(s.nextAlarm, now, screenLang()); next != "" && line+after <= dayAlarmFoot {
+		r.centered(r.fitted(false, dayAlarmMost, next, footRoom(line)), next, line, colDim)
+		line += 34
+	}
 	if s.missed != "" {
 		r.centered(r.small, s.missed, line, colTimer)
 		line += 34
@@ -785,6 +822,19 @@ func (r *roundRenderer) arc(r0, r1 float64, a0, a1 float64, c color.RGBA) {
 // ringAt is arc about any center.
 func (r *roundRenderer) ringAt(cx, cy, r0, r1 float64, a0, a1 float64, c color.RGBA) {
 	full := a1-a0 >= 2*math.Pi-1e-9
+	if full {
+		// A whole ring is the same pixels at the same coverage every frame (the rim, the track):
+		// worked out once, then only blended (cover_spot.go).
+		r.covers.apply(r, coverKey{kind: 'r', a: [5]float64{cx, cy, r0, r1}}, c, func(put func(x, y int, cover float64)) {
+			r.ringCover(cx, cy, r0, r1, a0, a1, true, put)
+		})
+		return
+	}
+	r.ringCover(cx, cy, r0, r1, a0, a1, false, r.blend3(c))
+}
+
+// ringCover calls put with each pixel of the ring and how much of it the ring covers.
+func (r *roundRenderer) ringCover(cx, cy, r0, r1 float64, a0, a1 float64, full bool, put func(x, y int, cover float64)) {
 	b := r.dst.Rect
 	outer, inner := r1+1, r0-1
 	for y := max(int(cy-r1)-1, b.Min.Y); y <= min(int(cy+r1)+1, b.Max.Y-1); y++ {
@@ -825,7 +875,7 @@ func (r *roundRenderer) ringAt(cx, cy, r0, r1 float64, a0, a1 float64, c color.R
 					}
 				}
 				cover := math.Min(math.Min(d-(r0-1), (r1+1)-d), 1)
-				r.blend(x, y, c, cover)
+				put(x, y, cover)
 			}
 		}
 	}
@@ -848,6 +898,15 @@ func (r *roundRenderer) discAt(cx, cy, rad float64, c color.RGBA) {
 
 // line strokes a segment w wide with round ends.
 func (r *roundRenderer) line(x0, y0, x1, y1, w float64, c color.RGBA) {
+	// The same line is drawn every frame (a clock's ticks and hands change at most each second):
+	// its pixels and coverage are worked out once, then only blended (cover_spot.go).
+	r.covers.apply(r, coverKey{kind: 'l', a: [5]float64{x0, y0, x1, y1, w}}, c, func(put func(x, y int, cover float64)) {
+		r.lineCover(x0, y0, x1, y1, w, put)
+	})
+}
+
+// lineCover calls put with each pixel of the line and how much of it the line covers.
+func (r *roundRenderer) lineCover(x0, y0, x1, y1, w float64, put func(x, y int, cover float64)) {
 	hw := w / 2
 	dx, dy := x1-x0, y1-y0
 	l2 := dx*dx + dy*dy
@@ -861,8 +920,14 @@ func (r *roundRenderer) line(x0, y0, x1, y1, w float64, c color.RGBA) {
 			if l2 > 0 {
 				t = math.Min(math.Max(((px-x0)*dx+(py-y0)*dy)/l2, 0), 1)
 			}
-			d := math.Hypot(px-(x0+t*dx), py-(y0+t*dy))
-			r.blend(x, y, c, math.Min(hw+0.5-d, 1))
+			ex, ey := px-(x0+t*dx), py-(y0+t*dy)
+			// Farther than the line reaches (by more than rounding could move it): covered by nothing,
+			// and not worth a square root.
+			if reach := hw + 0.5; ex*ex+ey*ey > reach*reach*(1+1e-9) {
+				continue
+			}
+			d := math.Hypot(ex, ey)
+			put(x, y, math.Min(hw+0.5-d, 1))
 		}
 	}
 }
@@ -897,6 +962,11 @@ func (r *roundRenderer) clear() {
 // dim darkens the whole canvas by alpha.
 func (r *roundRenderer) dim(alpha uint8) {
 	washOver(r.dst, r.dst.Rect, color.RGBA{0, 0, 0, alpha})
+}
+
+// blend3 is blend with c for put.
+func (r *roundRenderer) blend3(c color.RGBA) func(x, y int, cover float64) {
+	return func(x, y int, cover float64) { r.blend(x, y, c, cover) }
 }
 
 func (r *roundRenderer) blend(x, y int, c color.RGBA, cover float64) {

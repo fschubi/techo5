@@ -145,6 +145,12 @@ type link struct {
 	// silence much longer than that is the other end gone, not quiet.
 	talking atomic.Bool
 
+	// peerWake is set once the other end said it takes the wake signal (farwake.go), peerWords the wake
+	// words it listens for; wakes holds the last few times it said it heard one.
+	peerWake  atomic.Bool
+	peerWords atomic.Pointer[[]string]
+	wakes     wakeTimes
+
 	closeOnce sync.Once
 }
 
@@ -172,6 +178,9 @@ func newLink(c *sealed.Conn) *link {
 			t, b, err := readMsg(c)
 			if err != nil || t == msgBye {
 				return
+			}
+			if l.sort(t, b) {
+				continue
 			}
 			switch t {
 			case msgAudio:
@@ -367,6 +376,20 @@ func (p *Phone) intercomIn(w http.ResponseWriter, r *http.Request) {
 	fire("ringing", p.State())
 
 	rctx, stopRing := context.WithCancel(ctx)
+	// The ring, the chime and a delayed Drop In run beside the call; the handler stops them and waits
+	// for them before it returns, so none of them outlives the call it was for and acts on the next.
+	var workers sync.WaitGroup
+	defer func() {
+		stopRing()
+		workers.Wait()
+	}()
+	beside := func(name string, f func()) {
+		workers.Add(1)
+		safe.Go(name, func() {
+			defer workers.Done()
+			f()
+		})
+	}
 	tone := ringTone()
 	if dropIn {
 		// Drop In: a chime rather than a ring, and then it is answered by itself. The call page says
@@ -382,7 +405,7 @@ func (p *Phone) intercomIn(w http.ResponseWriter, r *http.Request) {
 			delay = 0 // a hand-edited or unknown value: the immediate Drop In, as the setting then shows
 		}
 		if delay == 0 {
-			safe.Go("intercom: chime", func() {
+			beside("intercom: chime", func() {
 				if chime(rctx) {
 					p.answerIf(answered)
 					return
@@ -392,7 +415,7 @@ func (p *Phone) intercomIn(w http.ResponseWriter, r *http.Request) {
 				}
 			})
 		} else {
-			safe.Go("intercom: delayed drop in", func() {
+			beside("intercom: delayed drop in", func() {
 				// Ring while waiting; the delay starts with the incoming call, not the WAV.
 				ringCtx, endRing := context.WithCancel(rctx)
 				ringFinished := make(chan struct{})
@@ -461,7 +484,7 @@ func (p *Phone) intercomIn(w http.ResponseWriter, r *http.Request) {
 			})
 		}
 	} else {
-		safe.Go("intercom: ring", func() { ring(rctx, tone) })
+		beside("intercom: ring", func() { ring(rctx, tone) })
 	}
 	timeout := time.NewTimer(intercomRingFor)
 	defer timeout.Stop()
@@ -474,6 +497,7 @@ func (p *Phone) intercomIn(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		l.talk()
+		defer l.begin()()
 		p.talk(ctx, l.goneContext(), func(tctx context.Context) error { return carry(tctx, l, l, true, p.say) },
 			func(context.Context) error { l.close(); return nil })
 	case <-ctx.Done():
@@ -589,6 +613,7 @@ func (p *Phone) CallDevice(name string) error {
 			return
 		}
 		l.talk()
+		defer l.begin()()
 		p.talk(ctx, l.goneContext(), func(tctx context.Context) error { return carry(tctx, l, l, true, p.say) },
 			func(context.Context) error { l.close(); return nil })
 	})
@@ -622,18 +647,27 @@ func chime(ctx context.Context) bool {
 }
 
 // knownDevice reports whether a caller is a device this one already knows, calling from that
-// device's own address, and one that could call at all (callable). A variable, so a test can stand in
-// for the devices announcing themselves.
-var knownDevice = func(name, from string) bool {
-	if from == "" {
+// device's own address, and one that could call at all (callable).
+func knownDevice(name, from string) bool { return (*knownDeviceFn.Load())(name, from) }
+
+// knownDeviceFn is what knownDevice asks: held atomically, so a test can stand in for the devices
+// announcing themselves while a call it started is still being handled (a delayed Drop In's
+// goroutine reads it after the test may have ended and put the real one back).
+var knownDeviceFn atomic.Pointer[func(name, from string) bool]
+
+func init() {
+	f := func(name, from string) bool {
+		if from == "" {
+			return false
+		}
+		for _, pe := range callable() {
+			if strings.EqualFold(pe.Name, name) && pe.Address == from {
+				return true
+			}
+		}
 		return false
 	}
-	for _, pe := range callable() {
-		if strings.EqualFold(pe.Name, name) && pe.Address == from {
-			return true
-		}
-	}
-	return false
+	knownDeviceFn.Store(&f)
 }
 
 // findPeer is the device in the house with this name, however it is capitalized, among those a call

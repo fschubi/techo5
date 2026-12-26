@@ -24,6 +24,7 @@ type dashTile struct {
 	action *dashboard.Action
 	adjust *dashboard.Adjust
 	entity string // the entity it shows, for a long press to open its sheet
+	name   string // the name the tile shows, for its sheet to be headed with (the card's own, where it sets one)
 	// tess is a Tessera tile's place in its layout, one past it (zero for none); page is a page of the
 	// Tessera page a tap goes to, one past it; ctl is one of a Tessera tile's controls (tessera.go).
 	tess, page int
@@ -67,6 +68,7 @@ type mediaZone struct {
 	r     image.Rectangle
 	kind  int
 	index int
+	id    string // what the part stands for, where an index alone could point at another by the next frame
 }
 
 // sheetSlider is a slider on a sheet where it was drawn: the color sheet's band of whites or of
@@ -135,7 +137,13 @@ type textKey struct {
 // textFace is the screen's own font at size, regular or bold, made once: for the dashboard's bigger
 // tiles, whose words grow with them past the fixed sizes the rest of the page uses.
 func (r *paint) textFace(bold bool, size int) font.Face {
-	key := textKey{r.faceKey(), bold, r.s(size)}
+	return r.textFacePx(bold, r.s(size))
+}
+
+// textFacePx is textFace at px pixels, unscaled: for a page that sizes its words by its own measure,
+// as the rooms page does by its circle's.
+func (r *paint) textFacePx(bold bool, px int) font.Face {
+	key := textKey{r.faceKey(), bold, px}
 	if fc, ok := textFaces.Load(key); ok {
 		return fc.(font.Face)
 	}
@@ -160,6 +168,11 @@ func (r *paint) textFace(bold bool, size int) font.Face {
 
 // iconFace is the icon font at size, made once.
 func (r *paint) iconFace(size int) font.Face {
+	return iconFacePx(r.s(size))
+}
+
+// iconFacePx is the icon font at px pixels, unscaled, made once.
+func iconFacePx(px int) font.Face {
 	iconOnce.Do(func() {
 		f, err := opentype.Parse(mdi.Font)
 		if err != nil {
@@ -171,7 +184,6 @@ func (r *paint) iconFace(size int) font.Face {
 	if iconFont == nil {
 		return nil
 	}
-	px := r.s(size)
 	if fc, ok := iconFaces.Load(px); ok {
 		return fc.(font.Face)
 	}
@@ -183,52 +195,22 @@ func (r *paint) iconFace(size int) font.Face {
 	return fc
 }
 
-// wrapLines breaks text into lines no wider than w.
+// wrapLines breaks text into lines no wider than w (wrapBy, which cuts a Japanese run between its
+// characters), the last one cut short to fit if a single word is wider than the line.
 func (r *paint) wrapLines(face font.Face, text string, w int) []string {
-	var lines []string
-	line := ""
-	for _, word := range strings.Fields(text) {
-		if parts := r.characterLines(face, word, w); len(parts) > 0 {
-			if line != "" {
-				// The Japanese run goes on from the words before it as far as the line has room
-				// ("Home" is not left alone on a line before "Assistantで…").
-				if n := r.runOn(face, line, word, w); n > 0 {
-					line, word = line+" "+word[:n], word[n:]
-					if parts = r.characterLines(face, word, w); len(parts) == 0 {
-						lines = append(lines, line)
-						line = word
-						continue
-					}
-				}
-				lines = append(lines, line)
-			}
-			lines = append(lines, parts[:len(parts)-1]...)
-			line = parts[len(parts)-1]
-			continue
-		}
-		try := word
-		if line != "" {
-			try = line + " " + word
-		}
-		if line != "" && r.width(face, try) > w {
-			// A Japanese run is cut between its characters rather than at the space before it.
-			if n := r.runOn(face, line, word, w); n > 0 {
-				line, word = line+" "+word[:n], word[n:]
-			}
-			lines = append(lines, line)
-			line = word
-			continue
-		}
-		line = try
-	}
-	if line != "" {
-		lines = append(lines, r.fit(face, line, w))
+	lines := wrapBy(func(s string) int { return r.width(face, s) }, text, w)
+	if n := len(lines); n > 0 {
+		lines[n-1] = r.fit(face, lines[n-1], w)
 	}
 	return lines
 }
 
 // drawnTap is a tap on the drawn dashboard: on a tile, it does what the tile says.
 func (d *Display) drawnTap(x, y int) {
+	if d.roomsUp() {
+		d.roomTap(x, y)
+		return
+	}
 	if d.colorTap(x, y) {
 		return
 	}
@@ -247,6 +229,9 @@ func (d *Display) tileTap(t *dashTile, x int) {
 		// A thermostat whose card sets no tap of its own (more-info, Home Assistant's default for it):
 		// its controls (climatePress).
 		d.climatePress(t, x)
+	case strings.HasPrefix(t.entity, "alarm_control_panel."):
+		// An alarm panel whose card sets no tap of its own (more-info): its buttons and keypad.
+		d.alarmPress(t)
 	}
 }
 
@@ -267,6 +252,10 @@ func (d *Display) tileAt(x, y int) *dashTile {
 
 // drawnHold is a finger coming down on the drawn dashboard; what it is doing is decided as it moves.
 func (d *Display) drawnHold(x, y int) {
+	if d.roomsUp() {
+		d.roomDown(x, y)
+		return
+	}
 	t := d.tileAt(x, y)
 	d.mu.Lock()
 	d.dashDrag.at = image.Pt(x, y)
@@ -299,6 +288,10 @@ const slideStart = 14
 // it, and along a tile with a level is that level following it, a tile's width from one end of its
 // range to the other.
 func (d *Display) drawnMove(x, y int) {
+	if d.roomsUp() {
+		d.roomMove(x, y)
+		return
+	}
 	sheet := d.colorOpen()
 	_, content := d.r.dash()
 	d.mu.Lock()
@@ -352,6 +345,10 @@ func (d *Display) drawnMove(x, y int) {
 // drawnRelease is the finger lifting at x, y: a slide sets its level. A finger that stayed put until
 // it was a long press has acted already (tileHeld). With the color sheet up, it is the sheet's.
 func (d *Display) drawnRelease(x, y int) {
+	if d.roomsUp() {
+		d.roomRelease(x, y)
+		return
+	}
 	d.mu.Lock()
 	dr := d.dashDrag
 	d.dashDrag = drawnDrag{}

@@ -13,6 +13,7 @@ import (
 	xdraw "golang.org/x/image/draw"
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addonhost"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/picscale"
 
@@ -177,11 +178,15 @@ func (d *Display) openAddon(id, name string) {
 			return
 		}
 	}
+	keeps := addonKeeps(id)
 	d.mu.Lock()
 	if d.addon.page != id {
 		d.addon.scrolls = [maxSceneLists]int{}
 	}
-	d.addon.page, d.addon.name, d.addon.touched = id, name, time.Now()
+	now := time.Now()
+	d.addon.page, d.addon.name, d.addon.opened, d.addon.touched, d.addon.voiced = id, name, now, now, false
+	d.addon.answer, d.addon.keeps = false, keeps
+	d.standinOpenedLocked(id, now)
 	if d.menuOpen {
 		d.closeMenu()
 	}
@@ -194,11 +199,14 @@ func (d *Display) openAddon(id, name string) {
 // pad, the ring menu and settings sheet go away so the held page takes the face at once.
 func (d *Display) holdAddon(id, name string) {
 	closePIN()
+	keeps := addonKeeps(id)
 	d.mu.Lock()
 	if d.addon.page != id {
 		d.addon.scrolls = [maxSceneLists]int{}
 	}
-	d.addon.page, d.addon.name, d.addon.touched = id, name, time.Now()
+	now := time.Now()
+	d.addon.page, d.addon.name, d.addon.opened, d.addon.touched, d.addon.voiced = id, name, now, now, false
+	d.addon.answer, d.addon.keeps = false, keeps
 	d.sheetOpen = false
 	if d.menuOpen {
 		d.closeMenu()
@@ -217,7 +225,7 @@ func (d *Display) panelBusyNow(now time.Time) (string, bool) {
 	d.mu.Lock()
 	phase := d.view.Phase
 	d.mu.Unlock()
-	return phase, phone.Get().Busy() || ringingNow(now).any() || d.firstRunActive()
+	return phase, phone.Get().Busy() || ringingNow(now).any() || d.firstRunActive() || announce.Get().Recording()
 }
 
 // addonBackEdge is how near the left edge of the circle a swipe right starts to be the back gesture.

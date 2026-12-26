@@ -66,3 +66,101 @@ func TestNoWakeWordStaysChosen(t *testing.T) {
 		t.Error("choosing a word left No wake word recorded")
 	}
 }
+
+// Home Assistant shows a word the device put in place of the chosen one only once it has connected again,
+// so the choice asks for that; a choice that runs as asked, or a second word left out, does not.
+func TestAnotherWordThanChosenReconnects(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	asked := 0
+	was := reconnectNow
+	reconnectNow = func() { asked++ }
+	t.Cleanup(func() { reconnectNow = was })
+
+	const missing = "vendor_alexa"
+	v := &Voice{vs: &esphome.VoiceSatellite{}}
+	v.OnWakeWord(func(ids []string) []string {
+		var left []string
+		for _, id := range ids {
+			if id != missing {
+				left = append(left, id)
+			}
+		}
+		if len(ids) > 0 && len(left) == 0 {
+			left = []string{wake.DefaultModel}
+		}
+		return left
+	}, func() {})
+
+	for _, tc := range []struct {
+		ids  []string
+		want int
+	}{
+		{[]string{missing}, 1},
+		{[]string{"hey_jarvis", missing}, 0},
+		{[]string{"hey_jarvis"}, 0},
+		{nil, 0},
+	} {
+		asked = 0
+		v.vs.OnSetActiveWakeWords(tc.ids)
+		if asked != tc.want {
+			t.Errorf("chose %v, running %v: asked to reconnect %d times, want %d", tc.ids, v.ActiveWakeWords(), asked, tc.want)
+		}
+	}
+}
+
+// When slot 1 is showing a built-in fallback for an offline add-on word, Home Assistant echoing
+// that fallback back must preserve the saved add-on choice, whereas an explicit owner choice of the
+// fallback word through ChooseWakeWord (setup page or settings sheet) must save the built-in word.
+func TestChooseFallbackWakeWordSticksWhileHAEchoKeepsAddon(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	if err := config.Set().Wake(0).Choice("addon_custom:alexa", "custom"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Set().Wake(1).Choice("addon_other:computer", "other"); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.Set().NoneChosen(false); err != nil {
+		t.Fatal(err)
+	}
+
+	v := &Voice{vs: &esphome.VoiceSatellite{ActiveWakeWords: []string{wake.DefaultModel}}}
+	v.OnWakeWord(func(ids []string) []string { return ids }, func() {})
+
+	// Home Assistant echoes slot 1's fallback word while changing slot 2: keep the saved add-on word.
+	v.vs.OnSetActiveWakeWords([]string{wake.DefaultModel, "hey_jarvis"})
+	if sw := config.Get().Wake.Slot(0); sw.ID != "addon_custom:alexa" || sw.Addon != "custom" {
+		t.Fatalf("after HA echo, slot 0 = %+v, want saved add-on choice preserved", sw)
+	}
+	if sw := config.Get().Wake.Slot(1); sw.ID != "hey_jarvis" || sw.Addon != "" {
+		t.Fatalf("after HA echo, slot 1 = %+v, want hey_jarvis", sw)
+	}
+
+	// Reset slot 1 to an offline add-on word too, with slot 0 showing the fallback word.
+	if err := config.Set().Wake(1).Choice("addon_other:computer", "other"); err != nil {
+		t.Fatal(err)
+	}
+	v.setActiveWakeWords([]string{wake.DefaultModel})
+
+	// Owner explicitly chooses the fallback word through ChooseWakeWord: slot 0 saves it, while
+	// slot 1's offline add-on choice stays preserved.
+	v.ChooseWakeWord(wake.DefaultModel)
+	if sw := config.Get().Wake.Slot(0); sw.ID != wake.DefaultModel || sw.Addon != "" {
+		t.Fatalf("after explicit ChooseWakeWord, slot 0 = %+v, want %q with empty addon", sw, wake.DefaultModel)
+	}
+	if sw := config.Get().Wake.Slot(1); sw.ID != "addon_other:computer" || sw.Addon != "other" {
+		t.Fatalf("after explicit ChooseWakeWord, slot 1 = %+v, want offline add-on choice preserved", sw)
+	}
+}
+
+// A fresh device never falls back to the vendor engine's word: that would copy Amazon's engine from
+// Fire OS without the owner choosing it.
+func TestFallbackSkipsTheVendorWord(t *testing.T) {
+	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	vendor := wake.Model{ID: wake.VendorPrefix + "alexa", Phrase: "Alexa (Amazon's engine)", Kind: wake.KindVendor}
+	if got := activeWakeWords([]wake.Model{vendor, {ID: "hey_jarvis", Phrase: "jarvis"}}, wakeword.Slots); len(got) != 1 || got[0] != "hey_jarvis" {
+		t.Errorf("fallback = %v, want hey_jarvis", got)
+	}
+	if got := activeWakeWords([]wake.Model{vendor}, wakeword.Slots); len(got) != 0 {
+		t.Errorf("fallback with only the vendor word = %v, want none", got)
+	}
+}

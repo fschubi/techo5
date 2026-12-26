@@ -52,18 +52,21 @@ type scene struct {
 	streaming bool // the camera is being streamed (feature/camstream)
 	listening bool // the room is being listened to in a browser (feature/babymon)
 
-	now     time.Time
-	phase   string  // idle, listening, thinking, replying, lingering
-	eq      *eqView // a turn's bars, when turns are drawn as the equalizer
-	cue     string  // a turn's phase, when turns are a cue over the page and phase is idle (turn_cue.go)
-	heard   string
-	reply   string
-	failed  string  // why the request failed, while its line lingers in the answer's place (turn_failed.go)
-	said    float64 // how much of the reply the voice has said, 0 to 1 (voice.Spoken)
-	since   time.Time
-	playing bool
-	paused  bool
-	muted   bool
+	now        time.Time
+	phase      string     // idle, listening, thinking, replying, lingering
+	eq         *eqView    // a turn's bars, when turns are drawn as the equalizer
+	cue        string     // a turn's phase, when turns are a cue over the page and phase is idle (turn_cue.go)
+	turnOver   bool       // a page-replacing turn screen drawn over an add-on's page opened during this turn (turn_cue.go)
+	longer     longerView // longer listening under way, its sign (turn_longer.go)
+	heard      string
+	reply      string
+	failed     string  // why the request failed, while its line lingers in the answer's place (turn_failed.go)
+	said       float64 // how much of the reply the voice has said, 0 to 1 (voice.Spoken)
+	reviewPage int     // the finished Classic answer's page to show, from 1; 0 is the one the voice ended on
+	since      time.Time
+	playing    bool
+	paused     bool
+	muted      bool
 	// unlitMute is a mute on that no mute light shows: the software mute on the 2nd gen Show 8 on
 	// TECHO5's mainline kernel, whose red light is the button's latch alone (mute.UnlitMute). Show
 	// Microphone off never takes the pill away for it (micOffSaid).
@@ -104,6 +107,7 @@ type scene struct {
 	dash        dashboard.View
 	dashKbd     dashKeyboard // the keyboard over the streamed page, while a field on it has focus
 	drawn       dashboard.Drawn
+	picFx       skyFx // the weather over its pictures that ask for it (picture_weather.go)
 	dashScroll  int
 	dashAdjust  dashAdjusting         // a level a finger is sliding
 	dashTiles   string                // the Dashboard tiles setting: "", "large" or "fill"
@@ -112,6 +116,8 @@ type scene struct {
 	dashMedia   *mediaView            // the media sheet over the page, while it is up
 	dashClimate *climateView          // the thermostat sheet over the page, while it is up
 	dashFan     *fanView              // the fan sheet over the page, while it is up
+	dashAlarm   *alarmView            // the alarm sheet over the page, while it is up
+	dashVacuum  *vacuumView           // the vacuum sheet over the Tessera page, while it is up
 	dashLibrary *libraryView          // the music library over the page, while it is up
 	// The Tessera layout, when that is the dashboard: whether Tessera screen is on, and the page shown.
 	tessera  tessera.View
@@ -220,9 +226,10 @@ type scene struct {
 	alertScroll int
 	cal         calendarView
 
-	// redClock is the night light as the red clock alone, in redStyle (render_night.go).
-	redClock bool
-	redStyle string
+	// redClock is the night light as the red clock alone, in redStyle at redBrightness (render_night.go).
+	redClock      bool
+	redStyle      string
+	redBrightness int
 	// nightInfo adds the Next up card, the glance chips and a notification to the red clock, drawn in the
 	// night's palette (render_night_info.go).
 	nightInfo bool
@@ -284,6 +291,10 @@ type scene struct {
 	slideshowClockAt string
 	// slideshowCaptions are when and where the screensaver's photos were taken, to write over them.
 	slideshowCaptions []home.PhotoCaption
+	// slideshowCollageTitle is the "On this day · 2018 · 2015" strip for a memories collage.
+	slideshowCollageTitle string
+	// photoHide is the long-press hide sheet over a slideshow photo (photo_hide.go).
+	photoHide *photoHideView
 	// saverWeather puts the weather with the screensaver's clock (#502).
 	saverWeather bool
 	// saverCountdown draws how much of the photo's time has gone, saverDone of it (#656).
@@ -373,9 +384,14 @@ type scene struct {
 	// videoSeek the bar over them, for a video somebody can move through (seekbar.go). videoFit is the
 	// button for the way the picture takes the screen, for a video the player can start again where it
 	// is (videoFittableNow).
-	video         video.State
-	showVideo     bool
-	videoLive     bool
+	video     video.State
+	showVideo bool
+	videoLive bool
+	// videoHeld is an add-on's stream restarting (a seek from the controls) whose first frame has not
+	// come yet, over the picture the stream before it left: the frame loop leaves the panel as it is.
+	videoHeld     bool
+	videoKeep     bool // the painter puts no black up for it before its first frame (streamHeldLocked)
+	videoWaiting  bool // the waiting view of an add-on's video after a seek (streamWaitLocked)
 	videoControls bool
 	videoSkip     bool
 	videoSeek     seekView
@@ -406,11 +422,17 @@ type renderer struct {
 	appsDrawn atomic.Bool
 	// appsNext is whether the frame being drawn has drawn the list, published to appsDrawn when it is done.
 	appsNext bool
+	// reviewPages is how many pages the finished Classic answer in the last frame has, 0 with none, and
+	// reviewAt the one it shows, from 1. The Next ones are the frame being drawn's.
+	reviewPages, reviewAt         atomic.Int32
+	reviewPagesNext, reviewAtNext int
 
 	nightBuf     *image.RGBA // the night layer kept between frames (nightLayerFor)
 	paint                    // the canvas, its size, and the settings screen's tap zones
 	climateParts             // the thermostat sheet's, where it was last drawn (climate_sheet.go)
 	fanParts                 // the fan sheet's, where it was last drawn (fan_sheet.go)
+	alarmParts               // the alarm sheet's, where it was last drawn (alarm_sheet.go)
+	vacuumParts              // the vacuum sheet's, where it was last drawn (vacuum_sheet.go)
 
 	// portalPill is where the header's pill said the network wants a sign-in, in the last frame that drew
 	// it (portal_page.go): a tap there brings the notice back.
@@ -543,10 +565,11 @@ type renderer struct {
 	// the badge and the timer did. weatherDrawn is this frame having drawn the weather at all, in either
 	// corner, so the Corner timer can level with it where it is at the top left. The drawing
 	// goroutine's alone.
-	weatherRight bool
-	weatherDrawn bool
-	weatherLeft  int
-	weatherFoot  int
+	weatherRight    bool
+	weatherDrawn    bool
+	weatherLeft     int
+	weatherBaseLeft int
+	weatherFoot     int
 
 	// cameraSoundAt is where the camera page's sound control was drawn in the frame last drawn, for a
 	// tap there to silence the sound rather than take the view down; empty when there was no control to
@@ -733,6 +756,10 @@ func (r *renderer) useFont() {
 
 // draw composes a whole frame. Everything is repainted: the canvas is small and a full paint is
 // simpler than tracking what changed.
+//
+// On a TECHO5 Panel stood on end, the streamed dashboard and the Tessera page are drawn on the whole
+// tall canvas, and only with what tallClear (portrait_panel.go) lists over them: a page or an overlay
+// added here that can be up with the dashboard is added there too, or the frame falls to the band.
 func (r *renderer) draw(s scene) {
 	if !s.showDrawer {
 		// What the drawer keeps (under_drawer.go, its copy of the frame) is let go with it, whichever
@@ -744,6 +771,11 @@ func (r *renderer) draw(s scene) {
 	// press.go), and a tap lifts before a slow page (the Dashboard style on a Fire tablet) is done, so
 	// every tap found it false, put the list away and went to the clock under it, which opened it again.
 	r.appsNext = false
+	r.reviewPagesNext, r.reviewAtNext = 0, 0
+	defer func() {
+		r.reviewAt.Store(int32(r.reviewAtNext))
+		r.reviewPages.Store(int32(r.reviewPagesNext))
+	}()
 	defer func() { r.appsDrawn.Store(r.appsNext) }()
 	r.useFont()
 	r.marked, r.footAt, r.lcarsDrawn = false, 0, false
@@ -762,6 +794,8 @@ func (r *renderer) draw(s scene) {
 	r.callBarNext, r.hangNext = image.Rectangle{}, image.Rectangle{}
 	defer r.publishCallBar()
 	r.customKept = r.keptCustom(s)
+	r.picSky.begin(s.picFx, s.now)
+	defer r.picturesEnd()
 	defer r.streamingDot(s)  // over everything, the update overlay included: deferred first, drawn last
 	defer r.updateOverlay(s) // Draw update overlay at the end of frame using defer
 	r.skyLast, r.skyKept, r.plainDrawn = false, false, false
@@ -784,6 +818,7 @@ func (r *renderer) draw(s scene) {
 	}
 	r.videoOver = image.Rectangle{}
 	r.setCaptionsAt(image.Rectangle{}) // until a frame draws them (render_cue.go)
+	defer r.longerSign(s)              // over everything, whatever the frame turns out to be
 	// A video is over everything it is not covered by (video.go decides which), the night clock
 	// included, and has no header: the picture is the screen.
 	if s.showVideo {
@@ -1037,7 +1072,7 @@ func (r *renderer) draw(s scene) {
 		switch {
 		case s.eq.wave:
 			r.wave(s)
-		case s.eq.style == "vu" || s.eq.style == "orb" || s.eq.style == "hal":
+		case s.eq.style == "vu" || s.eq.style == "orb" || s.eq.style == "hal" || s.eq.style == turnStyleJarvis: // echo-jarvis-os: Jarvis
 			r.turnVisual(s)
 		case s.eq.style == "face":
 			r.faceTurn(s)
@@ -1070,6 +1105,8 @@ func (r *renderer) draw(s scene) {
 			r.cornerClock(s)
 			if line := failedLine(s.failed); line != "" {
 				r.wordsIn(s.heard, line, 1, r.s(70), amber)
+			} else if s.phase == "lingering" {
+				r.reviewAtNext, r.reviewPagesNext = r.wordsInPage(s.heard, s.reply, s.said, r.s(70), cream, s.reviewPage)
 			} else {
 				r.words(s.heard, s.reply, s.said, r.s(70))
 			}
@@ -1110,6 +1147,7 @@ func (r *renderer) draw(s scene) {
 					behind = s.slideshow
 					onPhoto(func() {
 						r.slideshowBackground(s.slideshow)
+						r.collageTitleStrip(s)
 						// Rain or snow goes over the page, as it is done (skyOver); the rest of the art's
 						// weather under it, as it always was; a calm sky or a photo has nothing moving,
 						// and nothing to keep the frame for.
@@ -1156,6 +1194,10 @@ func (r *renderer) draw(s scene) {
 	}
 	if s.volSlider.open {
 		r.volumeSlider(s)
+	}
+	if s.photoHide != nil {
+		r.plainDrawn = false
+		r.photoHideSheet(s.photoHide)
 	}
 	if s.showVolume {
 		r.volumeBar(s)
@@ -1456,17 +1498,19 @@ func (r *renderer) weatherMid() int { return r.margin + r.s(15) }
 // as it does on the left, and the HAL 9000 skin's eye keeps its corner, the weather just inside it.
 func (r *renderer) weatherCornerAt(s scene, right bool) {
 	w := s.weather
-	if w.Temp == "" && w.Condition == "" {
+	if w.Temp == "" && conditionWords(w.Condition) == "" {
 		return
 	}
 	// At the top right with an alert, the temperature alone, so the alert's badge fits beside it: the
 	// icon still says what the sky is doing.
 	short := right && len(s.alerts.Here) > 0 && w.Temp != ""
+	drift := r.clockDrift(s.now) // a few pixels, as the clock does, against image retention (clock_drift.go, #892)
 	mark, mid := r.s(weatherMark), r.weatherMid()
 	if right {
 		// On the badges' row, so the Corner timer's row under it stays clear of the icon.
 		mid = min(mid, r.badgeTop()+r.s(20))
 	}
+	mid += drift.Y
 	icon := w.Condition != "" && conditionWords(w.Condition) != ""
 	var line string
 	var lw, width, left int
@@ -1492,13 +1536,16 @@ func (r *renderer) weatherCornerAt(s scene, right bool) {
 			left = edge - width
 		}
 		// Muted or listening, the header's pill is on this row too: the temperature alone when the
-		// whole line would run under it.
-		if right && s.headerShown() && !short && w.Temp != "" && left < r.micPillRight(s)+r.s(12) {
+		// whole line would run under it at any drift offset, so the condition words neither overlap
+		// the pill nor come and go as the drift passes.
+		if right && s.headerShown() && !short && w.Temp != "" && left-r.s(driftAcross) < r.micPillRight(s)+r.s(12) {
 			short = true
 			continue
 		}
 		break
 	}
+	baseLeft := left
+	left += drift.X
 	x, ix := left, left // where the words start, and the icon
 	if icon {
 		if right {
@@ -1514,7 +1561,7 @@ func (r *renderer) weatherCornerAt(s scene, right bool) {
 	r.setWeatherAt(image.Rect(left, mid-mark/2, left+width, mid+mark/2).Inset(-r.s(14)))
 	r.weatherRight = right
 	r.weatherDrawn = true
-	r.weatherLeft, r.weatherFoot = left, mid+mark/2+r.s(10)
+	r.weatherLeft, r.weatherBaseLeft, r.weatherFoot = left, baseLeft, mid+mark/2+r.s(10)
 }
 
 func (r *renderer) setDateAt(b image.Rectangle) {
@@ -1674,6 +1721,13 @@ func (r *renderer) words(heard, reply string, said float64, top int) {
 
 // wordsIn is words with the reply in ink: the accent for the line a failed request leaves in its place.
 func (r *renderer) wordsIn(heard, reply string, said float64, top int, ink color.RGBA) {
+	r.wordsInPage(heard, reply, said, top, ink, -1)
+}
+
+// wordsInPage is wordsIn for an answer that can be paged through: page is the one to show, from 1, or 0
+// for the one the voice is on, and more than one get a counter at the foot. -1 is the voice's with no
+// counter. It says which page it showed, from 1, and of how many; 0 and 0 with no reply on the screen.
+func (r *renderer) wordsInPage(heard, reply string, said float64, top int, ink color.RGBA, page int) (at, pages int) {
 	y := top
 	maxW := r.w - 2*r.margin
 	bottom := r.h - r.s(70)
@@ -1689,7 +1743,7 @@ func (r *renderer) wordsIn(heard, reply string, said float64, top int, ink color
 		y += r.s(18)
 	}
 	if reply == "" {
-		return
+		return 0, 0
 	}
 	replyRTL := isRTLText(reply)
 	face, lineH := r.body, r.s(52)
@@ -1703,10 +1757,22 @@ func (r *renderer) wordsIn(heard, reply string, said float64, top int, ink color
 		// Paged: room at the end of each line for the "…" a page with more after it ends in.
 		lines = r.wrap(face, reply, maxW-r.width(face, " …"))
 	}
-	for _, line := range replyPage(lines, fit, said) {
+	if fit <= 0 || len(lines) == 0 {
+		return 0, 0
+	}
+	pages = (len(lines) + fit - 1) / fit
+	if at = min(page, pages); at < 1 {
+		at = replyPageOn(lines, fit, said) + 1
+	}
+	if page >= 0 && pages > 1 {
+		label := fmt.Sprintf("‹  %d / %d  ›", at, pages)
+		r.text(r.tiny, label, (r.w-r.width(r.tiny, label))/2, r.h-r.s(32), dim)
+	}
+	for _, line := range replyPageAt(lines, fit, at-1) {
 		r.text(face, line, r.lineStartXDir(face, line, replyRTL), y+lineH-r.s(12), ink)
 		y += lineH
 	}
+	return at, pages
 }
 
 // headerH is the strip at the very top of the panel that the header keeps itself inside.

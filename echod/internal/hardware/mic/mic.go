@@ -48,6 +48,10 @@ const (
 // Source is the capture stream. Listeners receive mono frames; a listener that cannot keep up
 // misses frames rather than stalling the reader.
 type Source struct {
+	// aspState gives the daemon's state flags (asp.State*) for a 0xA6 External helper. It is set by
+	// the boot code, which can see the voice and speaker packages this one cannot import.
+	aspState atomic.Pointer[func() uint16]
+
 	// The hardware, taken by Start and let go by Close. Nil in between: the handle outlives the
 	// device so that a restart can take it again without every listener being rebuilt.
 	devMu sync.Mutex
@@ -70,6 +74,7 @@ type Source struct {
 	aspActiveChanged func(config.ASPMode)
 	aspNotify        chan struct{} // wakes notifyASPActive; made with the first change
 	listeners        map[int]*listener
+	stamped          map[int]*stampedListener
 	raw              map[int]chan []byte
 	next             int
 
@@ -148,6 +153,7 @@ func New() *Source {
 	mixer, mixing := NewMixer(config.Get().Microphone.Mixing)
 	s := &Source{
 		listeners:   map[int]*listener{},
+		stamped:     map[int]*stampedListener{},
 		aspSelected: config.ASPBuiltin,
 		aspActive:   config.ASPBuiltin,
 		aspOpen: func(ctx context.Context, d asp.Descriptor) (aspProcess, error) {
@@ -158,7 +164,7 @@ func New() *Source {
 		mixing:    mixing,
 		leveler:   newLeveler(),
 		finder:    NewBeamformer(),
-		cancel:    newCanceller(),
+		cancel:    newBoardCanceller(),
 		canceling: config.Get().Microphone.Cancel,
 		denoiser:  denoise.NewStream(Rate),
 	}
@@ -295,6 +301,39 @@ type listener struct {
 	ch      chan []int16
 	dropped uint64
 	told    uint64
+}
+
+type stampedListener struct {
+	name    string
+	ch      chan StampedFrame
+	dropped uint64
+	told    uint64
+}
+
+// ListenStamped returns a channel of mono frames tagged with their monotonic history sample position
+// and capture time, plus a function that stops the subscription.
+func (s *Source) ListenStamped(name string) (<-chan StampedFrame, func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	l := &stampedListener{name: name, ch: make(chan StampedFrame, 8)}
+	id := s.next
+	s.next++
+	if s.stamped == nil {
+		s.stamped = map[int]*stampedListener{}
+	}
+	s.stamped[id] = l
+
+	return l.ch, func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if was, ok := s.stamped[id]; ok {
+			delete(s.stamped, id)
+			close(was.ch)
+			if lost := was.dropped - was.told; lost > 0 {
+				slog.Warn("listener behind", "who", was.name, "frames", lost, "total", was.dropped)
+			}
+		}
+	}
 }
 
 // Listen returns a channel of mono frames and a function that stops the subscription. The name is
@@ -458,6 +497,15 @@ func (s *Source) reportDrops() {
 		slog.Warn("listener behind", "who", l.name, "frames", since,
 			"per_second", float64(since)/dropReport.Seconds(), "total", l.dropped)
 	}
+	for _, l := range s.stamped {
+		since := l.dropped - l.told
+		if since == 0 {
+			continue
+		}
+		l.told = l.dropped
+		slog.Warn("listener behind", "who", l.name, "frames", since,
+			"per_second", float64(since)/dropReport.Seconds(), "total", l.dropped)
+	}
 }
 
 // broadcast hands the frame to every listener, dropping it for any that is behind. The mono mix is
@@ -494,9 +542,17 @@ func (s *Source) broadcastSelected(raw []byte, cut bool, external *aspResponse) 
 	// which during playback is the speaker being canceled. It runs whichever output is playing: the jack
 	// is as often a powered speaker in the same room (AUX) as headphones, and where nothing in the room
 	// hears the playback the filter finds no echo and passes the microphone through.
+	echoing := false
 	if s.canceling && s.cancel != nil {
 		if canceled := s.cancel.apply(raw, cancelInput(s.mixer, mics, frame)); canceled != nil {
+			echoing = true
 			frame = canceled
+			// The canceller still runs on a cut frame, but raw was cleared before it, the loopback
+			// channel with it, so it soon goes idle; whatever it hands on there is never the
+			// microphone (at most -estimate, the playback itself): a muted mic hands on silence.
+			if cut {
+				clear(frame)
+			}
 		}
 	}
 
@@ -538,6 +594,10 @@ func (s *Source) broadcastSelected(raw []byte, cut bool, external *aspResponse) 
 	// Turning leveling off throws away what it learned, so a room it has adapted badly to is
 	// recovered by switching it off and on rather than by restarting anything.
 	on := s.leveling.Load()
+	if s.leveler.echoing && !echoing && on {
+		slog.Info("mic leveler: echo canceling ended", "gain_db", fmt.Sprintf("%.1f", s.leveler.gainDB()))
+	}
+	s.leveler.echoing = echoing
 	switch {
 	case on:
 		s.leveler.applyFrom(frame, exact)
@@ -556,7 +616,7 @@ func (s *Source) broadcastSelected(raw []byte, cut bool, external *aspResponse) 
 	// Stock DSP and sensors above always process stock data; one final
 	// synchronized selection governs all history, wake, STT and mono listeners.
 	frame = s.aspFrameLocked(external, frame)
-	s.remember(frame)
+	pos := s.remember(frame)
 	spectrum.Mic.Push(frame)
 
 	for _, l := range s.listeners {
@@ -565,6 +625,17 @@ func (s *Source) broadcastSelected(raw []byte, cut bool, external *aspResponse) 
 		default:
 			l.dropped++
 			s.dropped.Add(1)
+		}
+	}
+	if len(s.stamped) > 0 {
+		sf := StampedFrame{Samples: frame, SamplePos: pos, At: time.Now()}
+		for _, l := range s.stamped {
+			select {
+			case l.ch <- sf:
+			default:
+				l.dropped++
+				s.dropped.Add(1)
+			}
 		}
 	}
 
@@ -605,6 +676,11 @@ func (s *Source) DroppedBy(name string) uint64 {
 			n += l.dropped
 		}
 	}
+	for _, l := range s.stamped {
+		if l.name == name {
+			n += l.dropped
+		}
+	}
 	return n
 }
 
@@ -638,16 +714,34 @@ func Mono(raw []byte) []int16 {
 func captureDevice() (int, int, alsa.Config, error) {
 	cfg := alsa.Config{Channels: Channels, Rate: Rate, Format: alsa.FormatS24_3LE,
 		Bits: Bits, PeriodSize: period, Periods: periods}
-	if layout.Board == "cronos" {
-		card, device, found, err := alsa.FindPCM("mt8163cronos", "Microphones", true)
+	if id := namedCaptureCard(layout.Board, layout.CheckersMainline(), layout.SpotMainline()); id != "" {
+		card, device, found, err := alsa.FindPCM(id, "Microphones", true)
 		if err != nil {
 			return 0, 0, cfg, fmt.Errorf("mic: selecting capture: %w", err)
 		}
 		if found {
-			// Match the FPGA's complete ring; application frames remain 20 ms.
+			// Match the FPGA's complete ring; application frames remain 20 ms. The Spot's 6.18
+			// capture is the same amzn-spi driver as the Show 5's.
 			cfg.PeriodSize, cfg.Periods = 257, 10
 			return card, device, cfg, nil
 		}
 	}
-	return Card, CaptureDevice, cfg, nil
+	return Card, fallbackDevice(layout.ShowMainline() || layout.SpotMainline()), cfg, nil
+}
+
+// namedCaptureCard is the id of the card whose "Microphones" stream captureDevice finds by name, or
+// empty where the board's own device number is used. The 2nd gen Show 5 looks on either kernel (only
+// 6.18 names its card mt8163cronos); the Echo Spot only on 6.18, where its card is mt8163rook and the
+// stream is hw:0,1 (on 4.9 it is device 22). The 1st gen Show 5 likewise only on 6.18, as
+// mt8163checkers.
+func namedCaptureCard(board string, checkersMainline, spotMainline bool) string {
+	switch {
+	case board == "cronos":
+		return "mt8163cronos"
+	case board == "checkers" && checkersMainline:
+		return "mt8163checkers"
+	case board == "rook" && spotMainline:
+		return "mt8163rook"
+	}
+	return ""
 }

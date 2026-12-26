@@ -36,7 +36,25 @@ data:
   server: chicago1.voip.ms
   username: "100000_kitchen"
   password: "<the sub-account's password>"
+  auth_id: ""
+  outbound_proxy: ""
+  transport: ""
 ```
+
+The last three fields are optional (pass `""` when you do not need them, since Home Assistant requires
+every field of an ESPHome action):
+
+- `auth_id`: digest authentication username when your PBX or provider separates it from `username`
+  (for example a 3CX extension's authentication ID). When empty, `username` is used. The SIP `To` and
+  `From` addresses always keep `username`.
+- `outbound_proxy`: a `host` or `host:port` to send `REGISTER` and `INVITE` requests to (for example a
+  local SBC), while `server` stays the registrar domain in the request URI, `To` and `From`. With
+  `transport: tls`, TLS verifies the certificate against `outbound_proxy`'s host name, because the
+  proxy is the TLS peer.
+- `transport`: `udp`, `tcp` or `tls`. When empty, the device uses `tls` (or `udp` if **Phone without
+  encryption** is turned on). Both `server` and `outbound_proxy` accept an optional `:port`; when
+  omitted, the default port is `5061` for `tls` and `5060` for `udp` and `tcp`. With `tcp`, incoming
+  calls arrive only over the connection the device opened (use `udp` or `tls` if calls do not come in).
 
 The **Phone** sensor goes from *Not set up* to *Ready* within a few seconds. An empty `username` signs
 the device out and removes the login. If the provider refuses the login, the sensor says *Login
@@ -49,13 +67,14 @@ diagnostics can read, and never in an image or a release.
 ### A SIP server at home (FRITZ!Box)
 
 A SIP server on the home network, such as a FRITZ!Box's own registrar for its IP phones, usually
-offers no TLS. For one of those, turn on **Phone without encryption** (a configuration switch of the
-device, off by default): the device then signs in over plain UDP on port 5060, and calls go without
-SRTP. Turning it on or off signs the device in again at once, which ends a call in progress. While it is off, the device signs in
-with TLS and encrypts calls as before; leave it off for a provider on the internet.
-While a line without encryption is signed in, the device's firewall lets that SIP server, and only it,
-in to the line's port on Wi-Fi, so its calls ring even when it sends them from another port than the
-one the device signed in to.
+offers no TLS. Set `transport: udp` in `phone_account` — or leave `transport: ""` and turn on **Phone
+without encryption** (a configuration switch of the device, off by default; an explicit `transport`
+takes precedence over the switch). The device then signs in over plain UDP on port 5060, and calls go
+without SRTP. Turning the switch on or off signs the device in again at once, which ends a call in
+progress.
+While a UDP line is signed in, the device's firewall lets that SIP server (or `outbound_proxy`), and
+only it, in to the line's port on Wi-Fi, so its calls ring even when it sends them from another port
+than the one the device signed in to.
 
 On a FRITZ!Box: **Telefonie → Telefoniegeräte → Neues Gerät einrichten → Telefon (mit und ohne
 Anrufbeantworter) → LAN/WLAN (IP-Telefon)**. Give it a name, and note the username and password it
@@ -64,17 +83,40 @@ asks for. Then:
 ```yaml
 action: esphome.<device>_phone_account
 data:
-  server: fritz.box          # or the FRITZ!Box's address, e.g. 192.168.178.1
+  server: fritz.box          # or the FRITZ!Box's address, e.g. 192.168.x.y
   username: "<the IP phone's username>"
   password: "<the IP phone's password>"
+  auth_id: ""
+  outbound_proxy: ""
+  transport: udp
 ```
 
 Its internal numbers (`**610`, `**620` …) and outside numbers both work, as from any IP phone on the
 box.
 
-> **Without encryption,** the call's audio and the SIP login cross the network unencrypted, and so
-> does the password's digest. Keep it to a SIP server on your own network. With a provider on the
-> internet, leave it off.
+### A PBX with an outbound proxy (3CX with an SBC)
+
+A hosted PBX reached through a local Session Border Controller (such as 3CX with a local SBC) expects
+the PBX's own domain in the SIP request URI and `To`/`From` headers, while packets go to the SBC on
+the LAN. 3CX also uses a separate authentication ID alongside the extension number:
+
+```yaml
+action: esphome.<device>_phone_account
+data:
+  server: example.3cx.cloud
+  username: "100"
+  password: "<the extension's SIP password>"
+  auth_id: "<the extension's authentication ID>"
+  outbound_proxy: "192.168.x.y:5060"
+  transport: udp
+```
+
+Use `transport: tcp` instead if your SBC listens on TCP 5060.
+
+> **Without encryption (`udp` or `tcp`),** SIP signaling — including the digest login and who is
+> calling whom — crosses the network unencrypted, and without TLS call audio goes without SRTP as
+> well. Keep `udp` and `tcp` to a SIP server or SBC on your own local network. With a provider on the
+> internet, use `tls` (the default) and leave **Phone without encryption** off.
 
 ## Using it
 
@@ -231,8 +273,8 @@ sound, the encryption setting and **Hang up** are the same as for any other call
 Choose a word in **Hang-up word** (the device's microphone settings in Home Assistant) and saying it
 during a call hangs the call up, or declines one ringing here. It is heard on the device, so it works
 with Home Assistant down. It is **None**, off, until chosen. The list has **Stop**, which has the stop
-word do it (whichever word **Stop word** is set to, setup.md), and every wake word the device has but the ones chosen as wake words, so one of your own
-("hang up", say) can do it, added the way a wake word of your own is (setup.md).
+word do it (whichever word **Stop word** is set to, [setup.md](setup.md#two-wake-words-two-assistants)), and every wake word the device has but the ones chosen as wake words, so one of your own
+("hang up", say) can do it, added the way [a wake word of your own](setup.md#a-wake-word-of-your-own) is.
 
 - A call being placed is never ended this way, only one ringing here or one that is up. The
   exception is a call by voice that has not been dialed yet (above), which the word calls off.
@@ -302,7 +344,7 @@ actions:
   - set_conversation_response: ""
 ```
 
-The condition passes only for a TECHO5 device with a phone, as the automations in actions.md check
+The condition passes only for a TECHO5 device with a phone, as the automations in [actions.md](actions.md#stop-a-ring-and-set-reminders-by-voice) check
 theirs, so a request from another satellite does not reach for an action it does not have. The empty
 response keeps the assistant from talking over the call it just answered, or into the room after
 hanging up.
@@ -418,7 +460,7 @@ alias: Missed call
 triggers:
   - trigger: event
     event_type: esphome.techo5_phone
-    event_data: { event: missed }
+    event_data: { event: missed, kind: phone }
 actions:
   # Every device in a ring group reports the call; one of them may have answered it.
   - delay: 3
@@ -467,7 +509,7 @@ which has no screen, both are the Home Assistant switches, and the action button
 
 ### Ring before Drop In
 
-**Drop In ring delay** offers Disabled, 2, 3, 5, 10 or 15 seconds. This setting affects
+**Drop In ring delay** (a configuration select of the device in Home Assistant) offers Disabled, 2, 3, 5, 10 or 15 seconds. This setting affects
 **only authorized Drop In intercom calls**, not regular intercom calls or SIP phone calls.
 Disabled preserves the existing behavior: a recognized device at its known address plays a
 warning chime, then connects automatically. No extra ringing delay is added.
@@ -481,8 +523,8 @@ longer permitted, the call keeps ringing and requires a manual answer. An interr
 also returns to ringing without automatically answering.
 
 **Call ring** is a separate setting and applies to **all incoming calls**, including SIP
-phone calls and intercom calls. **Your own** plays the uploaded 48 kHz mono WAV
-`intercom_ring.wav`; despite the file name, it is not restricted to intercom calls. The file
+phone calls and intercom calls. **Your own** plays `intercom_ring.wav`, the **Intercom ringtone** under
+[Sounds of your own](setup.md#sounds-of-your-own) (16-bit, 48 kHz, mono or stereo, up to 10 seconds); despite the file name, it is not restricted to intercom calls. The file
 plays for its full duration, then repeats with a one-second silence between plays for as
 long as the call rings. If no valid custom recording is available, the standard ring is used.
 

@@ -319,7 +319,11 @@ type wakeRig struct {
 	busyMic     bool
 	ring        []int16
 	live        [][]int16
+	waited      time.Duration // how long the start waited for the word's tail
 }
+
+// tailTag marks what the microphones heard while a start waited for the word's tail.
+const tailTag = 500
 
 func newWakeRig(t *testing.T, client string) *wakeRig {
 	t.Helper()
@@ -336,6 +340,17 @@ func newWakeRig(t *testing.T, client string) *wakeRig {
 	t.Cleanup(func() { haClient = wasClient })
 
 	r := &wakeRig{t: t, at: time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)}
+	// The wait for the word's tail passes on the rig's clock, and the microphones hear it meanwhile:
+	// samples tagged tailTag, after the ring the test set.
+	wasWait := waitWakeTail
+	waitWakeTail = func(d time.Duration) {
+		r.mu.Lock()
+		r.at = r.at.Add(d)
+		r.ring = append(r.ring, filledSamples(samplesIn(d), tailTag)...)
+		r.waited += d
+		r.mu.Unlock()
+	}
+	t.Cleanup(func() { waitWakeTail = wasWait })
 	c := newConversation(&esphome.VoiceSatellite{ActiveWakeWords: []string{"okay_nabu", "hey_jarvis"}})
 	c.source = mic.New()
 	c.claim = c.leds.Claim(led.PriorityTurn)
@@ -407,6 +422,11 @@ func newWakeRig(t *testing.T, client string) *wakeRig {
 		r.mu.Unlock()
 		return ch, pre, func() {}
 	}
+	c.buffered = func() int {
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return len(r.ring)
+	}
 	r.conversation = c
 	t.Cleanup(func() {
 		c.handle(event{kind: evCancel})
@@ -453,7 +473,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 		r.wakeWordAudio.Store(true)
 		r.ring = append(filledSamples(mic.Rate, 100), filledSamples(2*mic.Rate, 200)...)
 		r.live = taggedFrames(2, 400)
-		r.wakeCrossed(0, 0.91, 0.85, r.at)
+		r.wakeCrossed(0, 0.91, 0.85, r.at, time.Time{})
 
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
 		r.drain()
@@ -462,7 +482,11 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 			t.Fatalf("wakeStarts=%d plainStarts=%d, want 1 and 0", len(r.wakeStarts), len(r.plainStarts))
 		}
 		w := r.wakeStarts[0]
-		const wantWakeBytes = 2 * mic.Rate * 2
+		// The 2 s up to the detection and the word's tail, heard while the start waited for it.
+		wantWakeBytes := uint32((2*mic.Rate + samplesIn(wakeAudioTail)) * 2)
+		if r.waited != wakeAudioTail {
+			t.Fatalf("waited %v for the word's tail, want %v", r.waited, wakeAudioTail)
+		}
 		wantPhrase, _ := r.phraseFor(0)
 		if w.id != "okay_nabu" || w.phrase != wantPhrase || w.audioBytes != wantWakeBytes || w.audioBytes2 != 0 ||
 			w.probability != float32(0.91) || w.cutoff != float32(0.85) {
@@ -471,7 +495,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 		if r.twice != 0 || len(r.data2) != 0 {
 			t.Fatalf("unexpected second channel: twice=%d len=%d", r.twice, len(r.data2))
 		}
-		want := append(pcm(filledSamples(2*mic.Rate, 200)), pcm(filledSamples(2*mic.FrameSamples, 400))...)
+		want := append(pcm(append(filledSamples(2*mic.Rate, 200), filledSamples(samplesIn(wakeAudioTail), tailTag)...)), pcm(filledSamples(2*mic.FrameSamples, 400))...)
 		if !bytes.Equal(r.data, want) {
 			t.Fatalf("sent %d bytes, want %d matching wake + live", len(r.data), len(want))
 		}
@@ -485,7 +509,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 		r.wakeWordAudio.Store(true)
 		r.ring = append(filledSamples(mic.Rate, 100), filledSamples(2*mic.Rate, 200)...)
 		r.live = taggedFrames(2, 400)
-		r.wakeCrossed(0, 0.93, 0.85, r.at)
+		r.wakeCrossed(0, 0.93, 0.85, r.at, time.Time{})
 
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
 		r.drain()
@@ -494,14 +518,14 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 			t.Fatalf("wakeStarts=%d, want 1", len(r.wakeStarts))
 		}
 		w := r.wakeStarts[0]
-		const wantWakeBytes = 2 * mic.Rate * 2
+		wantWakeBytes := uint32((2*mic.Rate + samplesIn(wakeAudioTail)) * 2)
 		if w.audioBytes != wantWakeBytes || w.audioBytes2 != wantWakeBytes {
 			t.Fatalf("bytes=(%d, %d), want (%d, %d)", w.audioBytes, w.audioBytes2, wantWakeBytes, wantWakeBytes)
 		}
 		if len(r.data) != len(r.data2) {
 			t.Fatalf("channel lengths differ: ch0=%d ch1=%d", len(r.data), len(r.data2))
 		}
-		want := append(pcm(filledSamples(2*mic.Rate, 200)), pcm(filledSamples(2*mic.FrameSamples, 400))...)
+		want := append(pcm(append(filledSamples(2*mic.Rate, 200), filledSamples(samplesIn(wakeAudioTail), tailTag)...)), pcm(filledSamples(2*mic.FrameSamples, 400))...)
 		if !bytes.Equal(r.data2, want) {
 			t.Fatalf("channel 1 bytes = %d, want %d matching wake + live", len(r.data2), len(want))
 		}
@@ -516,7 +540,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 		partSamples := 1500 * mic.Rate / 1000
 		r.ring = filledSamples(partSamples, 250)
 		r.live = taggedFrames(2, 400)
-		r.wakeCrossed(0, 0.89, 0.85, r.at)
+		r.wakeCrossed(0, 0.89, 0.85, r.at, time.Time{})
 
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
 		r.drain()
@@ -524,7 +548,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 		if len(r.wakeStarts) != 1 {
 			t.Fatalf("wakeStarts=%d, want 1", len(r.wakeStarts))
 		}
-		wantWakeBytes := uint32(partSamples * 2)
+		wantWakeBytes := uint32((partSamples + samplesIn(wakeAudioTail)) * 2)
 		w := r.wakeStarts[0]
 		if w.audioBytes != wantWakeBytes || w.audioBytes2 != wantWakeBytes {
 			t.Fatalf("part-full bytes=(%d, %d), want (%d, %d)", w.audioBytes, w.audioBytes2, wantWakeBytes, wantWakeBytes)
@@ -532,6 +556,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 		if len(r.data) != len(r.data2) {
 			t.Fatalf("channel lengths differ: ch0=%d ch1=%d", len(r.data), len(r.data2))
 		}
+		// r.ring holds the word's tail too by now.
 		want := append(pcm(r.ring), pcm(filledSamples(2*mic.FrameSamples, 400))...)
 		if !bytes.Equal(r.data2, want) {
 			t.Fatalf("channel 1 bytes = %d, want %d", len(r.data2), len(want))
@@ -556,7 +581,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 				un()
 			}
 		}
-		r.wakeCrossed(0, 0.89, 0.85, r.at)
+		r.wakeCrossed(0, 0.89, 0.85, r.at, time.Time{})
 
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
 		r.drain()
@@ -564,7 +589,8 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 		if len(r.wakeStarts) != 0 || len(r.plainStarts) != 1 {
 			t.Fatalf("sub-second ring: wakeStarts=%d plainStarts=%d, want 0 and 1", len(r.wakeStarts), len(r.plainStarts))
 		}
-		want := append(pcm(filledSamples(histSamples, 250)), pcm(filledSamples(2*mic.FrameSamples, 400))...)
+		// The start waited for the word's tail before it found too little history: r.ring holds it.
+		want := append(pcm(r.ring[len(r.ring)-histSamples:]), pcm(filledSamples(2*mic.FrameSamples, 400))...)
 		if !bytes.Equal(r.data2, want) {
 			t.Fatalf("streamed %d bytes, want %d (plain history + live, no sub-second wake prefix)", len(r.data2), len(want))
 		}
@@ -584,7 +610,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 		r.live = taggedFrames(1, 400)
 
 		detectedAt := r.at.Add(-delay)
-		r.wakeCrossed(0, 0.90, 0.85, detectedAt)
+		r.wakeCrossed(0, 0.90, 0.85, detectedAt, time.Time{})
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: detectedAt, waited: delay})
 		r.drain()
 
@@ -601,7 +627,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 		r.wakeWordAudio.Store(true)
 		r.ring = filledSamples(2*mic.Rate, 200)
 		r.live = taggedFrames(1, 400)
-		r.wakeCrossed(1, 0.94, 0.80, r.at)
+		r.wakeCrossed(1, 0.94, 0.80, r.at, time.Time{})
 
 		r.handle(event{kind: evStart, slot: 1, woke: true, at: r.at})
 		r.drain()
@@ -610,7 +636,7 @@ func TestWakeAudioExactByteCounts(t *testing.T) {
 			t.Fatalf("wakeStarts=%d, want 1", len(r.wakeStarts))
 		}
 		w := r.wakeStarts[0]
-		const wantWakeBytes = 2 * mic.Rate * 2
+		wantWakeBytes := uint32((2*mic.Rate + samplesIn(wakeAudioTail)) * 2)
 		if w.id != "hey_jarvis" || w.audioBytes != wantWakeBytes || w.audioBytes2 != wantWakeBytes ||
 			w.probability != float32(0.94) || w.cutoff != float32(0.80) {
 			t.Fatalf("slot 1 wakeStart = %+v", w)
@@ -646,7 +672,7 @@ func TestWakeAudioDelayedStart(t *testing.T) {
 	r.live = taggedFrames(2, 400)
 
 	detectedAt := r.at.Add(-delay)
-	r.wakeCrossed(0, 0.92, 0.85, detectedAt)
+	r.wakeCrossed(0, 0.92, 0.85, detectedAt, time.Time{})
 	r.handle(event{kind: evStart, slot: 0, woke: true, at: detectedAt, waited: delay})
 	r.drain()
 
@@ -654,16 +680,22 @@ func TestWakeAudioDelayedStart(t *testing.T) {
 		t.Fatalf("wakeStarts=%d, want 1", len(r.wakeStarts))
 	}
 	w := r.wakeStarts[0]
-	wantWakeBytes := uint32(len(wakePart) * 2)
+	// Started 350 ms after the detection: nothing to wait for, and the first 300 ms of what followed
+	// it are the word's tail.
+	if r.waited != 0 {
+		t.Fatalf("waited %v, want none", r.waited)
+	}
+	tailN := samplesIn(wakeAudioTail)
+	wantWakeBytes := uint32((len(wakePart) + tailN) * 2)
 	if w.audioBytes != wantWakeBytes || w.audioBytes2 != wantWakeBytes {
 		t.Fatalf("bytes=(%d, %d), want (%d, %d)", w.audioBytes, w.audioBytes2, wantWakeBytes, wantWakeBytes)
 	}
-	if !bytes.Equal(r.data2[:wantWakeBytes], pcm(wakePart)) {
-		t.Fatal("bytes before wake_word_audio_bytes did not match the 2 s ending at n.at")
+	if !bytes.Equal(r.data2[:wantWakeBytes], pcm(append(append([]int16(nil), wakePart...), cmdPart[:tailN]...))) {
+		t.Fatal("bytes before wake_word_audio_bytes were not the 2 s to n.at and the 300 ms after it")
 	}
-	cmdEnd := int(wantWakeBytes) + len(cmdPart)*2
-	if !bytes.Equal(r.data2[wantWakeBytes:cmdEnd], pcm(cmdPart)) {
-		t.Fatal("the 350 ms after detection did not follow wake_word_audio_bytes")
+	cmdEnd := len(wakePart)*2 + len(cmdPart)*2
+	if !bytes.Equal(r.data2[wantWakeBytes:cmdEnd], pcm(cmdPart[tailN:])) {
+		t.Fatal("the rest of the 350 ms after detection did not follow wake_word_audio_bytes")
 	}
 	if !bytes.Equal(r.data2[cmdEnd:], pcm(filledSamples(2*mic.FrameSamples, 400))) {
 		t.Fatal("live frames did not follow the post-detection history")
@@ -691,18 +723,18 @@ func TestWakeAudioBusyAtClamp(t *testing.T) {
 
 		// watchTick + 1500 ms later: subtracting the watchTick margin clamps wake audio to 1500 ms.
 		r.at = r.at.Add(watchTick + 1500*time.Millisecond)
-		r.wakeCrossed(0, 0.90, 0.85, r.at)
+		r.wakeCrossed(0, 0.90, 0.85, r.at, time.Time{})
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
 		r.drain()
 
 		if len(r.wakeStarts) != 1 {
 			t.Fatalf("wakeStarts=%d, want 1", len(r.wakeStarts))
 		}
-		wantBytes := uint32(1500 * mic.Rate / 1000 * 2)
+		wantBytes := uint32((1500*mic.Rate/1000 + samplesIn(wakeAudioTail)) * 2)
 		if r.wakeStarts[0].audioBytes != wantBytes || r.wakeStarts[0].audioBytes2 != wantBytes {
 			t.Fatalf("clamped bytes = (%d, %d), want (%d, %d)", r.wakeStarts[0].audioBytes, r.wakeStarts[0].audioBytes2, wantBytes, wantBytes)
 		}
-		if !bytes.Equal(r.data2[:wantBytes], pcm(filledSamples(1500*mic.Rate/1000, 200))) {
+		if !bytes.Equal(r.data2[:wantBytes], pcm(append(filledSamples(1500*mic.Rate/1000, 200), filledSamples(samplesIn(wakeAudioTail), tailTag)...))) {
 			t.Fatal("clamped wake audio reached back past busyAt plus watchTick")
 		}
 	})
@@ -721,7 +753,7 @@ func TestWakeAudioBusyAtClamp(t *testing.T) {
 		// 1500 ms after busyAt leaves only 500 ms after the watchTick margin, below wakeAudioMin:
 		// fall back to a plain start so wake audio never reaches into the last second of a call or mute.
 		r.at = r.at.Add(1500 * time.Millisecond)
-		r.wakeCrossed(0, 0.90, 0.85, r.at)
+		r.wakeCrossed(0, 0.90, 0.85, r.at, time.Time{})
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
 		r.drain()
 
@@ -751,7 +783,7 @@ func TestWakeAudioBusyAtClamp(t *testing.T) {
 
 		// 300 ms later is inside watchTick: fall back to a plain start with no wake prefix.
 		r.at = r.at.Add(300 * time.Millisecond)
-		r.wakeCrossed(0, 0.90, 0.85, r.at)
+		r.wakeCrossed(0, 0.90, 0.85, r.at, time.Time{})
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
 		r.drain()
 
@@ -770,9 +802,10 @@ func TestWakeAudioBusyAtClamp(t *testing.T) {
 }
 
 // With a wake tone on and echo cancellation off (holdsForTone), the pre-detection wake audio is
-// kept intact while only the chime portion after detection is dropped.
+// kept intact while only the chime portion is held back: at the time Voice Support accepts for a
+// held wake sound (#954), or around detection for an early chime (#727).
 func TestWakeAudioToneHoldKeepsWakePre(t *testing.T) {
-	t.Run("chime at turn start", func(t *testing.T) {
+	t.Run("chime held until Voice Support accepts", func(t *testing.T) {
 		r := newWakeRig(t, "Home Assistant 2026.5.3")
 		if err := config.Set().Wake(0).Tone(config.ToneChirp); err != nil {
 			t.Fatal(err)
@@ -785,27 +818,114 @@ func TestWakeAudioToneHoldKeepsWakePre(t *testing.T) {
 		}
 		r.wakeWordAudio.Store(true)
 
+		var chimeMu sync.Mutex
+		chimes := 0
+		wakeChime = func(int, bool) {
+			chimeMu.Lock()
+			chimes++
+			chimeMu.Unlock()
+		}
+
+		// Control clock() so the test deterministically observes the during-chime frame held back
+		// and the post-chime frame sent once toneEnds elapses.
+		var clockMu sync.Mutex
+		fakeNow := r.at
+		clockCalls := 0
+		frameHeld := make(chan struct{})
+		wasClock := clock
+		clock = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			clockCalls++
+			if clockCalls == 2 {
+				close(frameHeld)
+			}
+			return fakeNow
+		}
+		t.Cleanup(func() { clock = wasClock })
+
 		delay := 350 * time.Millisecond
 		delaySamples := int(delay/time.Millisecond) * mic.Rate / 1000
 		wakePart := filledSamples(2*mic.Rate, 200)
 		postPart := filledSamples(delaySamples, 300)
 		r.ring = append(wakePart, postPart...)
-		r.live = taggedFrames(1, 400)
+
+		liveCh := make(chan []int16)
+		r.listen = func(_ string, d time.Duration) (<-chan []int16, []int16, func()) {
+			want := int(d/time.Millisecond) * mic.Rate / 1000
+			r.mu.Lock()
+			take := min(want, len(r.ring))
+			pre := append([]int16(nil), r.ring[len(r.ring)-take:]...)
+			r.mu.Unlock()
+			return liveCh, pre, func() {}
+		}
 
 		detectedAt := r.at.Add(-delay)
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: detectedAt, waited: delay})
+
+		// Before Voice Support accepts, the chime is held, so wakePre, cmdPre, and pre-verdict live
+		// frames all stream without being held back.
+		preVerdict := filledSamples(mic.FrameSamples, 400)
+		liveCh <- preVerdict
+		wantPreVerdict := append(pcm(wakePart), pcm(postPart)...)
+		wantPreVerdict = append(wantPreVerdict, pcm(preVerdict)...)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			for len(r.out) > 0 {
+				_ = (<-r.out)()
+			}
+			r.mu.Lock()
+			n := len(r.data)
+			r.mu.Unlock()
+			if n >= len(wantPreVerdict) {
+				break
+			}
+			time.Sleep(time.Millisecond)
+		}
+		r.mu.Lock()
+		gotBefore := append([]byte(nil), r.data...)
+		r.mu.Unlock()
+		if !bytes.Equal(gotBefore, wantPreVerdict) {
+			t.Fatalf("sent %d bytes before verdict, want %d (wakePre + cmdPre + pre-verdict live)", len(gotBefore), len(wantPreVerdict))
+		}
+		chimeMu.Lock()
+		gotChimes := chimes
+		chimeMu.Unlock()
+		if gotChimes != 0 {
+			t.Fatalf("chimes before verdict = %d, want 0", gotChimes)
+		}
+
+		// Voice Support accepts and the run moves on to STT: chime plays now, arming tone hold for toneEnds.
+		r.handle(event{kind: evSTTStart})
+		duringChime := filledSamples(mic.FrameSamples, 450)
+		liveCh <- duringChime
+		select {
+		case <-frameHeld:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for pump to hold during-chime frame")
+		}
+
+		// Advance past toneEnds: live audio resumes.
+		clockMu.Lock()
+		fakeNow = fakeNow.Add(toneEnds(0, false) + time.Millisecond)
+		clockMu.Unlock()
+		afterChime := filledSamples(mic.FrameSamples, 500)
+		liveCh <- afterChime
+		close(liveCh)
 		r.drain()
 
 		if len(r.wakeStarts) != 1 {
 			t.Fatalf("wakeStarts=%d, want 1", len(r.wakeStarts))
 		}
-		wantBytes := uint32(len(wakePart) * 2)
+		// The word's tail, the first 300 ms after the detection, is wake audio; the chime plays later.
+		tailN := samplesIn(wakeAudioTail)
+		wantBytes := uint32((len(wakePart) + tailN) * 2)
 		if r.wakeStarts[0].audioBytes != wantBytes {
 			t.Fatalf("audioBytes=%d, want %d", r.wakeStarts[0].audioBytes, wantBytes)
 		}
-		// Wake audio was kept verbatim; post-detection history and immediate live chime frame were held back.
-		if !bytes.Equal(r.data, pcm(wakePart)) {
-			t.Fatalf("sent %d bytes, want exact %d bytes of wakePre", len(r.data), wantBytes)
+		wantFinal := append(wantPreVerdict, pcm(afterChime)...)
+		if !bytes.Equal(r.data, wantFinal) {
+			t.Fatalf("sent %d bytes, want %d (during-chime frame held back, pre-verdict and post-chime sent)", len(r.data), len(wantFinal))
 		}
 	})
 
@@ -844,6 +964,7 @@ func TestWakeAudioToneHoldKeepsWakePre(t *testing.T) {
 		if len(r.wakeStarts) != 1 {
 			t.Fatalf("wakeStarts=%d, want 1", len(r.wakeStarts))
 		}
+		// A chime played at the word with no echo canceller: no tail, or the chime would be in it.
 		wantWakeBytes := uint32(len(wakePart) * 2)
 		if r.wakeStarts[0].audioBytes != wantWakeBytes {
 			t.Fatalf("audioBytes=%d, want %d", r.wakeStarts[0].audioBytes, wantWakeBytes)
@@ -864,7 +985,7 @@ func TestExcludedTurnsSendNoWakeAudio(t *testing.T) {
 		r.wakeWordAudio.Store(true)
 		r.ring = filledSamples(2*mic.Rate, 200)
 		r.live = taggedFrames(1, 400)
-		r.wakeCrossed(0, 0.95, 0.85, r.at)
+		r.wakeCrossed(0, 0.95, 0.85, r.at, time.Time{})
 		return r
 	}
 
@@ -1130,7 +1251,8 @@ func TestTurnRecordingExcludesWakeAudio(t *testing.T) {
 	if len(raw) < wavHeader {
 		t.Fatalf("recording too short: %d bytes", len(raw))
 	}
-	want := append(pcm(cmdPart), pcm(filledSamples(2*mic.FrameSamples, 400))...)
+	// The word's tail, the first 300 ms after the detection, is wake audio too.
+	want := append(pcm(cmdPart[samplesIn(wakeAudioTail):]), pcm(filledSamples(2*mic.FrameSamples, 400))...)
 	if !bytes.Equal(raw[wavHeader:], want) {
 		t.Fatalf("recording has %d PCM bytes, want %d (post-wake history + live only)", len(raw)-wavHeader, len(want))
 	}
@@ -1280,7 +1402,10 @@ func TestWakeAudioDropInFullQueue(t *testing.T) {
 			if len(r.data) != 0 || len(r.data2) != 0 {
 				t.Fatalf("sent (%d, %d) bytes after full-queue drop, want (0, 0)", len(r.data), len(r.data2))
 			}
-			if warns := strings.Count(logs.String(), "level=WARN"); warns != 1 {
+			// Only this turn's warning is counted: other features log to the same default logger while
+			// the test runs (the Dot 5 build's mute latch check, every 5 s), and a count of every WARN
+			// line failed whenever one of theirs landed inside the window.
+			if warns := strings.Count(logs.String(), "wake word audio could not be queued"); warns != 1 {
 				t.Fatalf("warn lines = %d, want 1:\n%s", warns, logs.String())
 			}
 		})
@@ -1296,8 +1421,9 @@ func TestWakeAudioDropInFullQueue(t *testing.T) {
 		r.ring = append(wakePart, cmdPart...)
 		r.live = taggedFrames(1, 400)
 
-		// Room for StartWake and all four wake pieces; the post-wake history piece times out.
-		r.out = make(chan func() error, 5)
+		// Room for StartWake and all five wake pieces (2 s and the word's tail); the post-wake history
+		// piece times out.
+		r.out = make(chan func() error, 6)
 		detectedAt := r.at.Add(-delay)
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: detectedAt, waited: delay})
 		streams.Wait()
@@ -1323,8 +1449,12 @@ func TestWakeAudioDropInFullQueue(t *testing.T) {
 		if r.stops != 0 {
 			t.Fatalf("stops = %d, want 0", r.stops)
 		}
-		if !bytes.Equal(r.data2, pcm(wakePart)) {
-			t.Fatalf("channel 1 wake bytes = %d, want %d matching wakePart", len(r.data2), len(pcm(wakePart)))
+		// Every piece overlapping the wake audio, the word's tail included, arrived: the fifth runs on
+		// into the command.
+		heard := pcm(append(append([]int16(nil), wakePart...), cmdPart...))
+		wakeBytes := (len(wakePart) + samplesIn(wakeAudioTail)) * 2
+		if len(r.data2) < wakeBytes || !bytes.Equal(r.data2, heard[:len(r.data2)]) {
+			t.Fatalf("channel 1 sent %d bytes, want the first %d or more of wakePart and what followed", len(r.data2), wakeBytes)
 		}
 	})
 }
@@ -1404,7 +1534,7 @@ func TestStartWithWakeRejectsChangedSubscription(t *testing.T) {
 		}))
 
 		r.scored(0, 0.91, r.at)
-		r.wakeCrossed(0, 0.91, 0.85, r.at)
+		r.wakeCrossed(0, 0.91, 0.85, r.at, time.Time{})
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
 		turnID := r.turn.ID()
 
@@ -1531,7 +1661,7 @@ func TestStartWithWakeRejectsChangedSubscription(t *testing.T) {
 
 	t.Run("same connection with flag 8 still sends", func(t *testing.T) {
 		_, r, _, sent := setup(t)
-		r.wakeCrossed(0, 0.91, 0.85, r.at)
+		r.wakeCrossed(0, 0.91, 0.85, r.at, time.Time{})
 		r.handle(event{kind: evStart, slot: 0, woke: true, at: r.at})
 		r.drain()
 		if len(*sent) != 1 {
@@ -1732,7 +1862,7 @@ func TestWakeAudioSkippedOverATurn(t *testing.T) {
 		r.wakeWordAudio.Store(true)
 		r.ring = filledSamples(2*mic.Rate, 200)
 		r.live = taggedFrames(1, 400)
-		r.wakeCrossed(0, 0.92, 0.85, r.at)
+		r.wakeCrossed(0, 0.92, 0.85, r.at, time.Time{})
 		v := &Voice{vs: r.vs, turn: r.conversation}
 		return v, r, &logs
 	}
@@ -1824,4 +1954,32 @@ func TestWakeAudioSkippedOverATurn(t *testing.T) {
 			t.Fatalf("expected turn started log with wake_audio=false reason=\"said over a turn\", got:\n%s", gotLogs)
 		}
 	})
+}
+
+// An add-on turn token (token != 0) must never match or consume a local wake crossing recorded for
+// the same slot, leaving the local crossing intact for a local start.
+func TestCrossingEntryForAddonTokenNeverConsumesLocal(t *testing.T) {
+	c := &conversation{}
+	t0 := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
+	c.wakeCrossed(0, 0.91, 0.85, t0, time.Time{})
+
+	if cr, ok := c.crossingEntryFor(0, t0, 42); ok || cr.probability != 0 {
+		t.Fatalf("add-on token matched local crossing: cr=%+v ok=%v, want no match", cr, ok)
+	}
+	cr, ok := c.crossingEntryFor(0, t0, 0)
+	if !ok || cr.addon || cr.probability != float32(0.91) || cr.cutoff != float32(0.85) {
+		t.Fatalf("local crossing after add-on lookup: cr=%+v ok=%v, want intact local crossing", cr, ok)
+	}
+}
+
+// Home Assistant is asked for auto gain only: its noise suppression runs on the wake word check too
+// and cost real wakes and words (#1043), while auto gain alone helped.
+func TestHomeAssistantIsAskedForAutoGainWithoutNoiseSuppression(t *testing.T) {
+	as := audioSettings()
+	if as.GetNoiseSuppressionLevel() != 0 {
+		t.Errorf("noise suppression = %d, want 0", as.GetNoiseSuppressionLevel())
+	}
+	if as.GetAutoGain() != 31 || as.GetVolumeMultiplier() != 1 {
+		t.Errorf("auto gain = %d, volume multiplier = %v, want 31 and 1", as.GetAutoGain(), as.GetVolumeMultiplier())
+	}
 }

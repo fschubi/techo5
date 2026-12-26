@@ -1,5 +1,8 @@
 # TECHO5 add-on API plan
 
+Status: stages 1 to 3, `hold1` and `turn1` have shipped. The reference for every level, the later ones
+too, is [addon-api.md](addon-api.md); the dated status below is kept for history.
+
 A local interface that installed add-ons use to extend the device: commands Home Assistant and voice
 can call, words said on the device, its own timers, settings on the setup page, entities, and later a
 screen drawn by the daemon. Meals, the Mealie add-on from #720, is the first user.
@@ -965,9 +968,11 @@ from Home Assistant without adding a device setting:
   **Release the screen** on the setup page clears the hold and closes the page.
 - **Storage, per day: nothing.** Hold state lives in RAM only and clears on disconnect, stop or removal.
 
-## Turn styles from add-ons (`turn1`), planned
+## Turn styles from add-ons (`turn1`)
 
-**Status (2026-12-03):** plan only, awaiting the owner's approval. Chosen over live frames: an add-on
+**Status:** built and shipped in v1.6.63; where the build differs from this plan is in the two "as built"
+sections below, and the reference is [addon-api.md](addon-api.md#turn-styles-turn1). The plan was
+written on 2026-12-03. Chosen over live frames: an add-on
 hands the daemon pictures once, and the daemon plays them, so no add-on code runs during a voice turn.
 
 **Why.** New turn screen looks are asked for again and again (#52 orb, #251 "Siri", #264 face, #756 ring,
@@ -1076,3 +1081,43 @@ Where it differs from the plan above:
 - **Device check (2026-12-03):** on a Dot 3 (dot-v1.0.89 + this branch), Home Assistant
   listed "Pulse (add-on)" after the add-on connected; chosen as the wake effect it played blue
   listening, violet thinking and green replying over three turns ("ring looked good").
+
+## Weather for add-ons (`weather1`)
+
+Issue #973: a home face such as Daytimer should not need Home Assistant, or a weather account of its own,
+to show the forecast the device already has. `weather1` adds the read-only capability `weather.read`
+(an ordinary consent line), the op `weather.get` and the `weather` event: the weather now, today's high and
+low, and the next 3 hours, with units and when it was fetched. It reads what home already keeps, from Home
+Assistant's weather entity or, with no Home Assistant, the device's own forecast, and fetches nothing
+more. The device's location and the provider's details are never given. Shipped in the next release; see
+`addon-api.md`, "Weather (`weather1`)".
+
+## Sounds you upload (`upload1`)
+
+Issue #962: a Thinking Sounds add-on should play the owner's own sounds, not only the ones its release
+pinned. `upload1` adds the capability `sound.upload` (an ordinary consent line, only beside `sound`): the
+add-on's card on the setup page gets Upload and Delete for WAV files, checked as pinned sounds are, at
+most 32 and 4 MB for each add-on, kept in a root-owned folder beside its state (`<id>/uploads`), through
+its updates, and removed with it. The add-on lists them with `uploads.list` and the `uploads` event and
+plays one with `sound.play`'s `upload`. Storage is written only at upload and delete. Custom animations
+are not part of this stage. See `addon-api.md`, "Sounds you upload (`upload1`)".
+
+## Calendar for add-ons (`calendar1`)
+
+A home face or utility add-on can show upcoming events from the calendars the device already shows,
+without needing Home Assistant or its own calendar account. `calendar1` adds the read-only capability
+`calendar.read` (an ordinary consent line), the op `calendar.get` and the `calendar` event: up to 50
+events not yet over that start within the next 14 days, carrying only each event's title and start/end
+times. Hidden calendars are left out, and nothing is given about which calendar an event is on, its
+description, location, feed address or color. See `addon-api.md`, "Calendar (`calendar1`)".
+
+## Now playing for add-ons (`nowplaying1`)
+
+Issue #1056: what an `audio.play` add-on plays should be shown and controlled the way the device's own
+sources are. `nowplaying1` adds the capability `nowplaying` (a consent line of its own, only beside
+`audio.play`), the op `nowplaying.set` (title, artist, album, source name, position and a cover, as an
+https URL or the picture itself) and the `transport` event, answered with `transport.reply`. The device
+keeps the last set and shows it while the add-on's audio is the one heard, or is paused; the add-on then
+counts as the playing source, as a receiver does. A pause or a stop silences the add-on's audio at once
+and asks the add-on; a pause it refuses ends the track, as for Spotify Connect. See `addon-api.md`,
+`nowplaying.set` and `transport`.

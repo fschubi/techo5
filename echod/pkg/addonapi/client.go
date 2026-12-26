@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"sync"
 	"time"
 )
@@ -22,10 +23,15 @@ type Client struct {
 	mu      sync.Mutex
 	next    uint64
 	pending map[uint64]chan Response
-	err     error // why the connection ended, once it has
+	err     error     // why the connection ended, once it has
+	ended   sync.Once // ends the state once, whoever gets there first: see end
 
 	events chan Event
 	done   chan struct{}
+
+	// evc is where the read loop hands event frames to the dispatcher, which is the only sender
+	// on the event channels below: see dispatch.
+	evc chan rawEvent
 
 	// media, once WatchMedia has made it, is where media.state events go instead of events.
 	media chan MediaState
@@ -40,12 +46,23 @@ type Client struct {
 // ErrClosed is a request on a connection that has ended.
 var ErrClosed = errors.New("addonapi: the connection to the daemon has ended")
 
+// eventsQueue is how many events the client holds of its own accord before the dispatcher waits
+// on the next one: an add-on that reads nothing finds its queue full here first, and the daemon
+// hangs up on it before that.
+const eventsQueue = 64
+
 // Dial connects to the daemon at path, or at TECHO5_ADDON_API when path is empty, and says hello.
+// An add-on started with TECHO5_ADDON_STDIO=1 and no socket to name — the Panel's, whose host runs it
+// as a wasm module with no socket to dial — rides its standard input and output instead; the frames
+// are the same either way.
 func Dial(ctx context.Context, path string) (*Client, error) {
 	if path == "" {
 		path = os.Getenv(EnvSocket)
 	}
 	if path == "" {
+		if os.Getenv(EnvStdio) == "1" {
+			return NewRW(ctx, Stdio())
+		}
 		return nil, fmt.Errorf("addonapi: %s is not set: the add-on was not started with the API (its addon.json says \"api\": 1?)", EnvSocket)
 	}
 	var d net.Dialer
@@ -53,9 +70,33 @@ func Dial(ctx context.Context, path string) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{conn: conn, pending: map[uint64]chan Response{}, events: make(chan Event, 64), done: make(chan struct{})}
+	return newClient(ctx, conn)
+}
+
+// newClient says hello and starts reading conn: what Dial does once it has a socket, and NewRW does
+// over any stream wrapped as one. hello goes out before the read loop starts, not after: on a
+// single-threaded runtime — a wasm module on wasip1, which is how the Panel runs its add-ons — a
+// blocking read of the stream parks the whole program, not just the goroutine doing the reading,
+// so a reader started first would freeze the module before its first frame reached the stream and
+// nothing would ever wake it to write it. hello rides out alone; the welcome waits in the stream
+// for the loop that reads it. On a socket, where a read parks only its own goroutine, the same
+// order costs nothing: the answer cannot arrive before the call that asked for it.
+func newClient(ctx context.Context, conn net.Conn) (*Client, error) {
+	c := &Client{conn: conn, pending: map[uint64]chan Response{}, events: make(chan Event, eventsQueue), done: make(chan struct{}), evc: make(chan rawEvent)}
+	if pc, ok := conn.(*pipeConn); ok {
+		// A stream's write timeout ends the stream, and that close may wake the read loop at
+		// once — so the client has already ended its own state by then, ErrClosed and no more:
+		// see pipeConn.onWriteTimeout and end.
+		pc.onWriteTimeout = func() { c.end(ErrClosed) }
+	}
+	id, ch, err := c.send(ctx, OpHello, Hello{API: Version})
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	go c.dispatch()
 	go c.read()
-	if err := c.Call(ctx, OpHello, Hello{API: Version}, &c.welcome); err != nil {
+	if err := c.wait(ctx, id, ch, &c.welcome); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -80,8 +121,35 @@ func (c *Client) Err() error {
 	return c.err
 }
 
-// Close ends the connection.
-func (c *Client) Close() error { return c.conn.Close() }
+// Close ends the connection. It ends the client's own state as it closes, without waiting for the
+// read loop to notice: a full event queue can leave that loop handing a frame to the dispatcher and
+// the dispatcher waiting on the queue, with the end of the stream unread behind them, and closing
+// the stream under them wakes neither — Done and the event channels end here, so a full queue can
+// never hold the end off, EOF read or not.
+func (c *Client) Close() error {
+	c.end(ErrClosed)
+	return c.conn.Close()
+}
+
+// end ends the client's own state: Err says why from here on, every pending Call comes back with
+// ErrClosed, Done closes, and later Calls find it closed. The first to end it says why: a read loop
+// that wakes late on a stream whose write timeout ended the state (see Call) finds it over and steps
+// on nothing. The event channels are the dispatcher's to close — it is their only sender — and it
+// selects on done in all of its waits, so they end with the client wherever the read loop happens
+// to be: a blocking stream may never wake it. A Watch asked after the end returns a closed channel
+// of its own.
+func (c *Client) end(why error) {
+	c.ended.Do(func() {
+		c.mu.Lock()
+		c.err = why
+		for id, ch := range c.pending {
+			close(ch)
+			delete(c.pending, id)
+		}
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
 
 // frame is anything the daemon sends: a response has an id, an event a name.
 type frame struct {
@@ -93,36 +161,20 @@ type frame struct {
 	Data   json.RawMessage `json:"data"`
 }
 
+// rawEvent is an event frame as the read loop hands it to the dispatcher.
+type rawEvent struct {
+	name string
+	data json.RawMessage
+}
+
 func (c *Client) read() {
 	var err error
-	defer func() {
-		c.mu.Lock()
-		c.err = err
-		for id, ch := range c.pending {
-			close(ch)
-			delete(c.pending, id)
-		}
-		// Under mu, with err set, so a WatchMedia after this finds the connection over and closes its
-		// own.
-		if c.media != nil {
-			close(c.media)
-		}
-		if c.screen != nil {
-			close(c.screen)
-		}
-		if c.panel != nil {
-			close(c.panel)
-		}
-		if c.voice != nil {
-			close(c.voice)
-		}
-		c.mu.Unlock()
-		close(c.events)
-		close(c.done)
-	}()
+	// The event channels are the dispatcher's to close, not this loop's: on a blocking stream a
+	// read here may never wake, and the watchers must find their channels closed all the same.
+	defer func() { c.end(err) }()
 	for {
 		var b []byte
-		if b, _, err = ReadFrame(c.conn, MaxMessage); err != nil {
+		if b, _, err = ReadFrame(c.conn, MaxImageMessage); err != nil { // a camera.still is longer than MaxMessage
 			return
 		}
 		var f frame
@@ -131,56 +183,165 @@ func (c *Client) read() {
 			return
 		}
 		if f.Event != "" {
+			select {
+			case c.evc <- rawEvent{f.Event, f.Data}:
+			case <-c.done:
+				return // the dispatcher is gone; the state ended without this loop
+			}
+		} else {
 			c.mu.Lock()
-			media, screen, panel, voice := c.media, c.screen, c.panel, c.voice
+			ch, ok := c.pending[f.ID]
+			delete(c.pending, f.ID)
 			c.mu.Unlock()
-			if voice != nil && f.Event == EventVoice {
-				var v VoiceEvent
-				if err := json.Unmarshal(f.Data, &v); err == nil {
-					voice <- v
-					continue
-				}
+			if ok {
+				ch <- Response{ID: f.ID, OK: f.OK, Result: f.Result, Error: f.Error}
 			}
-			if media != nil && f.Event == EventMediaState {
-				var st MediaState
-				if err := json.Unmarshal(f.Data, &st); err == nil {
-					media <- st
-					continue
-				}
-			}
-			if screen != nil {
-				if ev, ok := screenEvent(f.Event, f.Data); ok {
-					screen <- ev
-					continue
-				}
-			}
-			if panel != nil {
-				if ev, ok := panelEvent(f.Event, f.Data); ok {
-					panel <- ev
-					continue
-				}
-			}
-			c.events <- Event{Event: f.Event, Data: f.Data}
-			continue
+		}
+		// One yield per frame, for the runtime with one thread and no async preemption: a wasm
+		// module on wasip1, which is how the Panel runs add-ons. Whoever this frame was for —
+		// the caller waiting on its id, the dispatcher carrying an event to its watcher — is
+		// runnable now, and the next read parks the whole program: go straight back to it and
+		// the module starves on its own reader, answers delivered and never read. Natively the
+		// yield costs a call and changes nothing.
+		runtime.Gosched()
+	}
+}
+
+// dispatch routes the events the read loop reads: decoded to a watcher's channel when one is
+// watching, plain on events otherwise, in the order they arrived. It is the only sender on every
+// event channel and owns closing them all. Each send is tried without waiting first, so an event
+// with room to land is never the one a select loses to a done that closed a moment ago — the last
+// event before a normal EOF, handed over just as the read loop saw the end, used to go missing
+// that way — and only a full queue waits, and every wait selects on done: a watch left unread
+// cannot hold it past the end, and wherever the read loop is stuck — a blocking stream that wakes
+// nothing already in progress — the channels close with the client.
+func (c *Client) dispatch() {
+	for {
+		var ev rawEvent
+		select {
+		case <-c.done:
+			c.closeEvents()
+			return
+		case ev = <-c.evc:
 		}
 		c.mu.Lock()
-		ch, ok := c.pending[f.ID]
-		delete(c.pending, f.ID)
+		media, screen, panel, voice := c.media, c.screen, c.panel, c.voice
 		c.mu.Unlock()
-		if ok {
-			ch <- Response{ID: f.ID, OK: f.OK, Result: f.Result, Error: f.Error}
+		if voice != nil && ev.name == EventVoice {
+			var v VoiceEvent
+			if err := json.Unmarshal(ev.data, &v); err == nil {
+				if !deliver(voice, v, c.done) {
+					c.closeEvents()
+					return
+				}
+				continue
+			}
+		}
+		if media != nil && ev.name == EventMediaState {
+			var st MediaState
+			if err := json.Unmarshal(ev.data, &st); err == nil {
+				if !deliver(media, st, c.done) {
+					c.closeEvents()
+					return
+				}
+				continue
+			}
+		}
+		if screen != nil {
+			if sev, ok := screenEvent(ev.name, ev.data); ok {
+				if !deliver(screen, sev, c.done) {
+					c.closeEvents()
+					return
+				}
+				continue
+			}
+		}
+		if panel != nil {
+			if pev, ok := panelEvent(ev.name, ev.data); ok {
+				if !deliver(panel, pev, c.done) {
+					c.closeEvents()
+					return
+				}
+				continue
+			}
+		}
+		if !deliver(c.events, Event{Event: ev.name, Data: ev.data}, c.done) {
+			c.closeEvents()
+			return
 		}
 	}
 }
 
+// deliver hands an event to a channel, first without waiting: a channel with room takes it even
+// if the client ended a moment ago, so the last event before a normal EOF lands before Done is
+// weighed against it. Only a full queue waits, and a waiting send gives way the moment the
+// client ends — which is what keeps an unread watch from holding the dispatcher past the end.
+// It reports whether the event landed.
+func deliver[T any](ch chan<- T, ev T, done <-chan struct{}) bool {
+	select {
+	case ch <- ev:
+		return true
+	default:
+	}
+	select {
+	case <-done:
+		return false
+	case ch <- ev:
+		return true
+	}
+}
+
+// closeEvents closes every event channel the client holds, once, as the dispatcher ends: its last
+// word, and the only close these channels see. A Watch asked after the end hands out a closed
+// channel of its own, never one held here, so nothing is ever closed twice.
+func (c *Client) closeEvents() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.media != nil {
+		close(c.media)
+	}
+	if c.screen != nil {
+		close(c.screen)
+	}
+	if c.panel != nil {
+		close(c.panel)
+	}
+	if c.voice != nil {
+		close(c.voice)
+	}
+	close(c.events)
+}
+
+// callWriteWithin is how long one Call's write may wait for the daemon to take the frame before its
+// deadline ends it — and, over a stream, ends the connection with it: see PipeConn. A variable, for
+// tests.
+var callWriteWithin = 5 * time.Second
+
 // Call sends one request and waits for its answer, which is decoded into result when it is not nil.
-// A refusal comes back as an *Error with its code (CodeOf).
+// A refusal comes back as an *Error with its code (CodeOf). A frame past MaxImageMessage is refused
+// (ErrTooLarge) before anything is written: the connection is untouched and rides on. A write whose
+// deadline passes, or that fails in any other way, ends the connection: the frame it left half
+// written can never land after a later one, so the next Call finds a dead connection (ErrClosed)
+// rather than a stream to race on. The client ends its own state the moment the write fails — Done,
+// Err, and every waiting Call know it at once, without waiting for a read loop that a blocking stream
+// may never wake.
 func (c *Client) Call(ctx context.Context, op string, args, result any) error {
+	id, ch, err := c.send(ctx, op, args)
+	if err != nil {
+		return err
+	}
+	return c.wait(ctx, id, ch, result)
+}
+
+// send registers a call and writes its frame, answering with the id and the channel its answer
+// will come on. The client's read loop must be running — or be started between send and wait —
+// for the answer to arrive: see newClient.
+func (c *Client) send(ctx context.Context, op string, args any) (uint64, chan Response, error) {
 	var raw json.RawMessage
 	if args != nil {
 		b, err := Marshal(args)
 		if err != nil {
-			return err
+			return 0, nil, err
 		}
 		raw = b
 	}
@@ -188,7 +349,7 @@ func (c *Client) Call(ctx context.Context, op string, args, result any) error {
 	c.mu.Lock()
 	if c.err != nil {
 		c.mu.Unlock()
-		return ErrClosed
+		return 0, nil, ErrClosed
 	}
 	c.next++
 	id := c.next
@@ -197,18 +358,53 @@ func (c *Client) Call(ctx context.Context, op string, args, result any) error {
 
 	b, err := Marshal(Request{ID: id, Op: op, Args: raw})
 	if err != nil {
-		return err
-	}
-	c.wmu.Lock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	err = WriteFrame(c.conn, b)
-	c.wmu.Unlock()
-	if err != nil {
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		return err
+		return 0, nil, err
 	}
+	if len(b) > MaxImageMessage {
+		// Checked before anything is written: the stream is untouched, so this call alone comes
+		// back — its pending entry goes, and the client and its other calls ride on.
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
+		return 0, nil, ErrTooLarge
+	}
+	c.wmu.Lock()
+	// Looked at again with the write lock held: a Call that failed partway through its frame may
+	// have ended the client while this one waited for the lock, and nothing may follow a partial
+	// frame onto the connection.
+	c.mu.Lock()
+	ended := c.err != nil
+	c.mu.Unlock()
+	if ended {
+		c.wmu.Unlock()
+		return 0, nil, ErrClosed
+	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(callWriteWithin))
+	err = WriteFrame(c.conn, b)
+	if err != nil {
+		// A failed write may have left part of the frame on the connection, so its framing is
+		// broken for every frame after it: the client ends, and the connection is closed, before
+		// the write lock is let go, so no Call waiting for the lock writes a frame behind the
+		// partial one, and a later Call finds ErrClosed. Over a stream (see PipeConn) a timeout
+		// has already closed it (see pipeConn.onWriteTimeout) and closing it again does no harm;
+		// any other failure closes it here, since closing a blocking stream does not necessarily
+		// wake a read already in progress and the client cannot wait for the read loop to notice.
+		// A socket is closed too, so the daemon sees the add-on go instead of waiting on the rest
+		// of a frame that will never come.
+		c.end(ErrClosed)
+		_ = c.conn.Close()
+		c.wmu.Unlock()
+		return 0, nil, err
+	}
+	c.wmu.Unlock()
+	return id, ch, nil
+}
+
+// wait is a call's second half: the answer to the call send made, or ctx ending first.
+func (c *Client) wait(ctx context.Context, id uint64, ch chan Response, result any) error {
 	select {
 	case r, ok := <-ch:
 		if !ok {
@@ -237,6 +433,12 @@ func (c *Client) Call(ctx context.Context, op string, args, result any) error {
 // ReplyCommand answers a command event that waits for one.
 func (c *Client) ReplyCommand(ctx context.Context, call uint64, ok bool, text string) error {
 	return c.Call(ctx, OpCommandReply, CommandReply{Call: call, OK: ok, Text: text}, nil)
+}
+
+// ReplyCommandListen answers a command the assistant called, and asks the device to go on listening for
+// seconds once the answer has been said (CapListenLonger).
+func (c *Client) ReplyCommandListen(ctx context.Context, call uint64, text string, seconds int) error {
+	return c.Call(ctx, OpCommandReply, CommandReply{Call: call, OK: true, Text: text, ListenSeconds: seconds}, nil)
 }
 
 // Fire puts esphome.techo5_addon on Home Assistant's bus.
@@ -363,15 +565,18 @@ func (c *Client) MediaStatus(ctx context.Context) (MediaState, error) {
 // WatchMedia has media.state events, which say what the media the add-on started is doing, arrive on
 // the channel it returns rather than on Events, decoded; it is closed when the connection ends. Like
 // Events, an add-on that leaves it unread holds up everything the daemon sends, answers included, and
-// is disconnected once the daemon's queue for it is full. Asked again, it returns the same channel.
+// is disconnected once the daemon's queue for it is full. Asked again, it returns the same channel
+// while the connection is up, and a closed one once it has ended.
 func (c *Client) WatchMedia() <-chan MediaState {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.err != nil {
+		ch := make(chan MediaState, 16)
+		close(ch) // ended already: the dispatcher has closed what it held, and this one is none of its business
+		return ch
+	}
 	if c.media == nil {
 		c.media = make(chan MediaState, 16)
-		if c.err != nil {
-			close(c.media) // ended already, and nothing else would close it
-		}
 	}
 	return c.media
 }
@@ -538,15 +743,18 @@ func screenEvent(name string, data json.RawMessage) (ScreenEvent, bool) {
 // WatchScreen has touch, change, swipe, back and screen.state events arrive on the channel it returns rather
 // than on Events, decoded; it is closed when the connection ends. As with WatchMedia, an add-on that
 // leaves it unread holds up everything the daemon sends and is disconnected once the daemon's queue for
-// it is full. Asked again, it returns the same channel.
+// it is full. Asked again, it returns the same channel while the connection is up, and a closed one
+// once it has ended.
 func (c *Client) WatchScreen() <-chan ScreenEvent {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.err != nil {
+		ch := make(chan ScreenEvent, 16)
+		close(ch) // ended already: the dispatcher has closed what it held, and this one is none of its business
+		return ch
+	}
 	if c.screen == nil {
 		c.screen = make(chan ScreenEvent, 16)
-		if c.err != nil {
-			close(c.screen)
-		}
 	}
 	return c.screen
 }
@@ -595,15 +803,17 @@ func panelEvent(name string, data json.RawMessage) (PanelEvent, bool) {
 
 // WatchPanel has panel.state, panel.touch and panel.key events arrive on the channel it returns rather
 // than on Events, decoded; it is closed when the connection ends. Asked again, it returns the same
-// channel.
+// channel while the connection is up, and a closed one once it has ended.
 func (c *Client) WatchPanel() <-chan PanelEvent {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.err != nil {
+		ch := make(chan PanelEvent, 64)
+		close(ch) // ended already: the dispatcher has closed what it held, and this one is none of its business
+		return ch
+	}
 	if c.panel == nil {
 		c.panel = make(chan PanelEvent, 64)
-		if c.err != nil {
-			close(c.panel)
-		}
 	}
 	return c.panel
 }
@@ -620,15 +830,18 @@ func (c *Client) VoiceStatus(ctx context.Context) (VoiceEvent, error) {
 // the words heard and the reply), arrive on the channel it returns rather than on Events, decoded, in the
 // order the device went through them; it is closed when the connection ends. As with WatchMedia, an
 // add-on that leaves it unread holds up everything the daemon sends and is disconnected once the
-// daemon's queue for it is full. Asked again, it returns the same channel.
+// daemon's queue for it is full. Asked again, it returns the same channel while the connection is
+// up, and a closed one once it has ended.
 func (c *Client) WatchVoice() <-chan VoiceEvent {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.err != nil {
+		ch := make(chan VoiceEvent, 16)
+		close(ch) // ended already: the dispatcher has closed what it held, and this one is none of its business
+		return ch
+	}
 	if c.voice == nil {
 		c.voice = make(chan VoiceEvent, 16)
-		if c.err != nil {
-			close(c.voice)
-		}
 	}
 	return c.voice
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -31,9 +32,11 @@ type fakeDevice struct {
 	fired     []string
 	entities  map[string]any
 	media     []string
-	settings  map[string]any
-	status    addonapi.MediaState
-	plays     int
+
+	nowPlaying []addonapi.NowPlaying
+	settings   map[string]any
+	status     addonapi.MediaState
+	plays      int
 
 	failEntity error
 	timerDelay time.Duration
@@ -139,6 +142,13 @@ func (d *fakeDevice) Media(id, op string, p addonapi.MediaPlay) (string, error) 
 	d.status = addonapi.MediaState{Media: media, Kind: p.Kind, State: addonapi.MediaBuffering}
 	return media, nil
 }
+func (d *fakeDevice) NowPlaying(id string, n addonapi.NowPlaying) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.nowPlaying = append(d.nowPlaying, n)
+	return nil
+}
+
 func (d *fakeDevice) MediaStatus(string) addonapi.MediaState {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -161,7 +171,7 @@ func (d *fakeDevice) awakeNow() (bool, int) {
 func everything(dir string) Grant {
 	return Grant{ID: "meals", UID: uint32(os.Getuid()), Caps: addonapi.Capabilities,
 		Commands: []addonapi.Command{{Name: "next"}, {Name: "step", Args: map[string]addonapi.Arg{"to": {Type: addonapi.TypeString, Max: 4, Required: true}}}},
-		Entities: []addonapi.Entity{{Domain: addonapi.DomainSensor, ID: "step", Name: "Step", Text: true}, {Domain: addonapi.DomainButton, ID: "go", Name: "Go"}, {Domain: addonapi.DomainSwitch, ID: "lock", Name: "Lock"}},
+		Entities: []addonapi.Entity{{Domain: addonapi.DomainSensor, ID: "step", Name: "Step", Text: true}, {Domain: addonapi.DomainButton, ID: "go", Name: "Go"}, {Domain: addonapi.DomainSwitch, ID: "lock", Name: "Lock"}, {Domain: addonapi.DomainText, ID: "note", Name: "Note"}},
 		Settings: &addonapi.Settings{Test: true, Fields: []addonapi.Setting{{Key: "token", Label: "Token", Type: addonapi.TypeSecret}}},
 		Files:    []string{"ding.wav", "notes.txt"}, BinDir: dir, Looks: true}
 }
@@ -282,6 +292,65 @@ func TestSocketFolder(t *testing.T) {
 	}
 	if _, err := r.s.Open(Grant{ID: "rooted", UID: 0}); !errors.Is(err, ErrRoot) {
 		t.Errorf("a root add-on was given a socket: %v", err)
+	}
+}
+
+// Two Opens of one id — one add-on started twice, the second start overtaking the first — do not
+// interleave: the whole lifecycle of an id (its folder, its socket, the cleanup of either) is one
+// start's at a time, under a lock of the id's own. Held at the first one's Chown, the second
+// cannot pass: without that lock it would remove the first's socket file, bind its own over it and
+// register, and the first would then finish behind it — two successes, a live listener no path
+// names, and a socket at the path that answers no dial. The last to finish is the one serving,
+// its socket is the one that answers, and it is the one Close takes away.
+func TestOpenTwoOpensOfOneID(t *testing.T) {
+	s := New(filepath.Join(t.TempDir(), "run"), newFakeDevice(), func(uint32) bool { return true })
+	paused, release := make(chan struct{}), make(chan struct{})
+	gate := make(chan struct{}, 1)
+	gate <- struct{}{} // one token: only the first Chown stops, the second passes the same way
+	s.Chown = func(string, int) error {
+		select {
+		case <-gate:
+			close(paused)
+			<-release
+		default:
+		}
+		return nil
+	}
+	g := Grant{ID: "meals", UID: 1001, Caps: []string{addonapi.CapTimers}}
+	type started struct {
+		path string
+		err  error
+	}
+	first, second := make(chan started, 1), make(chan started, 1)
+	go func() { p, err := s.Open(g); first <- started{p, err} }()
+	<-paused // the first Open is inside the id's lock, its socket bound, its Chown held
+	go func() { p, err := s.Open(g); second <- started{p, err} }()
+	select {
+	case r := <-second:
+		close(release)
+		t.Fatalf("the second Open passed while the first held the id: %+v", r)
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(release)
+	a, b := <-first, <-second
+	if a.err != nil || b.err != nil {
+		t.Fatalf("the two Opens: %v, %v", a.err, b.err)
+	}
+	if a.path != b.path {
+		t.Errorf("the two Opens made different paths: %q, %q", a.path, b.path)
+	}
+	// The socket at the path is a live listener — the last Open's, the only one left standing
+	// once both had finished their whole lifecycle under the id's lock.
+	nc, err := net.Dial("unix", b.path)
+	if err != nil {
+		t.Fatalf("the socket two Opens left behind answers no dial: %v", err)
+	}
+	nc.Close()
+	// And it is the one the server holds: Close ends the add-on and takes that socket away.
+	s.Close(g.ID)
+	if nc, err := net.Dial("unix", b.path); err == nil {
+		nc.Close()
+		t.Error("the socket outlived Close")
 	}
 }
 
@@ -874,6 +943,76 @@ func TestCommand(t *testing.T) {
 	// An answer past the limit is refused to the add-on, and the command times out.
 	if err := c.ReplyCommand(ctx(t), 99, true, "x"); code(err) != addonapi.CodeBadRequest {
 		t.Errorf("a reply to no call: %v", err)
+	}
+}
+
+// The assistant calls only the commands it is given, one at a time; a long answer is cut, not refused; and
+// the add-on may bring its page up after one, never hold the screen.
+func TestAssistantCommand(t *testing.T) {
+	r := newRig(t, func(dir string) Grant {
+		g := everything(dir)
+		g.Caps, g.Assistant = append(slices.Clone(g.Caps), addonapi.CapAssistant), []string{"next"}
+		return g
+	})
+	c := r.dial()
+	calls := make(chan addonapi.CommandEvent, 4)
+	go func() {
+		for ev := range c.Events() {
+			var ce addonapi.CommandEvent
+			if ev.Event == addonapi.EventCommand && ev.Decode(&ce) == nil {
+				calls <- ce
+			}
+		}
+	}()
+	if _, err := r.s.Assistant(ctx(t), "meals", "step", map[string]any{"to": "3"}); code(err) != addonapi.CodeDenied {
+		t.Errorf("a command it is not given: %v", err)
+	}
+	if _, err := r.s.Assistant(ctx(t), "other", "next", nil); code(err) != addonapi.CodeUnavailable {
+		t.Errorf("an add-on not running: %v", err)
+	}
+	type answer struct {
+		text string
+		err  error
+	}
+	done := make(chan answer, 1)
+	go func() {
+		text, err := r.s.Assistant(ctx(t), "meals", "next", nil)
+		done <- answer{text, err}
+	}()
+	ce := <-calls
+	if ce.From != addonapi.FromAssistant || ce.Call == 0 {
+		t.Errorf("called with %+v", ce)
+	}
+	if _, err := r.s.Assistant(ctx(t), "meals", "next", nil); code(err) != addonapi.CodeBusy {
+		t.Errorf("a second call before the first was answered: %v", err)
+	}
+	if err := c.ReplyCommand(ctx(t), ce.Call, true, strings.Repeat("é", 3000)); err != nil {
+		t.Fatal(err)
+	}
+	if a := <-done; a.err != nil || a.text != strings.Repeat("é", addonapi.MaxAssistantAnswer/2) {
+		t.Errorf("a long answer: %d bytes, %v", len(a.text), a.err)
+	}
+	r.s.mu.Lock()
+	sc := &r.s.addons["meals"].screen
+	opens, holds := sc.askedOpen(r.s.Now(), false), sc.homeAskedOpen(r.s.Now(), false)
+	r.s.mu.Unlock()
+	if !opens || holds {
+		t.Errorf("after it the add-on may open its page %v, hold the screen %v", opens, holds)
+	}
+
+	// Home Assistant's own calls are held to MaxAnswer as before.
+	go func() {
+		short, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		text, err := r.s.Command(short, "meals", "next", nil, "action", true)
+		done <- answer{text, err}
+	}()
+	ce = <-calls
+	if err := c.ReplyCommand(ctx(t), ce.Call, true, strings.Repeat("e", 3000)); code(err) != addonapi.CodeTooLarge {
+		t.Errorf("a long answer to Home Assistant: %v", err)
+	}
+	if a := <-done; code(a.err) != addonapi.CodeUnavailable {
+		t.Errorf("Home Assistant was answered %+v", a)
 	}
 }
 

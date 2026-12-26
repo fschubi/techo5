@@ -35,7 +35,12 @@ var stashSecret = map[string]bool{
 // it, and the page never shows it again once it is saved.
 var stashSecretIn = map[string]map[string]bool{
 	"calendar": {"url": true},
-	"house":    {"word": true}, // the key the house's devices sign with
+	"house":    {"word": true},  // the key the house's devices sign with
+	"ownca":    {"pem": true},   // refused, it may be because a private key was pasted with it
+	"webtls":   {"chain": true}, // the same: the key goes in the other box, which is never kept (stashSecret: key)
+	// The address of an entry of the owner's own may hold a token in its query, which the page never
+	// shows (update.MaskAddress).
+	"addon-own-look": {"url": true},
 }
 
 // stashed is a refused form: what it saves, the fields it sent, and when.

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -93,6 +94,17 @@ func TestABadEntryRefusesTheCatalog(t *testing.T) {
 		"board of another family": func(c *Catalog) {
 			c.Addons[0].Versions[0].Boards = []string{"biscuit"}
 		},
+		"newer board without boards2": func(c *Catalog) {
+			c.Addons[0].Versions[0].Boards = []string{"thinksmart"}
+		},
+		"newer board without boards3": func(c *Catalog) {
+			c.Addons[0].Versions[0].MinTECHO5 = map[string]string{"dot": "v1.0.0"}
+			c.Addons[0].Versions[0].Boards = []string{"laser"}
+		},
+		"newer board without boards4": func(c *Catalog) {
+			c.Addons[0].Versions[0].MinTECHO5 = map[string]string{"dot": "v1.0.0"}
+			c.Addons[0].Versions[0].Boards = []string{"crumpet"}
+		},
 		"no binaries": func(c *Catalog) { c.Addons[0].Versions[0].Binaries = nil },
 		"odd arch": func(c *Catalog) {
 			c.Addons[0].Versions[0].Binaries = map[string]update.Binary{"amd64": bin("x")}
@@ -112,6 +124,9 @@ func TestABadEntryRefusesTheCatalog(t *testing.T) {
 		"no disk":                 func(c *Catalog) { c.Addons[0].Versions[0].DiskMB = 0 },
 		"techo5's own port": func(c *Catalog) {
 			c.Addons[0].Versions[0].Ports = append(c.Addons[0].Versions[0].Ports, Port{Proto: "tcp", Port: 8181, Why: "x"})
+		},
+		"the setup page's HTTPS port": func(c *Catalog) {
+			c.Addons[0].Versions[0].Ports = append(c.Addons[0].Versions[0].Ports, Port{Proto: "tcp", Port: 8443, Why: "x"})
 		},
 		"a range over techo5's": func(c *Catalog) {
 			c.Addons[0].Versions[0].Ports = []Port{{Proto: "udp", From: 6000, To: 6005, Why: "x"}}
@@ -148,6 +163,146 @@ func TestABadEntryRefusesTheCatalog(t *testing.T) {
 				t.Error("taken")
 			}
 		})
+	}
+}
+
+// A version naming a board added after the first list (the ThinkSmart View, the Dot 4, the Dot 5)
+// requires boards2, and a build that does not know boards2 skips that version rather than refusing
+// the whole catalog.
+func TestNewerBoardsRequireBoards2(t *testing.T) {
+	c := valid()
+	m := *c.Addons[0].Versions[0].Manifest
+	c.Addons[0].Versions[0].Manifest = &m
+	old := plexVersion("0.0.9")
+	v := &c.Addons[0].Versions[0]
+	v.Boards = []string{"cronos", "thinksmart"}
+	v.Requires = v.uses()
+	if !slices.Contains(v.Requires, featureBoards2) {
+		t.Fatalf("uses() = %v, want boards2 in it", v.Requires)
+	}
+	c.Addons[0].Versions = append(c.Addons[0].Versions, old)
+	b, _ := json.Marshal(c)
+	got, err := Parse(b)
+	if err != nil {
+		t.Fatalf("this build: %v", err)
+	}
+	if len(got.Addons[0].Versions) != 2 {
+		t.Errorf("this build read %d versions, want 2", len(got.Addons[0].Versions))
+	}
+	if ok, why := got.Addons[0].Versions[0].RunsOn(Device{Family: "show", Board: "thinksmart", Running: "v1.6.60", Arch: "arm"}); !ok {
+		t.Errorf("on a thinksmart: %s", why)
+	}
+
+	// An older build: one that knows neither boards2 nor the newer boards.
+	saved, savedBoards := Features, Boards
+	defer func() { Features, Boards = saved, savedBoards }()
+	Features = slices.DeleteFunc(slices.Clone(saved), func(f string) bool { return f == featureBoards2 })
+	Boards = map[string][]string{
+		"show": {"cronos", "checkers", "crown", "athena", "skylight"},
+		"spot": {"rook"},
+		"dot":  {"biscuit", "radar", "donut", "cupcake"},
+	}
+	got, err = Parse(b)
+	if err != nil {
+		t.Fatalf("an older build refused the catalog: %v", err)
+	}
+	if len(got.Addons[0].Versions) != 1 || got.Addons[0].Versions[0].Version != "0.0.9" {
+		t.Errorf("an older build read %+v, want only 0.0.9", got.Addons[0].Versions)
+	}
+	if len(got.Addons[0].Skipped) != 1 {
+		t.Errorf("an older build skipped %v, want the version naming thinksmart", got.Addons[0].Skipped)
+	}
+}
+
+// A version naming the Echo 4th gen (laser) requires boards3, and a build that knows boards2 but not
+// boards3 or laser, as every release before it, skips that version rather than refusing the catalog.
+func TestTheEcho4RequiresBoards3(t *testing.T) {
+	c := valid()
+	m := *c.Addons[0].Versions[0].Manifest
+	c.Addons[0].Versions[0].Manifest = &m
+	old := plexVersion("0.0.9")
+	old.MinTECHO5 = map[string]string{"dot": "v1.0.0"}
+	v := &c.Addons[0].Versions[0]
+	v.MinTECHO5 = map[string]string{"dot": "v1.0.0"}
+	v.Boards = []string{"brownie", "laser"}
+	v.Requires = v.uses()
+	if !slices.Contains(v.Requires, featureBoards3) || !slices.Contains(v.Requires, featureBoards2) {
+		t.Fatalf("uses() = %v, want boards2 and boards3 in it", v.Requires)
+	}
+	c.Addons[0].Versions = append(c.Addons[0].Versions, old)
+	b, _ := json.Marshal(c)
+	got, err := Parse(b)
+	if err != nil {
+		t.Fatalf("this build: %v", err)
+	}
+	if vs := got.Addons[0].Versions; len(vs) != 2 || vs[0].Version != v.Version {
+		t.Fatalf("this build read %+v, want %s and 0.0.9", vs, v.Version)
+	}
+	if ok, why := got.Addons[0].Versions[0].RunsOn(Device{Family: "dot", Board: "laser", Running: "v1.0.200", Arch: "arm"}); !ok {
+		t.Errorf("on a laser: %s", why)
+	}
+
+	// A build from before: boards2 and its boards, not boards3 or laser.
+	saved, savedBoards := Features, Boards
+	defer func() { Features, Boards = saved, savedBoards }()
+	Features = slices.DeleteFunc(slices.Clone(saved), func(f string) bool { return f == featureBoards3 })
+	Boards = map[string][]string{
+		"show": savedBoards["show"],
+		"spot": savedBoards["spot"],
+		"dot":  slices.DeleteFunc(slices.Clone(savedBoards["dot"]), func(b string) bool { return b == "laser" }),
+	}
+	got, err = Parse(b)
+	if err != nil {
+		t.Fatalf("a build before boards3 refused the catalog: %v", err)
+	}
+	if len(got.Addons[0].Versions) != 1 || got.Addons[0].Versions[0].Version != "0.0.9" {
+		t.Errorf("a build before boards3 read %+v, want only 0.0.9", got.Addons[0].Versions)
+	}
+}
+
+// A version naming the 2019 Echo Dot 3rd gen (crumpet) requires boards4, and a build that knows boards3 but not
+// boards4 or crumpet, as every release before it, skips that version rather than refusing the catalog.
+func TestThe2019Dot3RequiresBoards4(t *testing.T) {
+	c := valid()
+	m := *c.Addons[0].Versions[0].Manifest
+	c.Addons[0].Versions[0].Manifest = &m
+	old := plexVersion("0.0.9")
+	old.MinTECHO5 = map[string]string{"dot": "v1.0.0"}
+	v := &c.Addons[0].Versions[0]
+	v.MinTECHO5 = map[string]string{"dot": "v1.0.0"}
+	v.Boards = []string{"laser", "crumpet"}
+	v.Requires = v.uses()
+	if !slices.Contains(v.Requires, featureBoards4) || !slices.Contains(v.Requires, featureBoards3) {
+		t.Fatalf("uses() = %v, want boards3 and boards4 in it", v.Requires)
+	}
+	c.Addons[0].Versions = append(c.Addons[0].Versions, old)
+	b, _ := json.Marshal(c)
+	got, err := Parse(b)
+	if err != nil {
+		t.Fatalf("this build: %v", err)
+	}
+	if vs := got.Addons[0].Versions; len(vs) != 2 || vs[0].Version != v.Version {
+		t.Fatalf("this build read %+v, want %s and 0.0.9", vs, v.Version)
+	}
+	if ok, why := got.Addons[0].Versions[0].RunsOn(Device{Family: "dot", Board: "crumpet", Running: "v1.0.200", Arch: "arm"}); !ok {
+		t.Errorf("on a crumpet: %s", why)
+	}
+
+	// A build from before: boards3 and its boards, not boards4 or crumpet.
+	saved, savedBoards := Features, Boards
+	defer func() { Features, Boards = saved, savedBoards }()
+	Features = slices.DeleteFunc(slices.Clone(saved), func(f string) bool { return f == featureBoards4 })
+	Boards = map[string][]string{
+		"show": savedBoards["show"],
+		"spot": savedBoards["spot"],
+		"dot":  slices.DeleteFunc(slices.Clone(savedBoards["dot"]), func(b string) bool { return b == "crumpet" }),
+	}
+	got, err = Parse(b)
+	if err != nil {
+		t.Fatalf("a build before boards4 refused the catalog: %v", err)
+	}
+	if len(got.Addons[0].Versions) != 1 || got.Addons[0].Versions[0].Version != "0.0.9" {
+		t.Errorf("a build before boards4 read %+v, want only 0.0.9", got.Addons[0].Versions)
 	}
 }
 

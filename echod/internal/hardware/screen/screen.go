@@ -45,6 +45,7 @@ const (
 	BacklightMax = 255
 
 	fbioGetVScreenInfo = 0x4600
+	fbioPutVScreenInfo = 0x4601
 	fbioGetFScreenInfo = 0x4602
 	fbioPanDisplay     = 0x4606
 	fbioBlank          = 0x4611 // the argument is the level itself; 0 is FB_BLANK_UNBLANK
@@ -140,11 +141,14 @@ type Device struct {
 	// out is the board's own way to the pages (output.go); nil on the framebuffer.
 	out output
 
-	// yieldMu serializes Yield, Reclaim, Present and PresentFrame when an add-on takes the panel.
-	yieldMu sync.Mutex
-	yielded bool
-	revoked bool
-	granted []savedNode
+	// yieldMu serializes Yield, Reclaim, SuspendForVideo, ResumeFromVideo, Present and PresentFrame
+	// when an add-on takes the panel.
+	yieldMu        sync.Mutex
+	yielded        bool
+	yieldedFB      bool // a framebuffer client can change the virtual height under our mapping
+	videoSuspended bool // true while an add-on's DRM lease is suspended for echod hardware video
+	revoked        bool
+	granted        []savedNode
 
 	// frames sums up what Present showed, for the log (frames.go).
 	frames frameStats
@@ -201,9 +205,9 @@ func Open() (*Device, error) {
 	// On TECHO5's mainline kernel /dev/fb0 can be DRM's fbdev emulation (mediatek-drm), which sets no
 	// mode of its own while there is no console on it: unblanking does, so the panel shows this buffer
 	// even before the first pan. simple-framebuffer has no blank operation and says EINVAL; that is fine.
-	// The Skylight's rockchip-drm fbdev emulation is the same kind, and so is a board's that sets
-	// unblankOnOpen.
-	if layout.AthenaMainline() || layout.Skylight() || unblankOnOpen {
+	// The Skylight's rockchip-drm fbdev emulation is the same kind, and so are the 6.18 Show 5s'
+	// (mediatek-drm) and a board's that sets unblankOnOpen.
+	if layout.AthenaMainline() || layout.ShowMainline() || layout.Skylight() || unblankOnOpen {
 		_ = ioctl(f.Fd(), fbioBlank, nil)
 	}
 
@@ -275,7 +279,7 @@ func (d *Device) String() string {
 func (d *Device) Present() error {
 	d.yieldMu.Lock()
 	defer d.yieldMu.Unlock()
-	if d.yielded {
+	if d.yielded && !d.videoSuspended {
 		return nil
 	}
 	err := d.settle()
@@ -322,7 +326,7 @@ func (d *Device) Present() error {
 func (d *Device) Wants() bool {
 	d.yieldMu.Lock()
 	defer d.yieldMu.Unlock()
-	return !d.yielded && d.gpuWants()
+	return (!d.yielded || d.videoSuspended) && d.gpuWants()
 }
 
 // Settle waits for the last Present to reach the panel, and says if it failed: for whatever has to
@@ -560,7 +564,7 @@ func (d *Device) pan(next int) error {
 		d.page = next
 		return nil
 	}
-	if d.pages <= 1 && (layout.AthenaMainline() || layout.CronosMainline() || singlePage) {
+	if d.pages <= 1 && (layout.AthenaMainline() || layout.ShowMainline() || singlePage) {
 		d.page = 0
 		return nil
 	}

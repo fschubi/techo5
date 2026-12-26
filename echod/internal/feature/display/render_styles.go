@@ -64,7 +64,7 @@ func capHeight(face font.Face) int {
 
 // styledClock is the home screen in a clock style other than the classic one.
 func (r *renderer) styledClock(s scene, style string) {
-	timers := timersAtFoot(s)
+	timers := timersAtFoot(s) && style != styleJarvisHome // echo-jarvis-os: Jarvis Home has them under the date
 	// The next-up card, in place of the glance strip, unless the style lists the events itself or the clock
 	// is in a bottom corner where the card would be.
 	_, foot := clockAlign()
@@ -158,6 +158,9 @@ func (r *renderer) styledClock(s scene, style string) {
 		r.overlapStyle(s, box)
 	case styleWeather:
 		r.weatherStyle(s, box)
+		corner = false
+	case styleJarvisHome: // echo-jarvis-os: jarvis_home.go
+		r.jarvisHomeStyle(s, box)
 		corner = false
 	}
 	if glance {
@@ -272,7 +275,7 @@ func (r *renderer) analogStyle(s scene, box image.Rectangle) {
 	if line := weatherText(s); line != "" && !r.cornered && !analogShort(r, box) {
 		wy := mid + r.s(82)
 		ix := x
-		if s.weather.Condition != "" {
+		if conditionWords(s.weather.Condition) != "" {
 			mark := r.s(weatherMark)
 			r.weatherIcon(s.weather.Condition, x+mark/2, wy-r.s(12), mark)
 			ix += mark + r.s(14)
@@ -588,7 +591,7 @@ func (r *renderer) dashboardStyle(s scene, box image.Rectangle) {
 	if t := s.weather.Temp; t != "" && showRow {
 		if tempX+tempW <= col-r.s(40) {
 			cx := tempX + tempW/2
-			if s.weather.Condition != "" {
+			if conditionWords(s.weather.Condition) != "" {
 				r.weatherIcon(s.weather.Condition, cx, top+r.s(14)+mark/2, mark)
 			}
 			r.text(hf, t, cx-r.width(hf, t)/2, base, cream)
@@ -599,7 +602,7 @@ func (r *renderer) dashboardStyle(s scene, box image.Rectangle) {
 			hf, mark = r.styleFace(true, 30), r.s(40)
 			x := right - r.width(hf, t)
 			r.text(hf, t, x, top+r.s(24), cream)
-			if s.weather.Condition != "" {
+			if conditionWords(s.weather.Condition) != "" {
 				r.weatherIcon(s.weather.Condition, x-r.s(10)-mark/2, top+r.s(24)-capHeight(hf)/2, mark)
 			}
 			wide := max(r.width(hf, "-88°"), r.width(hf, "888°"))
@@ -688,7 +691,7 @@ func (r *renderer) dashboardStyle(s scene, box image.Rectangle) {
 		if line := weatherText(s); line != "" && r.lineFits(base+r.s(100), r.small, box) {
 			y := min(base+r.s(100), box.Max.Y)
 			ix := box.Min.X
-			if s.weather.Condition != "" {
+			if conditionWords(s.weather.Condition) != "" {
 				mark := r.s(weatherMark)
 				r.weatherIcon(s.weather.Condition, ix+mark/2, y-r.s(12), mark)
 				ix += mark + r.s(14)
@@ -786,7 +789,8 @@ func dashWhen(e hass.Event, now time.Time) (day, hhm string) {
 // Dashboard, the Agenda and World are pages of their own rather than a clock, and keep the whole
 // screen.
 func cornerStyle(style string) bool {
-	return style != styleDashboard && style != styleAgenda && style != styleWorld && style != styleWeather && !isAddonFace(style)
+	return style != styleDashboard && style != styleAgenda && style != styleWorld && style != styleWeather && !isAddonFace(style) &&
+		style != styleJarvisHome // echo-jarvis-os: a page of its own
 }
 
 // cornerPct is the share of the width a style gets in a corner, the most of it the date may take.

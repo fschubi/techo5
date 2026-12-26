@@ -8,7 +8,7 @@
 // Home Assistant calls logged. Its scenes and skin are checked as the device checks them, and said in
 // the log.
 //
-//	techo5-addon-fake -manifest addon.json [-settings values.json] [-socket path] [-library use=DIR] [-mic file.wav] [-- program args...]
+//	techo5-addon-fake -manifest addon.json [-settings values.json] [-socket path] [-library use=DIR] [-mic file.wav] [-uploads DIR] [-- program args...]
 //
 // With a program after --, it runs it with TECHO5_ADDON_API set, as the device does; without, it
 // prints the export line to run the add-on by hand. Type help for the keyboard's commands.
@@ -32,6 +32,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons/catalog"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/display"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/answerfilter"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi/serve"
 )
@@ -46,7 +47,10 @@ func main() {
 	var libs libraryFlags
 	flag.Var(&libs, "library", "serve a local folder as one of the add-on's libraries, as use=DIR (may be repeated)")
 	micWav := flag.String("mic", "", "loop a mono 16-bit WAV file into the add-on's mic.sock when it calls mic.start")
+	flag.StringVar(&fakeUploadsDir, "uploads", "", "keep the sounds uploaded for a sound.upload add-on in this folder (default: a temporary one)")
+	delay := flag.Int("audio-delay", int(fakeAudioDelay.Milliseconds()), "the delay_ms audio.state tells an audio.play add-on, in milliseconds (0 leaves it out)")
 	flag.Parse()
+	fakeAudioDelay = time.Duration(max(*delay, 0)) * time.Millisecond // a device never says a negative delay
 	if err := runFake(*manifest, *values, *socket, *family, flag.Args(), os.Stdin, os.Stdout, drawing{to: *pngTo, size: *size}, libs, *micWav); err != nil {
 		fmt.Fprintln(os.Stderr, "techo5-addon-fake:", err)
 		os.Exit(1)
@@ -92,7 +96,7 @@ func runFake(manifest, values, socket, family string, program []string, in io.Re
 	if _, ok := display.AddonScreens[draw.size]; draw.to != "" && !ok {
 		return fmt.Errorf("-size %q: the PNG is drawn for show5, show8 or spot", draw.size)
 	}
-	d := &fake{out: out, family: family, timers: map[string]*fakeTimer{}, settings: map[string]any{}, draw: draw,
+	d := &fake{out: out, family: family, timers: map[string]*fakeTimer{}, settings: map[string]any{}, draw: draw, weatherTemp: 63, calendarTitle: "Dentist",
 		state: fakeState(family), alarms: []addonapi.DeviceAlarm{}, locale: fakeLocale, radioStations: defaultFakeStations()}
 	if values != "" {
 		vb, err := os.ReadFile(values)
@@ -129,6 +133,7 @@ func runFake(manifest, values, socket, family string, program []string, in io.Re
 	d.srv = s
 	d.ha = newFakeHA(d)
 	s.HA = d.ha
+	s.AnswerControl = d.answerCall
 	// A dot has no screen, and refuses the screen's, libraries' and radio's ops as a device does.
 	if family != "dot" {
 		s.SetScreen(fakeScreen{d: d})
@@ -136,12 +141,18 @@ func runFake(manifest, values, socket, family string, program []string, in io.Re
 		s.SetPanel(serve.NopPanel{})
 		s.SetLibrary(&fakeLibrary{dirs: libs})
 		s.SetRadio(fakeRadio{d: d})
+		s.SetCamera(fakeCamera{d: d})
 	}
 	// A dot keeps only a look's ring, as a Dot does.
 	s.NoTurnScreen = family == "dot"
 	s.SetTurn(fakeTurn{d: d})
 	// sound.tone (sound1, #927) and mic.listen (mic1) are available on every device family, including dots.
 	s.SetTone(fakeTone{d: d})
+	s.SetVolume(fakeVolume{d: d})
+	// audio.play (audio1) and its audio.state, on every family.
+	d.audio = &fakeAudio{d: d}
+	s.Audio = d.audio.stream
+	s.AudioDelay = d.audio.delay
 	// The name bar says the name the add-on's catalog entry gives it; the fake has only its id.
 	// Assigned before s.Open starts accepting so request/draw goroutines never race on them.
 	d.id, d.name = m.ID, m.ID
@@ -156,10 +167,23 @@ func runFake(manifest, values, socket, family string, program []string, in io.Re
 	fm := newFakeMic(d, micSamples)
 	s.SetMic(fm)
 	defer fm.close()
-	path, err := s.Open(serve.Grant{ID: m.ID, UID: uid, Caps: m.Capabilities, Commands: m.Commands, Entities: m.Entities,
-		Settings: m.Settings, Files: m.Files, BinDir: filepath.Dir(manifest), HARead: m.HARead, HACall: m.HACall,
-		Libraries: libUses, FaceTime: m.Face != nil && m.Face.Time, Looks: m.Looks,
-		Levels: []string{addonapi.LevelDevice1, addonapi.LevelSound1, addonapi.LevelFace1, addonapi.LevelRadio1, addonapi.LevelLook1, addonapi.LevelMic1}}) // as a listing that requires device1, sound1, face1, radio1, look1 and mic1 would be
+	fw := newFakeWake(d)
+	d.wake = fw
+	s.SetWake(fw)
+	// The folder the keyboard's upload keeps sounds in, as the setup page would (upload.go).
+	d.uploadsDir = fakeUploadsDir
+	if d.uploadsDir == "" {
+		dir, err := os.MkdirTemp("", "techo5-addon-uploads")
+		if err != nil {
+			return err
+		}
+		defer os.RemoveAll(dir)
+		d.uploadsDir = filepath.Join(dir, "uploads")
+	}
+	path, err := s.Open(serve.Grant{ID: m.ID, UID: uid, Caps: m.Capabilities, Commands: m.Commands, Assistant: m.Assistant.Names(), Entities: m.Entities,
+		Settings: m.Settings, Files: m.Files, BinDir: filepath.Dir(manifest), UploadsDir: d.uploadsDir, HARead: m.HARead, HACall: m.HACall,
+		Libraries: libUses, FaceTime: m.Face != nil && m.Face.Time, Looks: m.Looks, StandsIn: m.StandsIn,
+		Levels: []string{addonapi.LevelDevice1, addonapi.LevelSound1, addonapi.LevelVolume1, addonapi.LevelWeather1, addonapi.LevelCalendar1, addonapi.LevelUpload1, addonapi.LevelFace1, addonapi.LevelRadio1, addonapi.LevelCamera1, addonapi.LevelLook1, addonapi.LevelLook2, addonapi.LevelMic1, addonapi.LevelWake1, addonapi.LevelAudio1, addonapi.LevelNowPlaying1, addonapi.LevelVideoStream1, addonapi.LevelCategory1, addonapi.LevelAssistant1, addonapi.LevelListen1}}) // as a listing that requires device1, sound1, volume1, weather1, calendar1, upload1, face1, radio1, look1, look2, mic1, wake1, audio1, nowplaying1, videostream1, category1, assistant1 and listen1 would be
 	if err != nil {
 		return err
 	}
@@ -174,6 +198,14 @@ func runFake(manifest, values, socket, family string, program []string, in io.Re
 		tmpDir = dir
 	}
 	fmt.Fprintf(out, "serving %s on %s\n", m.ID, path)
+	if m.Place != "" { // the page of the device in Home Assistant, when the catalog gives the same
+		fmt.Fprintf(out, "place is %s\n", m.Place)
+	}
+	for _, e := range m.Entities {
+		if e.Category != "" { // Home Assistant files it under "Configuration" or "Diagnostic"
+			fmt.Fprintf(out, "entity %s is %s\n", e.Ref(), e.Category)
+		}
+	}
 	if len(program) > 0 {
 		cmd := exec.Command(program[0], program[1:]...)
 		cmd.Env = append(os.Environ(), addonapi.EnvSocket+"="+path)
@@ -204,12 +236,17 @@ type fake struct {
 	draw     drawing
 	drawMu   sync.Mutex
 	ha       *fakeHA
+	audio    *fakeAudio
 
-	mu       sync.Mutex
-	out      io.Writer
-	timers   map[string]*fakeTimer
-	next     int
-	settings map[string]any
+	mu  sync.Mutex
+	out io.Writer
+	// standinAt is when the keyboard last sent page.show, and standinOpened whether the add-on opened its
+	// page for it (face.go).
+	standinAt     time.Time
+	standinOpened bool
+	timers        map[string]*fakeTimer
+	next          int
+	settings      map[string]any
 
 	// The add-on's latest media, as the fake plays it: its state, and its position as of posAt, which
 	// moves on while it plays, as a device's does.
@@ -220,15 +257,33 @@ type fake struct {
 
 	// What the device's voice is doing, as the keyboard says it: its phase and the turn's words so far.
 	voice addonapi.VoiceEvent
+	ask   uint64 // the number of the last answer (answer.entities)
+	// told is the attributes of each of its entities, as the keyboard gave them, for answer.call.
+	told map[string]map[string]any
 
 	// Stage 4: the device's state, its alarms and its locale, as the keyboard sets them (device.go).
 	state  addonapi.DeviceState
 	alarms []addonapi.DeviceAlarm
 	locale addonapi.Locale
+	// weatherTemp is the temperature the fake's weather has now, and weatherOff is whether it has no forecast.
+	weatherTemp float64
+	weatherOff  bool
+	// calendarTitle is the title of the fake's next event, and calendarOff is whether it has no calendar.
+	calendarTitle string
+	calendarOff   bool
+	// uploadsDir is where the keyboard's upload keeps the add-on's sounds (upload.go).
+	uploadsDir string
 
 	// The built-in radio (radio1, radio.go), as the add-on or the keyboard drives it.
 	radioStations []addonapi.RadioStation
 	radio         addonapi.RadioState
+
+	// The camera viewer (camera1, camera.go): the id of the camera shown, and when a view given a time ends.
+	cameraUp    string
+	cameraTimer *time.Timer
+
+	// Add-on wake words (wake1, wake.go), as registered by the add-on and selected from the keyboard.
+	wake *fakeWake
 }
 
 type fakeTimer struct {
@@ -250,7 +305,7 @@ func (d *fake) Info() addonapi.Device {
 	d.mu.Lock()
 	l := d.locale
 	d.mu.Unlock()
-	return addonapi.Device{Family: d.family, Width: s[0], Height: s[1], Language: "en", Version: "fake",
+	return addonapi.Device{Family: d.family, Name: "Fake device", Width: s[0], Height: s[1], Language: "en", Version: "fake",
 		TimeZone: l.TimeZone, Clock24: l.Clock24, Units: l.Units, TextSize: l.TextSize}
 }
 
@@ -448,6 +503,18 @@ func (d *fake) statusLocked() addonapi.MediaState {
 	return st
 }
 
+// NowPlaying says what the add-on says it plays. The fake shows every set as it comes: it has no speaker
+// to tell whose audio is heard.
+func (d *fake) NowPlaying(_ string, n addonapi.NowPlaying) error {
+	if n.Empty() {
+		d.say("nothing is now playing")
+		return nil
+	}
+	d.say("now playing: %q by %q, album %q, source %q, playing %v, %.0f of %.0f s, art %q (%d bytes)",
+		n.Title, n.Artist, n.Album, n.Source, n.Playing, n.Position, n.Duration, n.Art, len(n.ArtData))
+	return nil
+}
+
 func (d *fake) MediaStatus(string) addonapi.MediaState {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -521,8 +588,23 @@ func (d *fake) voiceKeys(rest string) {
 	case addonapi.VoiceListening:
 		d.voice = addonapi.VoiceEvent{State: verb}
 		steps = append(steps, d.voice)
-	case addonapi.VoiceThinking, addonapi.VoiceReplying, addonapi.VoiceIdle:
+	case addonapi.VoiceThinking, addonapi.VoiceIdle:
 		d.voice.State = verb
+		d.voice.Audio = false
+		steps = append(steps, d.voice)
+	case addonapi.VoiceReplying:
+		if d.voice.State != addonapi.VoiceReplying {
+			d.voice.Audio = false
+		}
+		d.voice.State = verb
+		steps = append(steps, d.voice)
+	case "audio":
+		if d.voice.State != addonapi.VoiceReplying {
+			d.mu.Unlock()
+			d.say("voice audio is for replying; voice replying enters it first")
+			return
+		}
+		d.voice.Audio = true
 		steps = append(steps, d.voice)
 	case "heard", "reply":
 		if d.voice.State == "" || d.voice.State == addonapi.VoiceIdle {
@@ -538,11 +620,16 @@ func (d *fake) voiceKeys(rest string) {
 		steps = append(steps, d.voice)
 	case "turn":
 		d.voice = addonapi.VoiceEvent{State: addonapi.VoiceIdle, Heard: words, Reply: "Done."}
-		steps = []addonapi.VoiceEvent{{State: addonapi.VoiceListening}, {State: addonapi.VoiceThinking, Heard: words},
-			{State: addonapi.VoiceReplying, Heard: words, Reply: "Done."}, {State: addonapi.VoiceIdle}}
+		steps = []addonapi.VoiceEvent{
+			{State: addonapi.VoiceListening},
+			{State: addonapi.VoiceThinking, Heard: words},
+			{State: addonapi.VoiceReplying, Heard: words, Reply: "Done."},
+			{State: addonapi.VoiceReplying, Heard: words, Reply: "Done.", Audio: true},
+			{State: addonapi.VoiceIdle},
+		}
 	default:
 		d.mu.Unlock()
-		d.say("voice takes listening, thinking, replying or idle, heard WORDS, reply WORDS, or turn WORDS")
+		d.say("voice takes listening, thinking, replying, audio or idle, heard WORDS, reply WORDS, or turn WORDS")
 		return
 	}
 	d.mu.Unlock()
@@ -552,13 +639,113 @@ func (d *fake) voiceKeys(rest string) {
 	if verb == "turn" {
 		d.turnReport(words != "")
 	}
+	if verb == "audio" {
+		d.say("the voice is replying (audio)")
+		return
+	}
 	d.say("the voice is %s", steps[len(steps)-1].State)
+}
+
+// answerKeys is the keyboard's answer command: the entities an answer is about and their states, told to
+// an add-on granted answer.entities as a device tells it, and only what a device would (lib/answerfilter).
+func (d *fake) answerKeys(rest string) {
+	verb, more, _ := strings.Cut(rest, " ")
+	if verb != "state" {
+		ids := strings.Fields(strings.ReplaceAll(rest, ",", " "))
+		for _, id := range ids {
+			if !answerfilter.Known(id) {
+				d.say("a device tells an add-on nothing of %s", id)
+				return
+			}
+		}
+		if len(ids) == 0 || len(ids) > addonapi.MaxAnswerEntities {
+			d.say("answer takes 1 to %d entities, or state ENTITY STATE [JSON]", addonapi.MaxAnswerEntities)
+			return
+		}
+		d.mu.Lock()
+		d.ask++
+		d.told = map[string]map[string]any{}
+		for _, id := range ids {
+			d.told[id] = nil
+		}
+		a := addonapi.AnswerEntities{Ask: d.ask, Voice: d.voice.State != "" && d.voice.State != addonapi.VoiceIdle, Entities: ids, Seconds: 20}
+		d.mu.Unlock()
+		d.srv.Answer(a)
+		d.say("answer %d is about %s", a.Ask, strings.Join(ids, ", "))
+		return
+	}
+	id, more, _ := strings.Cut(strings.TrimSpace(more), " ")
+	state, raw, _ := strings.Cut(strings.TrimSpace(more), " ")
+	attrs := map[string]any{}
+	if raw = strings.TrimSpace(raw); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &attrs); err != nil {
+			d.say("the attributes are a JSON object: %v", err)
+			return
+		}
+	}
+	if state == "" || !answerfilter.Allowed(id, attrs) {
+		d.say("a device tells an add-on nothing of %q with these attributes (a sensor needs its device_class)", id)
+		return
+	}
+	area, _ := attrs["area"].(string)
+	d.mu.Lock()
+	ask := d.ask
+	if _, ok := d.told[id]; ok {
+		d.told[id] = attrs
+	}
+	d.mu.Unlock()
+	if ask == 0 {
+		d.say("there is no answer yet; answer ENTITY... makes one")
+		return
+	}
+	d.srv.AnswerState(addonapi.AnswerState{Ask: ask, Entity: id, State: answerfilter.Text(state), Attrs: answerfilter.Attrs(id, attrs), Area: answerfilter.Text(area)})
+	d.say("%s is %s", id, state)
+}
+
+// answerCall is answer.call, held to what a device would run. It changes nothing: what comes of it is the
+// keyboard's to say (answer state).
+func (d *fake) answerCall(_ context.Context, call addonapi.AnswerCall) error {
+	d.mu.Lock()
+	attrs, ok := d.told[call.Entity]
+	ask := d.ask
+	d.mu.Unlock()
+	switch {
+	case call.Ask != ask:
+		return addonapi.Errorf(addonapi.CodeUnavailable, "the answer is over, or another took its place")
+	case !ok:
+		return addonapi.Errorf(addonapi.CodeDenied, "%q is not one of the answer's entities", call.Entity)
+	}
+	data, err := answerfilter.Control(call.Entity, call.Action, call.Data, attrs)
+	if err != nil {
+		return addonapi.Errorf(addonapi.CodeDenied, "%v", err)
+	}
+	d.say("has Home Assistant run %s.%s on %s %v", answerfilter.Domain(call.Entity), call.Action, call.Entity, data)
+	return nil
+}
+
+// assistantWait is as long as realtime voice waits, in the turn and then in the background.
+const assistantWait = 70 * time.Second
+
+// assistant is the voice assistant calling a command, and what the model would be told.
+func (d *fake) assistant(name string, args map[string]any) {
+	ctx, cancel := context.WithTimeout(context.Background(), assistantWait)
+	defer cancel()
+	r, err := d.srv.AssistantAnswer(ctx, d.id, name, args)
+	if err != nil {
+		d.say("assistant %s: %v", name, err)
+		return
+	}
+	d.say("the assistant is answered: %q", r.Text)
+	if r.ListenSeconds > 0 {
+		d.say("the device would then listen for %d seconds, or less if the owner says so", r.ListenSeconds)
+	}
 }
 
 const help = `the keyboard's commands:
   command NAME [JSON]   call a command from Home Assistant, as addon_command does, and wait for its answer
+  assistant NAME [JSON] the voice assistant calls a command the add-on gives it, and waits up to 70 seconds
   press NAME            press a command's button, which waits for nothing
-  entity ID JSON        Home Assistant sets one of the add-on's entities (a switch, select or number)
+  entity ID JSON        Home Assistant sets one of the add-on's entities (a switch, select, number or text)
   push ID               Home Assistant presses one of the add-on's button entities
   settings JSON         the setup page saves these settings
   test [JSON]           the setup page's Test, with these values (or the ones saved)
@@ -568,13 +755,28 @@ const help = `the keyboard's commands:
   media REASON          the add-on's media ends: ended, device (the Stop button), replaced (other media), error
   radio list|play NAME|stop|pause|resume|title TEXT|artist TEXT
                         drive the fake built-in radio and send radio.state (radio.control)
+  camera close|replace|untick
+                        ends the add-on's camera view as somebody at the device would (camera.state)
+  transport COMMAND     a button pressed for what the add-on says it plays: play, pause, stop, next or previous (the transport event)
+  audio hold|release    something else takes the speaker from the add-on's audio.play stream, or gives it back (audio.state)
+  audio delay MS        the output's delay changes, as when a jack is plugged in (audio.state)
   voice STATE           the device's voice is listening, thinking, replying or idle (listening starts a turn)
+  voice audio           the reply's audio has reached the speaker (while replying; sends replying with audio: true)
   voice heard WORDS     the words heard in this turn, for an add-on granted voice.transcripts
   voice reply WORDS     the reply in this turn, likewise
-  voice turn WORDS      a whole turn: listening, thinking with WORDS heard, replying "Done.", then idle, and its turn event
+  voice turn WORDS      a whole turn: listening, thinking with WORDS heard, replying "Done." (then with audio), then idle, and its turn event
+  answer ENTITY...      an answer is about these entities (answer.entities)
+  answer state ENTITY STATE [JSON] one of them is in this state, with these attributes (answer.state)
+  select ID [1|2]       select a registered add-on wake word in slot 1 (default) or 2 and send wake.active
+  unselect [ID|1|2]     clear one wake word slot (or all slots) and send wake.active
   nearmiss WORD PEAK [CUTOFF] a wake word came close (near_miss, to an add-on granted voice.events)
+  weather [TEMP|off]    the weather changes: a new temperature now, or no forecast (the weather event, to an add-on granted weather.read)
+  calendar [TITLE|off]  the calendar changes: a new title for the next event, or no calendar (the calendar event, to an add-on granted calendar.read)
+  upload FILE           upload a WAV for the add-on, as its card on the setup page would (the uploads event, to an add-on granted sound.upload)
+  unupload NAME         delete a sound uploaded for the add-on, as its card would
+  uploads               list the sounds uploaded for the add-on
   button NAME [PRESS]   a button is pressed: action, mute, volume_down or volume_up; press, hold, long_hold,
-                        double_press or triple_press (to an add-on granted buttons)
+                        double_press or triple_press (to an add-on granted buttons; a claimed one goes to its add-on)
   state FIELD VALUE     the device's state changes: muted, night, dnd, quiet or home on|off, volume 0..1,
                         screen on|dim|off, wifi DBM|off (device.state)
   alarm HH:MM [DAYS]    an alarm is set on the device, repeating on DAYS (mon tue ...) if given (alarms.read)
@@ -588,6 +790,8 @@ const help = `the keyboard's commands:
   shown page|card on|off the page or the card comes into view, or goes (a ring covering it, say); the add-on
                         is told of its page, and of its card nothing
   face STATE            the home face's state (screen.face): shown, preempted, night, off or unchosen (face.state)
+  standin WHY [radar]   the weather page asked of the add-on (screen.standin): WHY is question or tap (page.show)
+  standin hide          the stand-in page came down (page.hide)
   dismiss               swipe the card away (the add-on is told dismissed)
   close                 the name bar's way out: the page goes (absent while the add-on holds the screen)
   unhold                end the add-on's hold on the screen, as both volume buttons or the setup page do
@@ -611,7 +815,7 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 			fmt.Fprintln(d.out, help)
 		case "quit", "exit":
 			return nil
-		case "command", "press":
+		case "command", "press", "assistant":
 			name, raw, _ := strings.Cut(rest, " ")
 			var args map[string]any
 			if raw != "" {
@@ -619,6 +823,11 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 					d.say("the arguments are a JSON object: %v", err)
 					continue
 				}
+			}
+			if verb == "assistant" {
+				// On its own, as a device's turn goes on while a slow command runs.
+				go d.assistant(name, args)
+				continue
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 			text, err := d.srv.Command(ctx, d.id, name, args, map[bool]string{true: "action", false: "button"}[verb == "command"], verb == "command")
@@ -631,7 +840,8 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 			}
 		case "entity", "push":
 			id, raw, _ := strings.Cut(rest, " ")
-			if _, ok := addonapi.FindEntity(m.Entities, id); !ok {
+			e, ok := addonapi.FindEntity(m.Entities, id)
+			if !ok {
 				d.say("the add-on declares no entity %q", id)
 				continue
 			}
@@ -640,6 +850,13 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 				if err := json.Unmarshal([]byte(raw), &ev.State); err != nil {
 					d.say("the state is JSON: %v", err)
 					continue
+				}
+				if e.Domain == addonapi.DomainText {
+					// As the daemon does: text the entity could not hold never reaches the add-on.
+					if err := e.CheckState(ev.State); err != nil {
+						d.say("%v", err)
+						continue
+					}
 				}
 			}
 			d.srv.EntityCommand(d.id, ev)
@@ -676,8 +893,24 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 			d.mediaKeys(rest)
 		case "radio":
 			d.radioKeys(rest)
+		case "camera":
+			d.cameraKeys(rest)
+		case "audio":
+			d.audio.keys(rest)
+		case "transport":
+			d.say("transport %s: the add-on answered ok: %v", rest, d.srv.Transport(d.id, rest))
 		case "voice":
 			d.voiceKeys(rest)
+		case "answer":
+			d.answerKeys(rest)
+		case "select", "unselect":
+			d.wake.keys(verb, rest)
+		case "weather":
+			d.weatherKeys(rest)
+		case "calendar":
+			d.calendarKeys(rest)
+		case "upload", "unupload", "uploads":
+			d.uploadKeys(verb, rest, m)
 		case "button", "nearmiss", "state", "alarm", "locale", "shutdown":
 			d.deviceKeys(verb, rest)
 		case "ha", "actions", "calls":
@@ -686,6 +919,8 @@ func (d *fake) keyboard(in io.Reader, m catalog.Manifest) error {
 			d.screenKeys(verb, rest)
 		case "face":
 			d.faceKeys(rest)
+		case "standin":
+			d.standinKeys(rest)
 		case "stop":
 			d.mu.Lock()
 			var rung []addonapi.TimerEvent

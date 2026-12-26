@@ -17,7 +17,6 @@ import (
 	ssync "github.com/Sendspin/sendspin-go/pkg/sync"
 	"github.com/gorilla/websocket"
 
-	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
@@ -55,8 +54,10 @@ type session struct {
 	dec    decoder
 	chunks int
 
-	// lastTS is the newest chunk's timestamp, kept to measure what a new stream overlaps.
+	// lastTS is the newest chunk's timestamp, kept to measure what a new stream overlaps, and
+	// played says this connection has had one: the first stream of a connection follows nothing.
 	lastTS int64
+	played bool
 	opened bool
 
 	// muted and level are the device's own mute and level, as the player last applied them, whoever
@@ -70,8 +71,11 @@ type session struct {
 	// by a slow link. It holds one: a burst of changes sends only the newest.
 	changed chan struct{}
 
-	// converged is set once the clock filter has converged, and stays set: available in client/state.
-	converged atomic.Bool
+	// clocked is set once the clock filter has been fed its first round, and stays set: available in
+	// client/state. fed is when the newest round went in, which the output reads to know the clock is
+	// worth correcting against.
+	clocked atomic.Bool
+	fed     fed
 
 	// meta is the track the server last described, and what a message that only changes part of it
 	// is merged onto.
@@ -218,8 +222,11 @@ func (s *session) run(ctx context.Context) error {
 	// A picture left from an earlier connection is not this server's: it sends its own current one
 	// as soon as the artwork stream starts.
 	s.unpictured()
+	// The first client/state goes now, saying not available, rather than after the first clock round:
+	// aiosendspin calls a client that has not sent one within 5 s non-compliant, and a burst over a
+	// slow link can take most of that.
 	s.reported()
-	s.out.use(s.clock)
+	s.out.use(s.clock, &s.fed)
 	safe.Go("sendspin clock", func() { s.synced(ctx) })
 
 	for {
@@ -537,13 +544,9 @@ func (s *session) heard(chunk protocol.AudioChunk) {
 	// follow on or to replace what is still queued. Both look the same at stream/end.
 	if s.opened {
 		s.opened = false
-		slog.Info("sendspin stream first chunk",
-			"lead_ms", (chunk.Timestamp-s.clock.ServerMicrosNow())/1000,
-			"prev_last_lead_ms", (s.lastTS-s.clock.ServerMicrosNow())/1000,
-			"overlap_ms", (s.lastTS-chunk.Timestamp)/1000,
-			"queued_ms", s.out.queuedMs())
+		slog.Info("sendspin stream first chunk", s.firstChunk(chunk.Timestamp, s.clock.ServerMicrosNow())...)
 	}
-	s.lastTS = chunk.Timestamp
+	s.lastTS, s.played = chunk.Timestamp, true
 
 	// lead_ms is when the server wanted this played, against now. We play on arrival instead, so it is
 	// also how far behind the intended point the room is running.
@@ -559,6 +562,21 @@ func (s *session) heard(chunk protocol.AudioChunk) {
 			"drift_ms", drift*1000/speaker.Rate,
 			"corrected", corrected)
 	}
+}
+
+// firstChunk is what the log says of a new stream's first chunk, at ts with the server's clock at now. It
+// is measured against the outgoing stream's last chunk only when this connection has had one. A session
+// starts with lastTS at zero, and the first stream of every connection read as following one that ended
+// when the server's clock started: prev_last_lead_ms was the server's uptime, negative, and overlap_ms
+// with it (techo5-dot#138, -2111850806 against a Music Assistant up 24 days).
+func (s *session) firstChunk(ts, now int64) []any {
+	attrs := []any{"lead_ms", (ts - now) / 1000}
+	if s.played {
+		attrs = append(attrs,
+			"prev_last_lead_ms", (s.lastTS-now)/1000,
+			"overlap_ms", (s.lastTS-ts)/1000)
+	}
+	return append(attrs, "queued_ms", s.out.queuedMs())
 }
 
 // noticed takes what the server says about the track, and which commands the controller role may send.
@@ -698,11 +716,11 @@ func (s *session) told(cmd protocol.PlayerCommand) {
 // own Sendspin delay setting does that, locally (out.setDelay): were it reported too, the server would
 // send the audio that much earlier and cancel it.
 //
-// available is false until the clock filter has converged, as the spec requires: a player that says it
-// can play before its clock is good would be scheduled against a wrong offset. The clock loop says it
-// again once it has (noteClock).
+// available is false until the clock filter has had its first round, which is all the spec asks of it
+// (time filter count >= 1): before that the player has no offset at all to schedule against. The clock
+// loop says it again once it has (noteClock).
 func (s *session) reported() {
-	s.state(config.Get().Speaker.Volume)
+	s.state(int(s.level.Load()))
 }
 
 // levelMoved and muteMoved note what the player has just applied and wake the sender. The step comes
@@ -743,7 +761,7 @@ func (s *session) tell(ctx context.Context) {
 
 // state sends client/state with the level at step, of speaker.VolumeSteps.
 func (s *session) state(step int) {
-	available := s.converged.Load()
+	available := s.clocked.Load()
 	if err := s.client.Send("client/state", s.stateFor(available, step)); err != nil {
 		slog.Debug("sendspin client state", "err", err)
 	}
@@ -755,7 +773,7 @@ func (s *session) state(step int) {
 // encryption still reads those.
 func (s *session) stateFor(available bool, step int) clientState {
 	p := playerState{
-		Volume:             step * 100 / speaker.VolumeSteps,
+		Volume:             stepToPercent(step),
 		Muted:              s.muted.Load(),
 		OutputDelayMs:      0,
 		RequiredLeadTimeMs: requiredLeadTimeMs,
@@ -823,13 +841,34 @@ type artworkChannel struct {
 	Height int    `json:"height"`
 }
 
-// noteClock tells the server the player is available the first time the clock filter is past lost,
-// right after a round. It latches: CheckQuality reads lost again whenever 5 s pass without a round,
-// and rounds are syncEvery apart, so following it would take the player away between every two
-// rounds (seen on a Show: the server stopped streaming to it).
+// noteClock tells the server the player is available once the clock filter has been fed its first
+// round, right after it. Not on CheckQuality: that reads lost until the filter's error is under 5 ms,
+// and the error starts at half the round trip and shrinks a little each round, so over a VPN at
+// 270 ms it took about two hours of rounds syncEvery apart, and Music Assistant sent no stream to a
+// player not available all that time (#943). The spec only asks for a first sample; available false
+// means another system has the player. It latches: CheckQuality also reads lost whenever 5 s pass
+// without a round, and rounds are syncEvery apart.
 func (s *session) noteClock() {
-	if s.clock.CheckQuality() != ssync.QualityLost && !s.converged.Swap(true) {
-		s.reported()
+	if !s.fed.ever() || s.clocked.Swap(true) {
+		return
+	}
+	// The error the filter starts from, so a slow link shows in the log: the library logs the error
+	// itself for the first rounds, and its quality here says which side of 100 us and 5 ms it is.
+	rtt, quality := s.clock.GetStats()
+	slog.Info("sendspin clock has its first round: available", "rtt_ms", rtt/1000,
+		"error_under", qualityBound(quality))
+	s.reported()
+}
+
+// qualityBound is what a ClockSync quality says of the filter's error, for a log line.
+func qualityBound(q ssync.Quality) string {
+	switch q {
+	case ssync.QualityGood:
+		return "100us"
+	case ssync.QualityDegraded:
+		return "5ms"
+	default:
+		return "none (5ms or more)"
 	}
 }
 
@@ -840,8 +879,9 @@ func (s *session) synced(ctx context.Context) {
 	defer ticker.Stop()
 
 	for {
-		s.measure(ctx)
-		s.noteClock()
+		if s.measure(ctx) {
+			s.noteClock()
+		}
 
 		select {
 		case <-ctx.Done():
@@ -853,8 +893,9 @@ func (s *session) synced(ctx context.Context) {
 	}
 }
 
-// measure runs one burst and feeds the filter the round that spent least time in the network.
-func (s *session) measure(ctx context.Context) {
+// measure runs one burst and feeds the filter the round that spent least time in the network. It says
+// whether one went in.
+func (s *session) measure(ctx context.Context) bool {
 drain:
 	for {
 		select {
@@ -872,14 +913,14 @@ drain:
 		sent := micros()
 		if err := s.client.SendTimeSync(sent); err != nil {
 			slog.Debug("sendspin time sync", "err", err)
-			return
+			return false
 		}
 
 		timeout := time.NewTimer(syncTimeout)
 		select {
 		case <-ctx.Done():
 			timeout.Stop()
-			return
+			return false
 		case reply := <-s.client.TimeSyncResp:
 			timeout.Stop()
 			back := micros()
@@ -892,10 +933,20 @@ drain:
 	}
 
 	if least == math.MaxInt64 {
-		slog.Debug("sendspin time sync", "err", "no reply in the burst")
-		return
+		// At Info, not Debug: a burst with no reply is the server, or the network to it, gone quiet, and
+		// it is the one thing in the log that tells that from a room that stopped reading (techo5-dot#138:
+		// the music ran out ten seconds into a stream and nothing came for a minute, not even a pong).
+		slog.Info("sendspin time sync: no reply in the burst", "since_last_round", s.fed.age(time.Now()))
+		return false
 	}
-	s.clock.ProcessSyncResponse(best.ClientTransmitted, best.ServerReceived, best.ServerTransmitted, arrived)
+	s.feed(best.ClientTransmitted, best.ServerReceived, best.ServerTransmitted, arrived)
+	return true
+}
+
+// feed hands the filter one round and notes when it went in.
+func (s *session) feed(t1, t2, t3, t4 int64) {
+	s.clock.ProcessSyncResponse(t1, t2, t3, t4)
+	s.fed.mark(time.Now())
 }
 
 func (s *session) finish() {

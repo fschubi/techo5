@@ -9,13 +9,19 @@
 package asp
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 )
 
-// VendorDir is where the tuning lives on a device.
+// StoreVendorDir is where TECHO5 keeps the unit's copy of the tuning in the store, so nothing
+// reads the vendor partition at run time.
+const StoreVendorDir = "/store/vendor/etc/audio-algorithms"
+
+// VendorDir is where the tuning lives on the vendor partition, kept as a fallback when the store
+// does not hold a copy yet.
 const VendorDir = "/vendor/etc/audio-algorithms"
 
 // Rate is the rate the tuning was designed at, which is also the only rate the playback codec takes.
@@ -76,6 +82,10 @@ type Set struct {
 	// 0.5 L + 0.5 R after the limiters), so wide stereo is held down by its louder side. Elsewhere a
 	// mono driver's tuning gets the mix.
 	MixAfter bool
+
+	// Drivers is a set whose chain splits the source between several drivers (drivers.go, the Echo 4th
+	// gen's); nil for every other set, which plays one driver per channel.
+	Drivers *Drivers
 }
 
 // Bucket is one EQ file and the fraction of full volume it reaches up to.
@@ -278,10 +288,18 @@ type Tuning struct {
 	driverFile string
 	volEQ      [][]iirSection
 	limits     limits
+
+	// A set with Drivers' (drivers.go): the content EQ per source channel, the matrix mixer, each
+	// driver's EQ and the file it came from, and each limiter group's settings.
+	content     [][]iirSection
+	mixer       mixerSpec
+	driverEQ    [][]iirSection
+	driverFiles []string
+	groupLimits []limits
 }
 
-// Load reads the tuning a directory holds, normally VendorDir: whichever set it is, with a filter
-// for each of its volume buckets.
+// Load reads the tuning a directory holds, normally StoreVendorDir or VendorDir: whichever set it
+// is, with a filter for each of its volume buckets.
 func Load(dir string) (*Tuning, error) {
 	set, ok := SetFor(dir)
 	if !ok {
@@ -290,13 +308,42 @@ func Load(dir string) (*Tuning, error) {
 	return LoadSet(dir, set)
 }
 
+// LoadFirst tries each directory in dirs in order and returns the first tuning that loads cleanly:
+// the store copy first, falling back to the vendor partition only when the store copy is missing.
+// When set is non-nil it loads that named set; otherwise SetFor identifies the set in each dir.
+func LoadFirst(dirs []string, set *Set) (*Tuning, error) {
+	var errs []error
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		var (
+			t   *Tuning
+			err error
+		)
+		if set != nil {
+			t, err = LoadSet(dir, *set)
+		} else {
+			t, err = Load(dir)
+		}
+		if err == nil {
+			return t, nil
+		}
+		errs = append(errs, err)
+	}
+	if len(errs) == 0 {
+		return nil, errors.New("asp: no tuning directories configured")
+	}
+	return nil, errors.Join(errs...)
+}
+
 // VendorSet is Load, or the set called name where one is given: what the vendor tests and the tools
 // that work from a copy of a unit's files use, since an Echo 2nd gen's do not say which they are.
 func VendorSet(dir, name string) (*Tuning, error) {
 	if name == "" {
 		return Load(dir)
 	}
-	for _, s := range []Set{Dot, Show, Crown, Spot, Radar, Donut, Cannoli} {
+	for _, s := range []Set{Dot, Show, Crown, Spot, Radar, Donut, Cannoli, Laser} {
 		if s.Name == name {
 			return LoadSet(dir, s)
 		}
@@ -311,6 +358,12 @@ func LoadSet(dir string, set Set) (*Tuning, error) {
 	if set.UserEQ != "" {
 		// Not loading is not fatal: the tuning plays, and the listener's control is TECHO5's own.
 		t.user, t.userErr = readUserEQ(filepath.Join(dir, set.UserEQ))
+	}
+	if set.Drivers != nil {
+		if err := t.loadDrivers(dir); err != nil {
+			return nil, err
+		}
+		return t, nil
 	}
 	if set.IIR != "" {
 		if err := t.loadCannoli(dir); err != nil {
@@ -353,8 +406,11 @@ func (t *Tuning) FlatAlerts() bool { return t.set.FlatAlerts }
 // MixAfter reports whether the vendor mixes a single driver's channels after the tuning (Set.MixAfter).
 func (t *Tuning) MixAfter() bool { return t.set.MixAfter }
 
-// Name is which set this is: "dot", "show", "crown", "spot", "radar", "donut" or "cannoli".
+// Name is which set this is: "dot", "show", "crown", "spot", "radar", "donut", "cannoli" or "laser".
 func (t *Tuning) Name() string { return t.set.Name }
+
+// Dir is the directory this tuning was loaded from.
+func (t *Tuning) Dir() string { return t.dir }
 
 // Bucket is which filter a fraction of full volume uses: the first one the volume reaches up to, and
 // the last of them for anything above the rest.
@@ -402,6 +458,9 @@ type dynamics interface {
 func (t *Tuning) Chain(block int) (*Chain, error) {
 	if block <= 0 {
 		return nil, fmt.Errorf("asp: a block is %d samples", block)
+	}
+	if t.set.Drivers != nil {
+		return nil, fmt.Errorf("asp: the %s tuning plays through Split", t.set.Name)
 	}
 	if t.set.IIR != "" {
 		top := len(t.volEQ) - 1
@@ -572,14 +631,34 @@ func cascade64(fs []*biquad, x []float32) {
 	case 0:
 	case 1:
 		f := fs[0]
+		b0, b1, b2, a1, a2 := f.b0, f.b1, f.b2, f.a1, f.a2
+		z1, z2 := f.z1, f.z2
 		for i, v := range x {
-			x[i] = float32(f.step64(float64(v)))
+			in := float64(v)
+			out := b0*in + z1
+			z1 = b1*in - a1*out + z2
+			z2 = b2*in - a2*out
+			x[i] = float32(out)
 		}
+		f.z1, f.z2 = z1, z2
 	case 2:
 		f, g := fs[0], fs[1]
+		fb0, fb1, fb2, fa1, fa2 := f.b0, f.b1, f.b2, f.a1, f.a2
+		fz1, fz2 := f.z1, f.z2
+		gb0, gb1, gb2, ga1, ga2 := g.b0, g.b1, g.b2, g.a1, g.a2
+		gz1, gz2 := g.z1, g.z2
 		for i, v := range x {
-			x[i] = float32(g.step64(f.step64(float64(v))))
+			in := float64(v)
+			y1 := fb0*in + fz1
+			fz1 = fb1*in - fa1*y1 + fz2
+			fz2 = fb2*in - fa2*y1
+			y2 := gb0*y1 + gz1
+			gz1 = gb1*y1 - ga1*y2 + gz2
+			gz2 = gb2*y1 - ga2*y2
+			x[i] = float32(y2)
 		}
+		f.z1, f.z2 = fz1, fz2
+		g.z1, g.z2 = gz1, gz2
 	default:
 		for i, v := range x {
 			y := float64(v)
@@ -597,8 +676,16 @@ func (c *Chain) trimOut(x []float32) {
 	// scale, and a lookahead limiter's overshoot would then pass it. Full scale is the ceiling: past
 	// it the sample is the speaker's to clip (clamp16), and this keeps it from having to.
 	if c.trim != 1 {
+		// max(-1, min(1, v)) to the bit, NaN and signed zeros included, written as comparisons:
+		// float min and max are calls on 32-bit ARM.
 		for i, v := range x {
-			x[i] = max(-1, min(1, v*c.trim))
+			v *= c.trim
+			if v > 1 {
+				v = 1
+			} else if v < -1 {
+				v = -1
+			}
+			x[i] = v
 		}
 	}
 }
@@ -607,6 +694,12 @@ func (c *Chain) trimOut(x []float32) {
 // though it were the first. A chain that stopped being used has a history of whatever was playing
 // then, and starting from silence is better than smearing that across what is playing now.
 func (c *Chain) Reset() {
+	c.resetFront()
+	c.comp.reset()
+}
+
+// resetFront drops the history of what front runs.
+func (c *Chain) resetFront() {
 	c.tone.reset()
 	if c.fir != nil {
 		c.fir.reset()
@@ -617,5 +710,4 @@ func (c *Chain) Reset() {
 	for _, f := range c.peq {
 		f.z1, f.z2 = 0, 0
 	}
-	c.comp.reset()
 }

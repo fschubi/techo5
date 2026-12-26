@@ -1,6 +1,7 @@
 package speaker
 
 import (
+	"errors"
 	"testing"
 	"time"
 )
@@ -129,6 +130,47 @@ func TestPlayerWanted(t *testing.T) {
 	if p.wanted() {
 		t.Error("audio going to a sink wants the codec's amplifier")
 	}
+	// The ultrasound tone goes to the codec whatever else goes to the sink: it keeps the amplifier
+	// awake, or the microphones hear nothing of it (techo5-dot#129).
+	p.pending, p.bed, p.under, p.bell = nil, nil, nil, nil
+	p.ringing.Store(false)
+	p.Attach(nil)
+	p.SetUltrasound(34000)
+	if !p.wanted() {
+		t.Error("the ultrasound tone does not want the speaker")
+	}
+	p.sink.Store(nil)
+	if !p.wanted() {
+		t.Error("the ultrasound tone does not want the speaker with no sink")
+	}
+	p.SetUltrasound(0)
+	if p.wanted() {
+		t.Error("the speaker is still wanted after the tone stopped")
+	}
+}
+
+// The ultrasound tone wakes a sleeping amplifier as a sound does, and keeps it from going to sleep
+// while it plays: the Echo Dot 4th gen's probe went out into an amplifier in Deep Sleep
+// (techo5-dot#129).
+func TestTheUltrasoundToneKeepsTheAmplifierAwake(t *testing.T) {
+	p := &Player{}
+	wait := ampIdleAfter()
+	t0 := time.Unix(0, 0)
+	p.idle.step(t0, p.wanted(), wait)
+	if act, _ := p.idle.step(t0.Add(wait), p.wanted(), wait); act != ampSleep {
+		t.Fatalf("an idle player did not sleep: %v", act)
+	}
+	p.idle.settled(ampAsleep)
+	p.SetUltrasound(34000)
+	if act, _ := p.idle.step(t0.Add(2*wait), p.wanted(), wait); act != ampWake {
+		t.Fatalf("the tone did not wake the amplifier: %v", act)
+	}
+	p.idle.settled(ampAwake)
+	for i := range 3 {
+		if act, _ := p.idle.step(t0.Add(time.Duration(3+i)*wait), p.wanted(), wait); act != ampNone {
+			t.Fatalf("the amplifier went to sleep under the tone: %v", act)
+		}
+	}
 }
 
 type silentSource struct{}
@@ -210,6 +252,33 @@ func TestAmpSleepOvertaken(t *testing.T) {
 	}
 }
 
+// A sleep that waited for pathMu while something else moved the amplifier on leaves the state to it:
+// marked awake over an amplifier that is off, the next sound would play silently. That is a resting
+// gate's ampRest (6.18 checkers) or a failed wake (any gate), and a wake still on its way.
+func TestAmpSleepLeavesALaterState(t *testing.T) {
+	writesWork(t, true)
+	rest := *testGate
+	rest.rest = true
+	p := &Player{gate: &rest, out: OutputSpeaker}
+	p.idle.state = ampSleeping
+	if !p.ampRest() {
+		t.Fatal("nothing wants the speaker, and the gate did not rest")
+	}
+	p.ampSleep() // the one that was waiting
+	if !p.idle.is(ampAsleep) {
+		t.Error("after a rest, the waiting sleep counts the amplifier awake")
+	}
+
+	for _, s := range []ampState{ampAsleep, ampWaking} {
+		p = &Player{gate: testGate, out: OutputSpeaker}
+		p.idle.state = s
+		p.ampSleep()
+		if p.idle.state != s {
+			t.Errorf("a late sleep changed state %d to %d", s, p.idle.state)
+		}
+	}
+}
+
 // A wake whose writes fail leaves the amplifier asleep, so the next period tries again with the audio
 // held, until wakeTries have failed; then the audio is let out anyway.
 func TestAmpWakeFails(t *testing.T) {
@@ -246,5 +315,47 @@ func TestAmpGateMuteOnly(t *testing.T) {
 	}
 	if on, unmute := radarTestGate.wake(false); len(on) != 0 || len(unmute) != 0 {
 		t.Errorf("wake on the jack: on %+v, unmute %+v", on, unmute)
+	}
+}
+
+// ownState is an amplifier's own state as a gate has it (ampGate.state): what it was asked, and the
+// error it answers with.
+type ownState struct {
+	asked []bool
+	fail  error
+}
+
+func (o *ownState) set(play bool) error {
+	o.asked = append(o.asked, play)
+	return o.fail
+}
+
+// A gate that is the amplifier's own state (the Echo Dot 4th gen's, amp_brownie.go) is asked to sleep
+// and to play in place of the mixer's writes, and one that fails is handled as a write that failed:
+// asleep after a sleep, tried again after a wake.
+func TestAmpGateState(t *testing.T) {
+	writesWork(t, true)
+	own := &ownState{}
+	p := &Player{gate: &ampGate{state: own}, out: OutputSpeaker}
+	p.idle.state = ampSleeping
+	p.ampSleep()
+	p.idle.state = ampWaking
+	p.ampWake()
+	if len(own.asked) != 2 || own.asked[0] || !own.asked[1] {
+		t.Fatalf("asked %v, want sleep then play", own.asked)
+	}
+	if p.idle.state != ampAwake {
+		t.Error("the amplifier did not count as awake after its wake")
+	}
+	own.fail = errors.New("no bus")
+	p.idle.state = ampSleeping
+	p.ampSleep()
+	if p.idle.state != ampAsleep {
+		t.Error("a sleep that failed counts as awake")
+	}
+	p.idle.state = ampWaking
+	p.ampWake()
+	if p.idle.state != ampAsleep {
+		t.Error("a wake that failed counts as awake")
 	}
 }

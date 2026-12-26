@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"sync"
@@ -16,6 +17,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/llm"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/mcp"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/nowtext"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/realtime"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 )
@@ -37,11 +39,24 @@ import (
 //
 // Every session is held to a turn's length (realtimeTurn) and the day's minutes (config.Realtime), which
 // the provider bills by.
+//
+// A Home Assistant tool is waited for haToolWait at most (#1084). One still running then - a script that
+// waits on a car or a lock, say, which can take a minute - is answered for now as still running, so the
+// model can say so rather than wait in silence or give up on it, and the call goes on in the background
+// up to haCallCap: Home Assistant stops a script whose caller hangs up (its web server cancels the
+// request, and with it the blocking script call), so the call is held open, whatever becomes of the
+// session, for the script to finish. How it finished is logged, and told to the model with the next thing
+// said in the same session (a follow-up), if there is one; a session that has ended is not reopened for it.
+//
+// An add-on's command (assistant1, #1191) is waited for the same way, addonLate more in the background.
 
 // ToolGate is one turn's lockout, as feature/assistant makes it (SetRealtime).
 type ToolGate interface {
 	Tools() []llm.Tool
 	Run(call llm.ToolCall) string
+	// Addon is a call to an add-on's command: ok is whether it is one, and run, nil when it is refused in
+	// the words given, runs it until ctx ends.
+	Addon(call llm.ToolCall) (run func(ctx context.Context) (out string, failed bool), refused string, ok bool)
 	Allow(readOnly bool) (ok bool, refused string)
 	Saw(outside bool)
 	EndRound()
@@ -49,12 +64,15 @@ type ToolGate interface {
 
 var (
 	newGate      func() ToolGate
-	instructions = func() string { return "You are a voice assistant on a smart speaker. Answer briefly." }
+	instructions = func(now time.Time) string {
+		return "You are a voice assistant on a smart speaker. Answer briefly. " + nowtext.Said(now)
+	}
 )
 
 // SetRealtime is feature/assistant handing realtime voice its lockout and its instructions, as SetThink
-// hands the direct pipeline its thinking: it imports this package, so this one cannot import it.
-func SetRealtime(gate func() ToolGate, instr func() string) {
+// hands the direct pipeline its thinking: it imports this package, so this one cannot import it. The
+// instructions are made for the time given, the session's opening (#1089).
+func SetRealtime(gate func() ToolGate, instr func(now time.Time) string) {
 	newGate, instructions = gate, instr
 }
 
@@ -64,14 +82,19 @@ const (
 	// realtimePreroll is the most speech kept while the session opens: what is said meanwhile is sent once
 	// it is open.
 	realtimePreroll = 16000 * 15
-	// mcpWithin is how long Home Assistant has to answer a tool call.
+	// mcpWithin is how long Home Assistant has to list its tools, or to open the session a call is made in.
 	mcpWithin = 15 * time.Second
+	// maxLate is the most outcomes of calls that finished after their answer kept for one session.
+	maxLate = 8
 
 	// What a Home Assistant tool may bring to the provider: its description, its parameters (as JSON),
 	// and what a call answers; past these a description and an answer are cut, a tool is left out.
 	maxToolDescription = 1 << 10
 	maxToolSchema      = 4 << 10
 	maxToolResult      = 32 << 10
+
+	// addonLate is how long an add-on's command is waited for in the background, once haToolWait has passed.
+	addonLate = 60 * time.Second
 
 	// Home Assistant's tool list is kept, so a turn does not wait on it: asked again in the background
 	// once it is haStale, and waited for only on the first turn, haFirst at most.
@@ -80,6 +103,38 @@ const (
 
 // haFirst is how long the first turn waits for Home Assistant's tools; a variable for the tests.
 var haFirst = 3 * time.Second
+
+var (
+	// haToolWait is how long the model's turn waits for a Home Assistant tool, or an add-on's command,
+	// before it is answered that the call is still running (#1084): long enough for any call that does something at once, short of
+	// a silence that sounds like a hang.
+	haToolWait = 10 * time.Second
+	// haCallCap is how long a Home Assistant tool call is held open, in the background once haToolWait has
+	// passed. Home Assistant's MCP server ends any request at 60 seconds (TIMEOUT in
+	// homeassistant/components/mcp_server/http.py), stopping the script with it; this is past that, so it
+	// is Home Assistant's own limit that ends a call, and its answer that is logged.
+	haCallCap = 90 * time.Second
+)
+
+// stillRunning is a Home Assistant tool's answer when it has not finished within haToolWait.
+const stillRunning = "still running: Home Assistant has not finished this yet. Some actions take a minute " +
+	"or more, and it carries on in the background. Tell the user it is under way and has not finished yet; " +
+	"do not say that it worked or that it failed. If it finishes while you are still talking with the " +
+	"user, you will be told how it went."
+
+// addonRunning is the same for an add-on's command.
+const addonRunning = "still running: the add-on has not finished this yet, and it carries on in the " +
+	"background. Tell the user it is under way and has not finished yet; do not say that it worked or that " +
+	"it failed. If it finishes while you are still talking with the user, you will be told how it went."
+
+// slowTool is a kind of tool that can outlast haToolWait: what the log and the model's late note call it,
+// and what it is answered with while it runs.
+type slowTool struct{ what, running string }
+
+var (
+	haTool    = slowTool{"Home Assistant tool", stillRunning}
+	addonTool = slowTool{"add-on command", addonRunning}
+)
 
 // readOnlyTools are Home Assistant's tools known to only look things up.
 var readOnlyTools = map[string]bool{"GetLiveContext": true, "GetDateTime": true}
@@ -128,8 +183,15 @@ type rtTurn struct {
 	tools  map[string]mcp.Tool
 	token  string // Home Assistant's, for its tools' calls
 	cap    *time.Timer
+	ends   time.Time // when cap ends it
 	saying strings.Builder
 	spoke  bool // audio of the answer has gone to the reply
+	// late is how calls answered as still running finished, under the backend's mu: told to the model
+	// with the next end of speech in this session (End).
+	late []string
+	// day is the local date the model was last told (nowtext.Day), under the backend's mu: a follow-up
+	// in the same session after midnight tells it the new one (End, #1089).
+	day string
 }
 
 type rtSession interface {
@@ -137,6 +199,7 @@ type rtSession interface {
 	Audio([]int16) error
 	EndOfSpeech() error
 	ToolResult(callID, name, output string) error
+	Note(text string) error
 	Continue() error
 	Events() <-chan realtime.Event
 	Close() error
@@ -226,6 +289,16 @@ func (r *rtBackend) resume(gen int) error {
 	return r.startFrom(gen)
 }
 
+// remaining is how long the open session may still run, zero with none.
+func (r *rtBackend) remaining() time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.turn == nil {
+		return 0
+	}
+	return max(r.turn.ends.Sub(r.now()), 0)
+}
+
 // open dials turn gen's session, gathering its tools first, and holds it to the turn's time.
 func (r *rtBackend) open(gen int) {
 	rc := config.Get().Realtime
@@ -261,9 +334,10 @@ func (r *rtBackend) open(gen int) {
 			Parameters: ht.InputSchema})
 	}
 
+	told := r.now()
 	sess, err := r.dial(ctx, realtime.Config{
 		Provider: rc.Provider, Key: rc.Key, Endpoint: rc.Endpoint, Model: rc.Model, Voice: rc.Voice,
-		Instructions: instructions(), Functions: fns,
+		Instructions: instructions(told), Functions: fns,
 	})
 	r.mu.Lock()
 	if r.gen != gen {
@@ -279,8 +353,9 @@ func (r *rtBackend) open(gen int) {
 		r.post(event{kind: evError, code: "realtime-failed", msg: err.Error()})
 		return
 	}
-	t.sess, t.at = sess, r.now()
+	t.sess, t.at, t.day = sess, r.now(), nowtext.Day(told)
 	limit := min(realtimeTurn, time.Duration(rc.SecondsLeft(t.at))*time.Second)
+	t.ends = t.at.Add(limit)
 	t.cap = time.AfterFunc(limit, func() {
 		r.mu.Lock()
 		stale := r.gen != gen
@@ -308,6 +383,8 @@ func (r *rtBackend) open(gen int) {
 	}
 	t.send.Unlock()
 	slog.Info("realtime: session open", "provider", rc.Provider, "functions", len(fns))
+	// The local date and time the model was told, to tell its answers from the device's clock (#1089).
+	slog.Info("realtime: told the model the local time", "now", nowtext.Stamp(told))
 	safe.Go("realtime events", func() { r.pump(t) })
 }
 
@@ -347,8 +424,48 @@ func (r *rtBackend) End() error {
 	if t == nil {
 		return nil
 	}
+	r.mu.Lock()
+	late := t.late
+	t.late = nil
+	// A session kept for a follow-up can outlast local midnight (a turn's session runs up to
+	// realtimeTurn): the new date goes in with this end of speech, before the answer (#1089).
+	prevDay, dateNote := t.day, ""
+	if now := r.now(); nowtext.Day(now) != t.day {
+		t.day = nowtext.Day(now)
+		dateNote = nowtext.Changed(now)
+		late = append(late, dateNote)
+		slog.Info("realtime: the date changed in the session, told the model", "now", nowtext.Stamp(now))
+	}
+	r.mu.Unlock()
 	t.send.Lock()
 	defer t.send.Unlock()
+	// How a call that was still running finished, and a new date, go in before the turn's end, so the
+	// answer has them.
+	// A note the provider had no open turn for (Gemini outside an activity) was not sent: it is kept, and
+	// the day is not counted as told, so the next end of speech tries again.
+	var held []string
+	for _, n := range late {
+		if err := t.sess.Note(n); err != nil {
+			if errors.Is(err, realtime.ErrNoteHeld) {
+				held = append(held, n)
+				continue
+			}
+			slog.Warn("realtime: a note could not be told to the model", "err", err)
+		}
+	}
+	if len(held) > 0 {
+		r.mu.Lock()
+		for _, n := range held {
+			if dateNote != "" && n == dateNote {
+				t.day = prevDay
+				continue
+			}
+			if len(t.late) < maxLate {
+				t.late = append(t.late, n)
+			}
+		}
+		r.mu.Unlock()
+	}
 	return t.sess.EndOfSpeech()
 }
 
@@ -550,8 +667,8 @@ func (r *rtBackend) refreshHA(token string, ask bool) <-chan struct{} {
 	return done
 }
 
-// call runs a function the model called, under the turn's lockout: the device's own through the gate,
-// Home Assistant's through its MCP server once the gate allows it.
+// call runs a function the model called, under the turn's lockout: the device's own and the add-ons'
+// commands through the gate, Home Assistant's through its MCP server once the gate allows it.
 func (r *rtBackend) call(t *rtTurn, name, args string) string {
 	if t.gate == nil {
 		return "error: no tools are available"
@@ -562,8 +679,27 @@ func (r *rtBackend) call(t *rtTurn, name, args string) string {
 	if !fromHA {
 		var tc llm.ToolCall
 		tc.Function.Name, tc.Function.Arguments = name, args
+		if run, refused, ok := t.gate.Addon(tc); ok {
+			if run == nil {
+				return refused
+			}
+			done := make(chan toolAnswer, 1)
+			safe.Go("realtime add-on command", func() {
+				from := r.now()
+				ctx, cancel := context.WithTimeout(context.Background(), haToolWait+addonLate)
+				defer cancel()
+				out, failed := run(withLonger(ctx, func(l Longer) {
+					// Not from an answer that came too late to be said with this turn's.
+					if r.now().Sub(from) < haToolWait {
+						r.postFor(t, event{kind: evLonger, longer: &l})
+					}
+				}))
+				done <- toolAnswer{out: out, failed: failed, took: r.now().Sub(from)}
+			})
+			return r.await(t, addonTool, name, args, done)
+		}
 		out := t.gate.Run(tc)
-		slog.Info("realtime: tool", "name", name, "args", args, "result", out)
+		slog.Info("realtime: tool", "name", name, "args", activity.Said(args), "result", activity.Said(out))
 		return out
 	}
 	readOnly := ht.ReadOnly() || readOnlyTools[name]
@@ -577,27 +713,98 @@ func (r *rtBackend) call(t *rtTurn, name, args string) string {
 			return "error: the arguments were not JSON"
 		}
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), mcpWithin)
-	defer cancel()
 	c := r.mcpFor(t.token)
 	if c == nil {
 		return "error: Home Assistant is not reachable"
 	}
-	if err := c.Start(ctx); err != nil {
-		return "error: " + err.Error()
+	// The lockout counts what it may bring in now, whether it answers in time or is still running: that
+	// answer can come into this turn later (End).
+	t.gate.Saw(bringsOutsideWords(name))
+	done := make(chan toolAnswer, 1)
+	safe.Go("realtime home assistant call", func() { done <- callHA(c, name, a, r.now) })
+	return r.await(t, haTool, name, args, done)
+}
+
+// await is a slow tool's answer, or that it is still running once haToolWait has passed: it is then waited
+// for in the background.
+func (r *rtBackend) await(t *rtTurn, k slowTool, name, args string, done <-chan toolAnswer) string {
+	wait := time.NewTimer(haToolWait)
+	defer wait.Stop()
+	select {
+	case ans := <-done:
+		ans.log("realtime: "+k.what, name, args)
+		return ans.result()
+	case <-wait.C:
+	}
+	slog.Info("realtime: "+k.what+" still running; answered for now, waiting on in the background",
+		"name", name, "args", activity.Said(args), "waited", haToolWait)
+	safe.Go("realtime late tool", func() { r.late(t, k, name, args, <-done) })
+	return k.running
+}
+
+// toolAnswer is what a slow tool's call came to.
+type toolAnswer struct {
+	out    string
+	failed bool
+	err    error
+	took   time.Duration
+}
+
+// callHA calls a Home Assistant tool, holding the call open up to haCallCap: the session it is made in is
+// opened within mcpWithin, as a listing is.
+func callHA(c mcpClient, name string, a map[string]any, now func() time.Time) toolAnswer {
+	from := now()
+	ctx, cancel := context.WithTimeout(context.Background(), haCallCap)
+	defer cancel()
+	opening, opened := context.WithTimeout(ctx, mcpWithin)
+	err := c.Start(opening)
+	opened()
+	if err != nil {
+		return toolAnswer{failed: true, err: err, took: now().Sub(from)}
 	}
 	out, failed, err := c.Call(ctx, name, a)
-	t.gate.Saw(bringsOutsideWords(name))
-	// The answer can be the whole house, named: its length is logged, not the answer.
-	slog.Info("realtime: Home Assistant tool", "name", name, "args", args, "result_bytes", len(out), "failed", failed)
-	if err != nil {
-		return "error: " + err.Error()
+	return toolAnswer{out: out, failed: failed || err != nil, err: err, took: now().Sub(from)}
+}
+
+// result is the answer as the model is given it.
+func (h toolAnswer) result() string {
+	if h.err != nil {
+		return "error: " + h.err.Error()
 	}
-	out = clipText(out, maxToolResult)
-	if failed {
+	out := clipText(h.out, maxToolResult)
+	if h.failed {
 		return "error: " + out
 	}
 	return out
+}
+
+// log logs a call: the answer can be the whole house, named, or an add-on's words, so its length is logged,
+// not the answer.
+func (h toolAnswer) log(msg, name, args string) {
+	attrs := []any{"name", name, "args", activity.Said(args), "result_bytes", len(h.out), "failed", h.failed,
+		"took", h.took.Round(time.Millisecond)}
+	if h.err != nil {
+		attrs = append(attrs, "err", h.err)
+	}
+	slog.Info(msg, attrs...)
+}
+
+// late is a call answered as still running that has now finished: logged, and kept for the model's next
+// turn in the same session (End), if the session is still open.
+func (r *rtBackend) late(t *rtTurn, k slowTool, name, args string, h toolAnswer) {
+	h.log("realtime: "+k.what+" finished after it was answered as still running", name, args)
+	note := "(Not said by the user: the " + k.what + " " + name + ", which was still running when it " +
+		"was answered, has now finished. Its result: " + h.result() + ")"
+	r.mu.Lock()
+	open := r.turn == t && r.gen == t.gen
+	if open && len(t.late) < maxLate {
+		t.late = append(t.late, note)
+	}
+	r.mu.Unlock()
+	if !open {
+		slog.Info("realtime: the session ended before the "+k.what+" finished; its result is only logged",
+			"name", name)
+	}
 }
 
 // bringsOutsideWords is whether a Home Assistant tool can bring outside words into a turn: any that is not

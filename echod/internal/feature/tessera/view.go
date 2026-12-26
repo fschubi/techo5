@@ -3,13 +3,18 @@ package tessera
 import (
 	"encoding/json"
 	"fmt"
+	"image/color"
 	"math"
+	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/mdi"
 )
 
@@ -46,6 +51,10 @@ type Placed struct {
 	Icon         string // an mdi name
 	Value        string // what it is doing, in words: "On · 60%", "21.5 °C"
 	On, Gone     bool
+	// Color is a light's own color while it is on, from its rgb_color, and Kelvin its white's color
+	// temperature when it sends no rgb_color; zero for neither. The screen draws a lit tile in it.
+	Color  color.RGBA
+	Kelvin float64
 	// Reading is a tile whose value is the point of it, a sensor's: drawn large.
 	Reading bool
 	// Background is the swatch the layout gave the tile (red, orange, yellow, green, mint, blue, purple,
@@ -61,6 +70,9 @@ type Placed struct {
 	Confirm bool
 	// Days is the forecast a weather tile has room for, from today.
 	Days []Day
+	// Graph is the recent history of a sensor tile the layout sets to display graph, oldest first and
+	// NaN where there was none yet: drawn as a line where the tile has room for one.
+	Graph []float64
 	// Controls are the rows of controls the add-on says the card draws, in order: setpoint and mode
 	// for a thermostat, volume and playback for a player, buttons and position for a cover, brightness
 	// for a light, speed for a fan. Only those drawn here are kept.
@@ -73,6 +85,10 @@ type Placed struct {
 	// between one snapshot and the next, zero for the screen's own pace.
 	Picture, Whole, Bare bool
 	Refresh              time.Duration
+	// Cover names the cover of what a player plays or has stopped on, as it is now: the mark the add-on
+	// sends with the picture, which changes when the picture does. Empty for no cover. The screen
+	// fetches the picture itself, through Home Assistant's proxy for the player.
+	Cover string
 	// Plugin and PluginTile are a plugin tile's plugin and tile ("world_clock", "clocks"), and
 	// PluginOptions its options and PluginData what the add-on fetched for it (a sensor's state, name and
 	// attributes, for a tile that belongs to one); such a tile has no entity behind it.
@@ -109,6 +125,9 @@ type BarItem struct {
 type grid struct{ width, height, columns, rows int }
 
 func (g grid) String() string {
+	if dpi := screenDPI(); dpi > 0 {
+		return fmt.Sprintf("%dx%d %dx%d %ddpi standard", g.width, g.height, g.columns, g.rows, dpi)
+	}
 	return fmt.Sprintf("%dx%d %dx%d standard", g.width, g.height, g.columns, g.rows)
 }
 
@@ -128,6 +147,10 @@ type options struct {
 	Fit     string `json:"fit"`
 	Overlay string `json:"overlay"`
 	Refresh int    `json:"refresh"`
+	// Sub is the tile's second line as the editor set it: auto (the line worked out here), none (an
+	// empty line), text:<words>, or attr:<name>, a value of the entity the add-on sends finished, in the
+	// state's extras as s (#1048).
+	Sub string `json:"sub"`
 	// Plugin is a plugin tile's own options, with the defaults of its manifest.
 	Plugin json.RawMessage `json:"plugin"`
 }
@@ -192,6 +215,7 @@ func view(l *Layout, g grid, now time.Time, held map[int]pending) View {
 		v.Pages = append(v.Pages, PageView{Title: p.Title, Excluded: p.Excluded, Bar: barItems(p.Items)})
 	}
 	cells := cols * rows
+	lang := screenLang()
 	for i, t := range l.Tiles {
 		if t.Slot == nil || t.In != nil || t.Bar != 0 || *t.Slot < 0 {
 			continue
@@ -210,7 +234,7 @@ func view(l *Layout, g grid, now time.Time, held map[int]pending) View {
 		if holding {
 			t = p.over(t)
 		}
-		pl := describe(t, o)
+		pl := describe(t, o, lang)
 		if plugin, tile, ok := pluginTile(t.Entity); ok {
 			pl.Plugin, pl.PluginTile, pl.Taps, pl.Value, pl.On, pl.Gone = plugin, tile, false, "", false, false
 			_ = json.Unmarshal(o.Plugin, &pl.PluginOptions)
@@ -221,9 +245,9 @@ func view(l *Layout, g grid, now time.Time, held map[int]pending) View {
 			pl.Refresh = time.Duration(max(o.Refresh, 0)) * time.Second
 		}
 		if holding && p.confirm && pl.Taps {
-			pl.Confirm, pl.Value = true, "Tap again to unlock"
+			pl.Confirm, pl.Value = true, locale.Text(lang, "tessera_tap_again_to_unlock")
 			if domain(t.Entity) == "cover" {
-				pl.Value = "Tap again to open"
+				pl.Value = locale.Text(lang, "tessera_tap_again_to_open")
 			}
 		}
 		pl.I, pl.Col, pl.Row, pl.Cols, pl.Rows = i, col, row, w, h
@@ -299,6 +323,25 @@ func iconName(raw json.RawMessage) (string, bool) {
 	return "", false
 }
 
+// chosenSub is the second line the editor chose for a tile, and whether it chose one: none is an empty
+// line on purpose, text:<words> those words, attr:<name> the line the add-on worked out and sent in the
+// extras (x.s). Auto, or nothing, leaves the line worked out here, and so does a value that is a moment in
+// time, which comes as seconds (x.sm). A reading's value is the reading itself, so the caller
+// leaves a reading's tile as it is.
+func chosenSub(choice string, x map[string]any) (string, bool) {
+	switch {
+	case choice == "none":
+		return "", true
+	case strings.HasPrefix(choice, "text:"):
+		return strings.TrimPrefix(choice, "text:"), true
+	case strings.HasPrefix(choice, "attr:"):
+		if _, at := num(x, "sm"); !at {
+			return str(x, "s"), true
+		}
+	}
+	return "", false
+}
+
 // attrs is a tile's attributes, decoded.
 func attrs(raw json.RawMessage) map[string]any {
 	m := map[string]any{}
@@ -309,6 +352,30 @@ func attrs(raw json.RawMessage) map[string]any {
 func num(a map[string]any, key string) (float64, bool) {
 	v, ok := a[key].(float64)
 	return v, ok && !math.IsNaN(v)
+}
+
+// lightColor is a light's color as Home Assistant gives it, rgb_color, which it works out for a white
+// too; else, for a light that sends only its white, color_temp_kelvin.
+func lightColor(a map[string]any) (color.RGBA, float64) {
+	if rgb, ok := a["rgb_color"].([]any); ok && len(rgb) == 3 {
+		var c [3]uint8
+		whole := true
+		for i, v := range rgb {
+			f, ok := v.(float64)
+			if !ok || math.IsNaN(f) {
+				whole = false
+				break
+			}
+			c[i] = uint8(math.Round(max(0, min(255, f))))
+		}
+		if whole {
+			return color.RGBA{c[0], c[1], c[2], 255}, 0
+		}
+	}
+	if k, ok := num(a, "color_temp_kelvin"); ok && k > 0 {
+		return color.RGBA{}, k
+	}
+	return color.RGBA{}, 0
 }
 
 func str(a map[string]any, key string) string {
@@ -342,8 +409,9 @@ func PageOf(entity string) (int, bool) {
 	return n - 1, true
 }
 
-// describe is a tile in words and an icon, and what a finger can do to it.
-func describe(t Tile, o options) Placed {
+// describe is a tile in words, in the screen's language lang, and an icon, and what a finger can do to
+// it.
+func describe(t Tile, o options, lang string) Placed {
 	a := attrs(t.A)
 	if domain(t.Entity) == "media_player" && str(a, "media_artist") == "" {
 		// The artist comes with the extras, as the media card's does.
@@ -363,8 +431,16 @@ func describe(t Tile, o options) Placed {
 	p.State = state
 	p.Gone = state == "unavailable"
 	p.On = lit(d, state)
-	p.Value = words(d, state, a)
+	if d == "light" && p.On {
+		p.Color, p.Kelvin = lightColor(a)
+	}
+	p.Value = words(lang, d, state, a)
 	p.Reading = d == "sensor" || d == "input_number" || d == "number" || d == "weather"
+	// A tile whose entity is unavailable says so, whatever line was chosen: words of the owner's own
+	// ("Front door locked") would say something Home Assistant no longer knows.
+	if line, ok := chosenSub(o.Sub, attrs(t.X)); ok && !p.Reading && !p.Gone {
+		p.Value = line
+	}
 	_, p.Taps = tapService(t.Entity, state)
 	if _, ok := PageOf(t.Entity); ok {
 		p.Taps = true // Tessera's "go to page" tile
@@ -380,7 +456,9 @@ func describe(t Tile, o options) Placed {
 		// Its card, where the screen has one; nothing where it has none.
 		p.Taps = hasSheet(d) && !p.Gone
 		p.Detail = p.Taps
-	case (o.Tap == "" || o.Tap == "auto") && d == "climate" && !p.Gone:
+	case (o.Tap == "" || o.Tap == "auto") && (d == "climate" || d == "alarm_control_panel" || d == "vacuum") && !p.Gone:
+		// A thermostat's controls, an alarm panel's buttons and keypad, a vacuum's start and dock keys:
+		// the card is what a tap is for.
 		p.Taps, p.Detail = true, true
 	case d == "lock" && state == "locked" && o.Guard == lockOnly:
 		p.Taps = false
@@ -390,6 +468,14 @@ func describe(t Tile, o options) Placed {
 	}
 	if d == "weather" {
 		p.Days = days(t.X)
+	}
+	if d == "sensor" && o.Display == "graph" {
+		p.Graph = graph(t.History)
+	}
+	if d == "media_player" && !p.Gone && state != "off" && state != "standby" {
+		// As Home Assistant's own media card has it: the picture of what it plays, has paused or has
+		// stopped on (Music Assistant and Sonos players go idle on a pause).
+		p.Cover = coverMark(a, attrs(t.X))
 	}
 	if !p.Gone {
 		p.Controls = controlRows(d, o.Controls)
@@ -428,22 +514,37 @@ func lit(domain, state string) bool {
 	return false
 }
 
-// words is what a tile says it is doing.
-func words(domain, state string, a map[string]any) string {
+// screenLanguage is the screen's Language setting, which a tile's words are in: empty is English.
+var screenLanguage atomic.Pointer[string]
+
+func init() {
+	config.OnScreenLanguage(func(lang string) { screenLanguage.Store(&lang) })
+}
+
+func screenLang() string {
+	if p := screenLanguage.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// words is what a tile says it is doing, in lang (locale.Text, which falls back to English).
+func words(lang, domain, state string, a map[string]any) string {
+	say := func(key string) string { return locale.Text(lang, key) }
 	// What a scene, a script or a button says is what a tap does: its state is when it last ran.
 	if state != "unavailable" {
 		switch {
 		case domain == "script" && state == "on":
-			return "Running"
+			return say("tessera_running")
 		case domain == "scene" || domain == "script":
-			return "Tap to run"
+			return say("tessera_tap_to_run")
 		case domain == "button" || domain == "input_button":
-			return "Tap to press"
+			return say("tessera_tap_to_press")
 		}
 	}
 	switch state {
 	case "unavailable":
-		return "Unavailable"
+		return say("tessera_unavailable")
 	case "unknown", "":
 		return "—"
 	}
@@ -452,20 +553,29 @@ func words(domain, state string, a map[string]any) string {
 		return withUnit(state, str(a, "unit_of_measurement"))
 	case "light":
 		if b, ok := num(a, "brightness"); ok && state == "on" {
-			return fmt.Sprintf("On · %d%%", int(b/255*100+0.5))
+			return fmt.Sprintf("%s · %d%%", say("tessera_on"), int(b/255*100+0.5))
 		}
 	case "cover":
 		if p, ok := num(a, "current_position"); ok && state == "open" {
-			return fmt.Sprintf("Open · %d%%", int(p+0.5))
+			return fmt.Sprintf("%s · %d%%", say("tessera_open"), int(p+0.5))
 		}
 	case "fan":
 		if p, ok := num(a, "percentage"); ok && state == "on" {
-			return fmt.Sprintf("On · %d%%", int(p+0.5))
+			return fmt.Sprintf("%s · %d%%", say("tessera_on"), int(p+0.5))
 		}
 	case "binary_sensor":
-		return binaryWords(str(a, "device_class"), state == "on")
+		return say(binaryKey(str(a, "device_class"), state == "on"))
+	case "select", "input_select", "input_text", "text":
+		// An option or a line of text the owner wrote: made readable (underscores to spaces, its first
+		// letter capitalized, "eco_plus" to "Eco plus") but never translated, nor taken for a word of a
+		// state that happens to be spelled the same ("dry", "away").
+		return human(state)
 	case "climate":
-		w := human(state)
+		// The mode in the thermostat sheet's own words, as its button says it.
+		w, ok := locale.Climate(lang, state)
+		if !ok {
+			w = human(state)
+		}
 		if t, ok := num(a, "temperature"); ok && state != "off" {
 			w += " · " + trimNumber(t) + "°"
 		}
@@ -482,19 +592,25 @@ func words(domain, state string, a map[string]any) string {
 		}
 	case "weather":
 		if t, ok := num(a, "temperature"); ok {
-			return trimNumber(t) + str(a, "temperature_unit") + " · " + weatherWords(state)
+			return trimNumber(t) + str(a, "temperature_unit") + " · " + locale.Sky(state, lang)
 		}
-		return weatherWords(state)
-	case "person", "device_tracker":
-		if state == "not_home" {
-			return "Away"
-		}
+		return locale.Sky(state, lang)
+	}
+	return stateWords(lang, domain, state)
+}
+
+// stateWords is a domain's state in lang's words (locale.State, which the drawn dashboard's tiles say
+// too), or, for one the catalog has no word for (a state of an integration's own), Home Assistant's
+// own word as it is written.
+func stateWords(lang, domain, state string) string {
+	if w, ok := locale.State(lang, domain, state); ok {
+		return w
 	}
 	return human(state)
 }
 
-// binaryWords is an on or off sensor in the words its class has for them.
-func binaryWords(class string, on bool) string {
+// binaryKey is the catalog key of an on or off sensor's state in the words its class has for them.
+func binaryKey(class string, on bool) string {
 	pick := func(yes, no string) string {
 		if on {
 			return yes
@@ -503,40 +619,23 @@ func binaryWords(class string, on bool) string {
 	}
 	switch class {
 	case "door", "window", "garage_door", "opening":
-		return pick("Open", "Closed")
+		return pick("tessera_open", "tessera_closed")
 	case "motion", "occupancy", "presence", "sound", "vibration":
-		return pick("Detected", "Clear")
+		return pick("tessera_detected", "tessera_clear")
 	case "moisture":
-		return pick("Wet", "Dry")
+		return pick("tessera_wet", "tessera_dry")
 	case "lock":
-		return pick("Unlocked", "Locked")
+		return pick("tessera_unlocked", "tessera_locked")
 	case "battery":
-		return pick("Low", "Normal")
+		return pick("tessera_low", "tessera_normal")
 	case "connectivity":
-		return pick("Connected", "Disconnected")
+		return pick("tessera_connected", "tessera_disconnected")
 	case "problem":
-		return pick("Problem", "OK")
+		return pick("tessera_problem", "tessera_ok")
 	case "smoke", "gas", "carbon_monoxide", "safety":
-		return pick("Detected", "Clear")
+		return pick("tessera_detected", "tessera_clear")
 	}
-	return pick("On", "Off")
-}
-
-// weatherWords is a weather condition in words.
-func weatherWords(state string) string {
-	switch state {
-	case "partlycloudy":
-		return "Partly cloudy"
-	case "clear-night":
-		return "Clear"
-	case "lightning-rainy":
-		return "Storms"
-	case "snowy-rainy":
-		return "Sleet"
-	case "windy-variant":
-		return "Windy"
-	}
-	return human(state)
+	return pick("tessera_on", "tessera_off")
 }
 
 // human is a state as words: "not_home" as "Not home". The first letter is a whole one, however many
@@ -688,9 +787,34 @@ func controlRows(domain, key string) []string {
 }
 
 // hasSheet is whether the screen has a card for an entity of this domain, the sheet a long press opens:
-// a light's colors, a thermostat's controls, a player's music.
+// a light's colors, a thermostat's controls, a player's music, a vacuum's keys.
 func hasSheet(domain string) bool {
-	return domain == "light" || domain == "climate" || domain == "media_player"
+	return domain == "light" || domain == "climate" || domain == "media_player" || domain == "alarm_control_panel" ||
+		domain == "vacuum"
+}
+
+// coverMark is what names a player's cover as it is now: the mark in the extras, which the add-on makes
+// from the picture's address and changes with the picture, or where there is none the address in the
+// attributes without its access token, which Home Assistant changes every few minutes while the
+// picture stays. Empty without a picture.
+func coverMark(a, x map[string]any) string {
+	if m := str(x, "pic"); m != "" {
+		return m
+	}
+	for _, key := range []string{"entity_picture_local", "entity_picture"} {
+		pic := str(a, key)
+		if pic == "" {
+			continue
+		}
+		if u, err := url.Parse(pic); err == nil {
+			q := u.Query()
+			q.Del("token")
+			u.RawQuery = q.Encode()
+			return u.String()
+		}
+		return pic
+	}
+	return ""
 }
 
 // dayWire is a day of a weather tile's forecast as the extras carry it: its short name, its condition,
@@ -700,6 +824,29 @@ type dayWire struct {
 	C string   `json:"c"`
 	H *float64 `json:"h"`
 	L *float64 `json:"l"`
+}
+
+// graph is a history's values, NaN for those that are null or not a number; none unless at least two
+// are numbers, the fewest a line is drawn between.
+func graph(raw json.RawMessage) []float64 {
+	var h struct {
+		Values []any `json:"values"`
+	}
+	if json.Unmarshal(raw, &h) != nil {
+		return nil
+	}
+	out, numbers := make([]float64, len(h.Values)), 0
+	for i, v := range h.Values {
+		out[i] = math.NaN()
+		if f, ok := v.(float64); ok && !math.IsInf(f, 0) {
+			out[i] = f
+			numbers++
+		}
+	}
+	if numbers < 2 {
+		return nil
+	}
+	return out
 }
 
 // days is the forecast in a weather tile's extras, as many days as came.

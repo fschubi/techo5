@@ -1,11 +1,13 @@
 package setup
 
 import (
+	"context"
 	"fmt"
 	"html"
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -14,7 +16,31 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
 )
+
+func init() {
+	saves["photosource"] = savePhotoSource
+	saves["photosource-pick"] = savePhotoSourcePick
+	saves["photosource-add"] = savePhotoSourceAdd
+	saves["photosource-remove"] = savePhotoSourceRemove
+	saves["photosource-unhide"] = savePhotoSourceUnhide
+	saves["photosource-unhide-all"] = savePhotoSourceUnhideAll
+}
+
+// browsePhotoFolder lists a media folder for the setup page's Photo source picker; a test replaces it.
+var browsePhotoFolder = func(ctx context.Context, id string) (hass.Media, error) {
+	return home.Get().BrowseFolder(ctx, id)
+}
+
+type photoFolderList struct {
+	folders []string
+	err     error
+}
+
+// photoFolders caches the current slideshow source's top-level subfolders so drawing the Screen tab
+// does not stall when Home Assistant is slow or unreachable.
+var photoFolders = lookup[photoFolderList]{ask: 10 * time.Second}
 
 // The screen's own settings that a device far from its owner still needs set from a phone: how the
 // clock looks, the font of the screen's words, what a tap on it does, the slideshow, and weather art in place of its photos. On the
@@ -45,6 +71,15 @@ type ScreenChoices struct {
 	// come and go with it (display/addon_skin.go).
 	SkinList func() []string
 
+	// WeatherPages are the choices for Weather page (standin1, display/addon_standin.go): "TECHO5"
+	// first, then each installed add-on that stands in for the forecast page, by name, with the one in
+	// force and how to choose one (which saves it and tells Home Assistant). The row is shown only
+	// while there is an add-on to choose; by name, as add-ons can come and go between the page being
+	// drawn and saved.
+	WeatherPages      func() []string
+	WeatherPageNow    func() string
+	ChooseWeatherPage func(string)
+
 	// Fonts are the fonts the screen's words can be drawn in, with the one in force and how to choose
 	// one (which tells Home Assistant too). Evaluated on each render and save so newly uploaded fonts of
 	// the owner's own appear right away (#839).
@@ -70,6 +105,12 @@ type ScreenChoices struct {
 
 	// Swipe sets Swipe between clock styles, telling Home Assistant.
 	Swipe func(bool)
+	// SwipeFaces lists the built-in clock styles and installed add-on home faces in their default
+	// order; nil leaves the swipe rotation and auto-cycle controls off the page.
+	SwipeFaces func() []SwipeFace
+	// SwipeRotationChanged tells the display to reset its auto-cycle state after swipe rotation or
+	// auto-cycle settings are saved.
+	SwipeRotationChanged func()
 	// VolumeSwipe sets Swipe for volume, telling Home Assistant (#243).
 	VolumeSwipe func(bool)
 
@@ -99,6 +140,13 @@ type ScreenChoices struct {
 	// Themes is the screen's themes and light and dark mode, where it has them (the Show); nil leaves
 	// the Themes section off the page (theme.go).
 	Themes *ThemeChoices
+}
+
+// SwipeFace is one clock style or add-on home face offered in the swipe rotation list: Key is what
+// config.Screen keeps (config.ClassicSwipeKey for Classic, the style's value for other built-ins, or
+// "addon:<id>" for an add-on home face), and Label is what the page shows.
+type SwipeFace struct {
+	Key, Label string
 }
 
 // CalendarChoice is one of the calendar's look switches (display/calendar_look.go): its name and what it
@@ -141,6 +189,14 @@ var slideshowModes = []struct{ label, value string }{
 	{"web_screen_screensaver_after_a_while", config.SlideshowScreensaver},
 }
 
+// weatherArtModes are the weather art choices, by the keys of the page's words for them, with what
+// the config keeps.
+var weatherArtModes = []struct{ label, value string }{
+	{"web_off", ""},
+	{"option_instead_of_photos", config.SlideshowArtInstead},
+	{"option_between_photos", config.SlideshowArtBetween},
+}
+
 // saverClockAts are where the screensaver's clock can sit, by the keys of the page's words for them,
 // with what the config keeps.
 var saverClockAts = []struct{ label, value string }{
@@ -175,7 +231,7 @@ func screenSection(w http.ResponseWriter, token string) {
 			curName = styles[cur]
 		}
 	}
-	sectionOpen(w, "screen", tr("web_screen_title"), screenSummaryName(curName, home.Get().SlideshowMode(), home.Get().SlideshowArt())...)
+	sectionOpen(w, "screen", tr("web_screen_title"), screenSummaryName(curName, home.Get().SlideshowMode(), home.Get().SlideshowArtMode())...)
 	fmt.Fprint(w, `<form method="post" action="/setup/save">`)
 	hidden(w, token, "screen")
 	fmt.Fprintf(w, `<label for="clockstyle">%s</label><select id="clockstyle" name="clockstyle">`, tr("web_screen_clock_style"))
@@ -218,6 +274,15 @@ func screenSection(w http.ResponseWriter, token string) {
 		fmt.Fprintf(w, `</select><input type="hidden" name="was_skin" value="%s">
 	 <p class="note">%s</p>`, html.EscapeString(now), tr("web_screen_skin_note"))
 	}
+	if pages := s.weatherPages(); len(pages) > 1 {
+		fmt.Fprintf(w, `<label for="weatherpage">%s</label><select id="weatherpage" name="weatherpage">`, tr("web_screen_weather_page"))
+		now := s.WeatherPageNow()
+		for _, l := range pages {
+			fmt.Fprintf(w, `<option value="%s"%s>%s</option>`, html.EscapeString(l), selected(l == now), html.EscapeString(l))
+		}
+		fmt.Fprintf(w, `</select><input type="hidden" name="was_weatherpage" value="%s">
+	 <p class="note">%s</p>`, html.EscapeString(now), tr("web_screen_weather_page_note"))
+	}
 	places := strings.Join(config.Get().Screen.WorldClocks, ", ")
 	fmt.Fprintf(w, `<div class="worldonly"><label for="world">%s</label>
 	 <input id="world" name="world" value="%s" placeholder="America/New_York, Europe/London, Asia/Tokyo">
@@ -233,6 +298,48 @@ func screenSection(w http.ResponseWriter, token string) {
 	if len(s.Taps) > 0 {
 		// Only where there is a Tap on the clock to set (the Show and the Spot).
 		fmt.Fprintf(w, `<p class="note">%s</p>`, tr("web_screen_swipe_off_tap_nothing"))
+	}
+	if s.SwipeFaces != nil {
+		if faces := s.SwipeFaces(); len(faces) > 0 {
+			sc := config.Get().Screen
+			ordered, enabled := orderedSwipeFaces(faces, sc.SwipeOrder, sc.SwipeExclude)
+			// A visually hidden default submit button ahead of the Up/Down submit buttons keeps
+			// Enter inside a text field saving the form instead of nudging the first row.
+			fmt.Fprintf(w, `<button type="submit" class="vh" tabindex="-1" aria-hidden="true"></button>
+	 <input type="hidden" name="has_swipe_faces" value="1">
+	 <label>%s</label>
+	 <ul class="swipe-list">`, tr("web_screen_swipe_faces"))
+			for i, f := range ordered {
+				upDis, downDis := "", ""
+				if i == 0 {
+					upDis = " disabled"
+				}
+				if i == len(ordered)-1 {
+					downDis = " disabled"
+				}
+				k := html.EscapeString(f.Key)
+				lbl := html.EscapeString(f.Label)
+				fmt.Fprintf(w, `<li class="swipe-row"><input type="hidden" name="swipe_order" value="%s"><label><input type="checkbox" name="swipe_face" value="%s" style="width:auto"%s> %s</label><span class="swipe-move"><button type="submit" name="swipe_move" value="up:%s" class="quiet swipe-up" aria-label="%s"%s>%s</button><button type="submit" name="swipe_move" value="down:%s" class="quiet swipe-down" aria-label="%s"%s>%s</button></span></li>`,
+					k, k, checked(enabled[f.Key]), lbl,
+					k, html.EscapeString(trf("web_screen_move_up_s", f.Label)), upDis, tr("web_screen_move_up"),
+					k, html.EscapeString(trf("web_screen_move_down_s", f.Label)), downDis, tr("web_screen_move_down"))
+			}
+			fmt.Fprintf(w, `</ul>
+	 <p class="note">%s</p>`, tr("web_screen_swipe_faces_note"))
+			cycleSec := sc.StyleCycleSeconds
+			cycleOn := sc.StyleCycleOn
+			// No dwell ever set: the field offers the suggested one; a dwell once set shows even
+			// while auto-cycle is off, so the owner sees the pace it will resume at (#1156).
+			if !config.ValidStyleCycleSeconds(cycleSec) || cycleSec == 0 {
+				cycleSec = config.DefaultStyleCycleSeconds
+			}
+			fmt.Fprintf(w, `<p><label><input type="checkbox" name="stylecycle" value="yes" style="width:auto"%s> %s</label></p>
+	 <div class="cycleonly"><label for="stylecyclesec">%s</label>
+	 <input id="stylecyclesec" name="stylecyclesec" type="number" min="%d" max="%d" step="1" value="%d">
+	 <p class="note">%s</p></div>`,
+				checked(cycleOn), tr("web_screen_auto_cycle"), tr("web_screen_auto_cycle_seconds"),
+				config.MinStyleCycleSeconds, config.MaxStyleCycleSeconds, cycleSec, tr("web_screen_auto_cycle_note"))
+		}
 	}
 	volume := ""
 	if !config.Get().Screen.NoVolumeSwipe {
@@ -279,13 +386,13 @@ func screenSection(w http.ResponseWriter, token string) {
 	for _, m := range slideshowModes {
 		fmt.Fprintf(w, `<option value="%s"%s>%s</option>`, m.value, selected(m.value == mode), tr(m.label))
 	}
-	art := ""
-	if home.Get().SlideshowArt() {
-		art = " checked"
+	fmt.Fprintf(w, `</select><label for="art">%s</label><select id="art" name="art">`, tr("web_screen_weather_art"))
+	artMode := home.Get().SlideshowArtMode()
+	for _, a := range weatherArtModes {
+		fmt.Fprintf(w, `<option value="%s"%s>%s</option>`, a.value, selected(a.value == artMode), tr(a.label))
 	}
 	fmt.Fprintf(w, `</select>
-	 <p><label><input type="checkbox" name="art" value="yes" style="width:auto"%s> %s</label></p>
-	 <p class="note">%s</p>`, art, tr("web_screen_weather_art"), tr("web_screen_weather_art_note"))
+	 <p class="note">%s</p>`, tr("web_screen_weather_art_note"))
 	// The screensaver's clock and its weather are only there in screensaver mode: the page leaves them
 	// out for the other two (.saveronly, tabs.go).
 	fmt.Fprintf(w, `<div class="saveronly"><label for="saverclock">%s</label><select id="saverclock" name="saverclock">`, tr("web_screen_saver_clock"))
@@ -312,7 +419,348 @@ func screenSection(w http.ResponseWriter, token string) {
 		checked(home.Get().SlideshowCountdown()), tr("web_screen_saver_countdown"), tr("web_screen_saver_swipe_note"))
 	alsoOnRow(w, token, "screen")
 	fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form>`, tr("web_save"))
+	if hasScreen {
+		photoSourcePart(w, token)
+	}
 	sectionClose(w)
+}
+
+// photoSourcePart is the Photo source area of the Screen card (Show and Spot only): the current
+// source(s) and scan summary, a folder picker driven by ?folder=, the include-subfolders, memories
+// and exclude controls, and the list of hidden photos and folders. Everything works without script.
+func photoSourcePart(w http.ResponseWriter, token string) {
+	source, _, subfolders := home.Get().SlideshowSettings()
+	extras := home.Get().SlideshowSources()
+	excludes := home.Get().SlideshowExclude()
+	memories := home.Get().SlideshowMemories()
+	hiddenItems := home.Get().SlideshowHidden()
+	scan := home.Get().SlideshowScan()
+	var browseID string
+	var finding bool
+	if sw, ok := w.(*sectionWriter); ok {
+		browseID, finding = sw.photoBrowse, sw.finding
+	}
+
+	fmt.Fprintf(w, `<h4>%s</h4>`, html.EscapeString(tr("web_photosource_title")))
+	fmt.Fprintf(w, `<p>%s: <strong>%s</strong></p>`,
+		html.EscapeString(tr("web_photosource_current")), html.EscapeString(photoSourceLabel(source)))
+	if len(extras) > 0 {
+		fmt.Fprintf(w, `<p class="note" style="margin-bottom:.3rem">%s</p><ul class="folders">`,
+			html.EscapeString(tr("web_photosource_sources")))
+		if source != "" {
+			fmt.Fprintf(w, `<li><strong>%s</strong> <span class="chip">%s</span></li>`,
+				html.EscapeString(photoSourceLabel(source)), html.EscapeString(tr("web_photosource_primary")))
+		}
+		for _, extra := range extras {
+			fmt.Fprintf(w, `<li style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap"><span>%s</span>`,
+				html.EscapeString(photoSourceLabel(extra)))
+			fmt.Fprint(w, `<form method="post" action="/setup/save" style="margin:0">`)
+			hidden(w, token, "photosource-remove")
+			fmt.Fprintf(w, `<input type="hidden" name="source" value="%s"><button type="submit" class="quiet">%s</button></form></li>`,
+				html.EscapeString(extra), html.EscapeString(tr("web_remove")))
+		}
+		fmt.Fprint(w, `</ul>`)
+	}
+	if line := photoScanLine(scan); line != "" {
+		fmt.Fprintf(w, `<p class="note">%s</p>`, html.EscapeString(line))
+	}
+
+	if browseID == "" {
+		start := home.MediaRoot
+		if source != "" && source != home.LocalPhotos {
+			start = source
+		}
+		fmt.Fprintf(w, `<p><a href="%s">%s</a></p>`,
+			html.EscapeString(photoBrowseURL(start)), html.EscapeString(tr("web_photosource_browse")))
+	} else if !finding {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		m, err := browsePhotoFolder(ctx, browseID)
+		cancel()
+		title := photoSourceLabel(browseID)
+		if err == nil && m.Title != "" && browseID != home.MediaRoot {
+			title = m.Title
+		}
+		fmt.Fprintf(w, `<div class="picker"><p><strong>%s</strong></p>`, html.EscapeString(title))
+		fmt.Fprint(w, `<div class="btns">`)
+		if err == nil {
+			fmt.Fprint(w, `<form method="post" action="/setup/save">`)
+			hidden(w, token, "photosource-pick")
+			fmt.Fprintf(w, `<input type="hidden" name="source" value="%s"><button type="submit">%s</button></form>`,
+				html.EscapeString(browseID), html.EscapeString(tr("web_photosource_use_folder")))
+			if source != "" && browseID != source && !slices.Contains(extras, browseID) {
+				fmt.Fprint(w, `<form method="post" action="/setup/save">`)
+				hidden(w, token, "photosource-add")
+				fmt.Fprintf(w, `<input type="hidden" name="source" value="%s"><button type="submit" class="quiet">%s</button></form>`,
+					html.EscapeString(browseID), html.EscapeString(tr("web_photosource_add_folder")))
+			}
+		}
+		if up := photoParentID(browseID); up != "" {
+			fmt.Fprintf(w, `<a href="%s">%s</a>`,
+				html.EscapeString(photoBrowseURL(up)), html.EscapeString(tr("web_photosource_up")))
+		}
+		fmt.Fprintf(w, `<a href="%s">%s</a></div>`,
+			html.EscapeString(photoBrowseURL("")), html.EscapeString(tr("web_photosource_close")))
+		if err != nil {
+			fmt.Fprintf(w, `<p class="note bad">%s</p>`,
+				html.EscapeString(trf("web_photosource_open_failed_s", err.Error())))
+		} else {
+			var kids []hass.Media
+			for _, ch := range m.Children {
+				if ch.CanExpand && !hass.SystemFolder(ch) {
+					kids = append(kids, ch)
+				}
+			}
+			if len(kids) == 0 {
+				fmt.Fprintf(w, `<p class="note">%s</p>`, html.EscapeString(tr("web_photosource_no_subfolders")))
+			} else {
+				fmt.Fprint(w, `<ul class="folders">`)
+				for _, ch := range kids {
+					name := strings.Trim(ch.Title, "/")
+					if name == "" || name == "." {
+						name = home.MediaFolderSegment(ch.ID)
+					}
+					if name == "" {
+						name = ch.ID
+					}
+					fmt.Fprintf(w, `<li><a href="%s">%s</a></li>`,
+						html.EscapeString(photoBrowseURL(ch.ID)), html.EscapeString(name))
+				}
+				fmt.Fprint(w, `</ul>`)
+			}
+		}
+		fmt.Fprint(w, `</div>`)
+	}
+
+	var topFolders []string
+	if source != "" && source != home.LocalPhotos && !home.IsImmich(source) {
+		if res, ok := photoFolders.get(waitFor(context.Background(), w), lookupKey(source), func(ctx context.Context) photoFolderList {
+			m, err := browsePhotoFolder(ctx, source)
+			if err != nil {
+				return photoFolderList{err: err}
+			}
+			var names []string
+			for _, ch := range m.Children {
+				if !ch.CanExpand || hass.SystemFolder(ch) {
+					continue
+				}
+				name := strings.Trim(ch.Title, "/")
+				if name == "" || name == "." {
+					name = home.MediaFolderSegment(ch.ID)
+				}
+				if name != "" {
+					names = append(names, name)
+				}
+			}
+			return photoFolderList{folders: names}
+		}); ok && res.err == nil {
+			topFolders = res.folders
+		}
+	}
+
+	// Exact top-level folder excludes are represented by their checkboxes below so unticking a folder
+	// actually removes it; nested paths, wildcards and any unlisted folders stay in the textarea.
+	shownLower := make(map[string]bool, len(topFolders))
+	for _, name := range topFolders {
+		shownLower[strings.ToLower(name)] = true
+	}
+	excludedLower := make(map[string]bool, len(excludes))
+	var textLines []string
+	for _, pat := range excludes {
+		low := strings.ToLower(pat)
+		excludedLower[low] = true
+		if !shownLower[low] {
+			textLines = append(textLines, pat)
+		}
+	}
+
+	fmt.Fprint(w, `<form method="post" action="/setup/save">`)
+	hidden(w, token, "photosource")
+	fmt.Fprintf(w, `<p><label><input type="checkbox" name="subfolders" value="yes" style="width:auto"%s> %s</label></p>`,
+		checked(subfolders), html.EscapeString(tr("web_photosource_subfolders")))
+	fmt.Fprintf(w, `<p><label><input type="checkbox" name="memories" value="yes" style="width:auto"%s> %s</label></p>`,
+		checked(memories), html.EscapeString(tr("web_photosource_memories")))
+	fmt.Fprintf(w, `<label for="photoexclude">%s</label><textarea id="photoexclude" name="exclude" rows="4">%s</textarea>
+	 <p class="note">%s</p>`,
+		html.EscapeString(tr("web_photosource_exclude")),
+		html.EscapeString(strings.Join(textLines, "\n")),
+		html.EscapeString(tr("web_photosource_exclude_note")))
+	if len(topFolders) > 0 {
+		fmt.Fprintf(w, `<label>%s</label><div class="checks">`, html.EscapeString(tr("web_photosource_exclude_folders")))
+		for _, name := range topFolders {
+			fmt.Fprintf(w, `<label><input type="checkbox" name="exclude_folder" value="%s" style="width:auto"%s> %s</label>`,
+				html.EscapeString(name), checked(excludedLower[strings.ToLower(name)]), html.EscapeString(name))
+		}
+		fmt.Fprint(w, `</div>`)
+	}
+	fmt.Fprintf(w, `<p><button type="submit">%s</button></p></form>`, tr("web_save"))
+
+	if len(hiddenItems) > 0 {
+		fmt.Fprintf(w, `<h4>%s</h4><ul class="folders">`, html.EscapeString(tr("web_photosource_hidden")))
+		for _, id := range hiddenItems {
+			name, folder := home.HiddenItemDisplay(id)
+			fmt.Fprintf(w, `<li style="display:flex;align-items:center;gap:.6rem;flex-wrap:wrap"><span><strong>%s</strong>`,
+				html.EscapeString(name))
+			if folder != "" {
+				fmt.Fprintf(w, ` <span class="note">%s</span>`, html.EscapeString(trf("web_photosource_in_s", folder)))
+			}
+			fmt.Fprint(w, `</span><form method="post" action="/setup/save" style="margin:0">`)
+			hidden(w, token, "photosource-unhide")
+			fmt.Fprintf(w, `<input type="hidden" name="id" value="%s"><button type="submit" class="quiet">%s</button></form></li>`,
+				html.EscapeString(id), html.EscapeString(tr("web_photosource_unhide")))
+		}
+		fmt.Fprint(w, `</ul><form method="post" action="/setup/save" style="margin-top:.6rem">`)
+		hidden(w, token, "photosource-unhide-all")
+		fmt.Fprintf(w, `<button type="submit" class="quiet">%s</button></form>`,
+			html.EscapeString(tr("web_photosource_unhide_all")))
+	}
+}
+
+func photoSourceLabel(id string) string {
+	if id == "" {
+		return tr("web_photosource_none")
+	}
+	if id == home.LocalPhotos {
+		return tr("web_photosource_on_device")
+	}
+	if home.IsImmich(id) {
+		return home.ImmichSourceName(id)
+	}
+	if name := home.MediaFolderSegment(id); name != "" {
+		return name
+	}
+	return tr("web_photosource_all")
+}
+
+func photoScanLine(s home.SlideshowScan) string {
+	if s.At.IsZero() {
+		return ""
+	}
+	photos := trf("web_photosource_s_photos", home.FormatInt(s.Photos))
+	if s.Photos == 1 {
+		photos = tr("web_photosource_one_photo")
+	}
+	folders := trf("web_photosource_s_folders", home.FormatInt(s.Folders))
+	if s.Folders == 1 {
+		folders = tr("web_photosource_one_folder")
+	}
+	when := s.At.Format("15:04")
+	if s.LeftOut > 0 {
+		left := trf("web_photosource_s_left_out", home.FormatInt(s.LeftOut))
+		if s.LeftOut == 1 {
+			left = tr("web_photosource_one_left_out")
+		}
+		return trf("web_photosource_scan_left_s_s_s_s", photos, folders, left, when)
+	}
+	return trf("web_photosource_scan_s_s_s", photos, folders, when)
+}
+
+func photoBrowseURL(id string) string {
+	q := url.Values{"tab": {"screen"}, "open": {"screen"}}
+	if id != "" {
+		q.Set("folder", id)
+	}
+	return "/setup?" + q.Encode() + "#sec-screen"
+}
+
+// photoParentID is the folder above id for the picker's Up link, or empty at the top.
+func photoParentID(id string) string {
+	if id == "" || id == home.MediaRoot {
+		return ""
+	}
+	if id == home.ImmichAll {
+		return home.MediaRoot
+	}
+	if strings.HasPrefix(id, home.ImmichAlbumPrefix) {
+		return home.ImmichAll
+	}
+	rest, ok := strings.CutPrefix(id, "media-source://")
+	if !ok {
+		return home.MediaRoot
+	}
+	rest = strings.TrimRight(rest, "/")
+	for strings.HasSuffix(rest, "/.") {
+		rest = strings.TrimRight(strings.TrimSuffix(rest, "/."), "/")
+	}
+	i := strings.LastIndex(rest, "/")
+	if i < 0 {
+		return home.MediaRoot
+	}
+	parent := "media-source://" + rest[:i]
+	if parent == home.MediaRoot {
+		return home.MediaRoot
+	}
+	// A media_dirs root under media_source has one segment after media_source/ and uses "/." in
+	// Home Assistant's browse IDs.
+	if sub, ok := strings.CutPrefix(parent, home.MediaRoot+"/"); ok && !strings.Contains(sub, "/") {
+		return parent + "/."
+	}
+	return parent
+}
+
+func savePhotoSource(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	subfolders := r.PostFormValue("subfolders") == "yes"
+	memories := r.PostFormValue("memories") == "yes"
+	excludes := home.ParseSlideshowExcludeLines(r.PostFormValue("exclude"))
+	excludes = append(excludes, r.PostForm["exclude_folder"]...)
+	excludes = home.CleanSlideshowExcludes(excludes)
+	home.Get().SetSlideshowSubfolders(subfolders)
+	home.Get().SetSlideshowMemories(memories)
+	home.Get().SetSlideshowExclude(excludes)
+	slog.Info("setup page: slideshow photo source saved", "subfolders", subfolders, "memories", memories, "excludes", len(excludes))
+	return ""
+}
+
+func savePhotoSourcePick(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	source := strings.TrimSpace(r.PostFormValue("source"))
+	home.Get().SetSlideshowSource(source)
+	photoFolders.forget()
+	slog.Info("setup page: slideshow photo source chosen", "source", source)
+	return ""
+}
+
+func savePhotoSourceAdd(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	source := strings.TrimSpace(r.PostFormValue("source"))
+	home.Get().AddSlideshowSource(source)
+	slog.Info("setup page: slideshow photo source added", "source", source)
+	return ""
+}
+
+func savePhotoSourceRemove(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	source := strings.TrimSpace(r.PostFormValue("source"))
+	home.Get().RemoveSlideshowSource(source)
+	slog.Info("setup page: slideshow photo source removed", "source", source)
+	return ""
+}
+
+func savePhotoSourceUnhide(r *http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	id := strings.TrimSpace(r.PostFormValue("id"))
+	home.Get().UnhideSlideshowItem(id)
+	slog.Info("setup page: slideshow item unhidden", "id", id)
+	return ""
+}
+
+func savePhotoSourceUnhideAll(*http.Request) string {
+	if !hasScreen {
+		return tr("web_screen_no_screen")
+	}
+	home.Get().UnhideAllSlideshow()
+	slog.Info("setup page: all slideshow items unhidden")
+	return ""
 }
 
 // sunSensors are the sunrise and sunset entities, under the clock style: the Sun style's arc follows
@@ -328,18 +776,22 @@ func sunSensors(w http.ResponseWriter) {
 }
 
 // screenSummaryName is the line on the shut card: the clock style, and what the slideshow does.
-func screenSummaryName(style, slideshow string, art bool) []string {
+func screenSummaryName(style, slideshow, artMode string) []string {
 	var out []string
 	if style != "" {
 		out = append(out, trf("web_screen_s_clock", style))
 	}
 	switch {
-	case slideshow == config.SlideshowBackground && art:
+	case slideshow == config.SlideshowBackground && artMode == config.SlideshowArtInstead:
 		out = append(out, tr("web_screen_art_behind_clock"))
+	case slideshow == config.SlideshowBackground && artMode == config.SlideshowArtBetween:
+		out = append(out, tr("web_screen_photos_and_art_behind_clock"))
 	case slideshow == config.SlideshowBackground:
 		out = append(out, tr("web_screen_photos_behind_clock"))
-	case slideshow == config.SlideshowScreensaver && art:
+	case slideshow == config.SlideshowScreensaver && artMode == config.SlideshowArtInstead:
 		out = append(out, tr("web_screen_art_as_screensaver"))
+	case slideshow == config.SlideshowScreensaver && artMode == config.SlideshowArtBetween:
+		out = append(out, tr("web_screen_photos_and_art_as_screensaver"))
 	case slideshow == config.SlideshowScreensaver:
 		out = append(out, tr("web_screen_photos_as_screensaver"))
 	default:
@@ -382,6 +834,21 @@ func saveScreen(r *http.Request) string {
 	if !known {
 		return tr("web_screen_not_a_slideshow")
 	}
+	artVals, sentArt := r.PostForm["art"]
+	if sentArt && len(artVals) > 0 && artVals[0] == "yes" {
+		// A page loaded before the choice had three ways sends the old switch's "yes", which meant
+		// weather art instead of photos: kept as that, not refused with the rest of the screen.
+		artVals = []string{config.SlideshowArtInstead}
+	}
+	if sentArt {
+		known = false
+		for _, a := range weatherArtModes {
+			known = known || a.value == artVals[0]
+		}
+		if !known {
+			return tr("web_screen_not_a_weather_art")
+		}
+	}
 	// Only when the page sent it: a form from before it had the row leaves the screensaver as it is.
 	saverClock, sentClock := r.PostForm["saverclock"]
 	if sentClock {
@@ -419,6 +886,17 @@ func saveScreen(r *http.Request) string {
 				return tr("web_screen_not_a_skin")
 			}
 			sk = v
+		}
+	}
+	wp := ""
+	if vals, sent := r.PostForm["weatherpage"]; sent && s.WeatherPageNow != nil && s.ChooseWeatherPage != nil {
+		// By name, as the skin is: the page the form offered, never one that has come to its place.
+		v := vals[0]
+		if was, ok := r.PostForm["was_weatherpage"]; !ok || v != was[0] {
+			if !slices.Contains(s.weatherPages(), v) {
+				return tr("web_screen_not_a_weather_page")
+			}
+			wp = v
 		}
 	}
 	tap := -1
@@ -466,6 +944,31 @@ func saveScreen(r *http.Request) string {
 			}
 		}
 	}
+	_, hasSwipeFaces := r.PostForm["has_swipe_faces"]
+	var swipeOrder, swipeExclude []string
+	var cycleSec int // 0 leaves the stored dwell alone
+	cycleOn := false
+	if hasSwipeFaces && s.SwipeFaces != nil {
+		// Off, the seconds are not looked at: their field is hidden, and the pace there is stays (#1156).
+		if cycleOn = r.PostFormValue("stylecycle") == "yes"; cycleOn {
+			n, err := strconv.Atoi(strings.TrimSpace(r.PostFormValue("stylecyclesec")))
+			if err != nil || n == 0 || !config.ValidStyleCycleSeconds(n) {
+				return tr("web_screen_not_a_cycle_interval")
+			}
+			cycleSec = n
+		}
+		faces := s.SwipeFaces()
+		swipeOrder, swipeExclude = normalizeSwipeRotation(
+			faces,
+			r.PostForm["swipe_order"],
+			r.PostForm["swipe_face"],
+			r.PostFormValue("swipe_move"),
+		)
+		// Refuse an empty rotation so saving cannot silently leave swipe and auto-cycle dead.
+		if len(faces) > 0 && len(swipeExclude) >= len(faces) {
+			return tr("web_screen_swipe_faces_empty")
+		}
+	}
 	if byName {
 		if styleName != "" && styleName != s.StyleNow() {
 			s.ChooseStyle(styleName)
@@ -479,6 +982,9 @@ func saveScreen(r *http.Request) string {
 	if sk != "" && sk != s.SkinNow() {
 		s.ChooseSkin(sk)
 	}
+	if wp != "" && wp != s.WeatherPageNow() {
+		s.ChooseWeatherPage(wp)
+	}
 	if tap >= 0 && tap != s.TapNow() {
 		s.ChooseTap(tap)
 	}
@@ -487,6 +993,25 @@ func saveScreen(r *http.Request) string {
 			s.Swipe(on)
 		} else if err := config.Set().Screen().NoStyleSwipe(!on); err != nil {
 			return tr("web_screen_swipe_not_saved")
+		}
+	}
+	if hasSwipeFaces && s.SwipeFaces != nil {
+		cur := config.Get().Screen
+		changed := false
+		if !slices.Equal(swipeOrder, cur.SwipeOrder) || !slices.Equal(swipeExclude, cur.SwipeExclude) {
+			if err := config.Set().Screen().SwipeFaces(swipeOrder, swipeExclude); err != nil {
+				return tr("web_screen_swipe_faces_not_saved")
+			}
+			changed = true
+		}
+		if cycleOn != cur.StyleCycleOn || (cycleSec != 0 && cycleSec != cur.StyleCycleSeconds) {
+			if err := config.Set().Screen().StyleCycle(cycleOn, cycleSec); err != nil {
+				return tr("web_screen_auto_cycle_not_saved")
+			}
+			changed = true
+		}
+		if changed && s.SwipeRotationChanged != nil {
+			s.SwipeRotationChanged()
 		}
 	}
 	if on := r.PostFormValue("volumeswipe") == "yes"; on == config.Get().Screen.NoVolumeSwipe {
@@ -526,10 +1051,11 @@ func saveScreen(r *http.Request) string {
 	}
 	h := home.Get()
 	h.ChooseSlideshowMode(mode)
-	// The mode first, then the art: ticking weather art with the slideshow off turns it on behind the
-	// clock (SetSlideshowArt), and choosing Off with the art already ticked turns the slideshow off.
-	if on := r.PostFormValue("art") == "yes"; on != h.SlideshowArt() {
-		h.SetSlideshowArt(on)
+	// The mode first, then the art: choosing a weather art mode with the slideshow off turns it on
+	// behind the clock (ChooseSlideshowArt), and choosing Off with the art already set turns the
+	// slideshow off.
+	if sentArt && artVals[0] != h.SlideshowArtMode() {
+		h.ChooseSlideshowArt(artVals[0])
 	}
 	if sentClock {
 		h.ChooseSlideshowOverlay(saverClock[0])
@@ -539,7 +1065,7 @@ func saveScreen(r *http.Request) string {
 		h.SetSlideshowWeather(r.PostFormValue("saverweather") == "yes")
 		h.SetSlideshowCountdown(r.PostFormValue("savercountdown") == "yes")
 	}
-	slog.Info("setup page: screen set", "clock style", strings.ToLower(styleLog), "slideshow", mode, "art", h.SlideshowArt())
+	slog.Info("setup page: screen set", "clock style", strings.ToLower(styleLog), "slideshow", mode, "art", h.SlideshowArtMode())
 	return ""
 }
 
@@ -572,10 +1098,106 @@ func (s *ScreenChoices) styleNames() []string {
 	return s.Styles
 }
 
+// weatherPages is Weather page's choices now, or none where the screen does not offer it.
+func (s *ScreenChoices) weatherPages() []string {
+	if s.WeatherPages == nil || s.WeatherPageNow == nil || s.ChooseWeatherPage == nil {
+		return nil
+	}
+	return s.WeatherPages()
+}
+
 // skinNames is the skins on offer now: SkinList's, or Skins where it is not set.
 func (s *ScreenChoices) skinNames() []string {
 	if s.SkinList != nil {
 		return s.SkinList()
 	}
 	return s.Skins
+}
+
+// orderedSwipeFaces arranges the installed faces in the saved order, skipping faces that are no
+// longer installed and appending newly installed faces at the end, alongside which keys are ticked.
+func orderedSwipeFaces(installed []SwipeFace, savedOrder, savedExclude []string) ([]SwipeFace, map[string]bool) {
+	byKey := make(map[string]SwipeFace, len(installed))
+	for _, f := range installed {
+		byKey[f.Key] = f
+	}
+	excluded := make(map[string]bool, len(savedExclude))
+	for _, k := range savedExclude {
+		excluded[k] = true
+	}
+	seen := make(map[string]bool, len(installed))
+	out := make([]SwipeFace, 0, len(installed))
+	for _, k := range savedOrder {
+		if f, ok := byKey[k]; ok && !seen[k] {
+			seen[k] = true
+			out = append(out, f)
+		}
+	}
+	for _, f := range installed {
+		if !seen[f.Key] {
+			seen[f.Key] = true
+			out = append(out, f)
+		}
+	}
+	enabled := make(map[string]bool, len(out))
+	for _, f := range out {
+		enabled[f.Key] = !excluded[f.Key]
+	}
+	return out, enabled
+}
+
+// normalizeSwipeRotation turns the submitted order, ticked keys and optional no-script move action
+// into the order and exclusion lists stored in config.Screen. A face installed between page render
+// and save is appended and kept ticked; a default order with nothing excluded returns nil, nil so
+// omitempty keeps the default config clean.
+func normalizeSwipeRotation(installed []SwipeFace, submittedOrder, submittedEnabled []string, move string) (order, exclude []string) {
+	byKey := make(map[string]bool, len(installed))
+	for _, f := range installed {
+		byKey[f.Key] = true
+	}
+	seen := make(map[string]bool, len(installed))
+	submittedSet := make(map[string]bool, len(submittedOrder))
+	order = make([]string, 0, len(installed))
+	for _, k := range submittedOrder {
+		if byKey[k] && !seen[k] {
+			seen[k] = true
+			submittedSet[k] = true
+			order = append(order, k)
+		}
+	}
+	for _, f := range installed {
+		if !seen[f.Key] {
+			seen[f.Key] = true
+			order = append(order, f.Key)
+		}
+	}
+	if k, ok := strings.CutPrefix(move, "up:"); ok {
+		if i := slices.Index(order, k); i > 0 {
+			order[i-1], order[i] = order[i], order[i-1]
+		}
+	} else if k, ok := strings.CutPrefix(move, "down:"); ok {
+		if i := slices.Index(order, k); i >= 0 && i+1 < len(order) {
+			order[i], order[i+1] = order[i+1], order[i]
+		}
+	}
+	checkedSet := make(map[string]bool, len(submittedEnabled))
+	for _, k := range submittedEnabled {
+		checkedSet[k] = true
+	}
+	for _, k := range order {
+		if submittedSet[k] && !checkedSet[k] {
+			exclude = append(exclude, k)
+		}
+	}
+	sameOrder := len(order) == len(installed)
+	for i := range order {
+		if !sameOrder || order[i] != installed[i].Key {
+			sameOrder = false
+			break
+		}
+	}
+	if sameOrder {
+		order = nil
+	}
+	return order, exclude
 }

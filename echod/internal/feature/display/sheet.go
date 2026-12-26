@@ -38,7 +38,6 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/touch"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
-	"github.com/HuskerMinion/techo5/echod/internal/lib/asp"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 	"github.com/HuskerMinion/techo5/echod/internal/update"
@@ -113,6 +112,9 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 		// the light to Assist (that one is unticked in Home Assistant, docs/setup.md).
 		rows = append(rows, settingRow{id: "roomlights", label: tr("ignore_room_lights"),
 			sub: tr("out_of_area_targets_in_home_assistant"), kind: ctlToggle, on: roomLightsIgnored()})
+		if !nightAlarmRow {
+			rows = append(rows, settingRow{id: "nightalarm", label: tr("clock_next_alarm"), kind: ctlToggle, on: !config.Get().Screen.NoNightAlarm})
+		}
 		rows = append(rows, settingRow{id: "night", label: tr("night_hours"), kind: ctlChoice, value: nightRowValue(st.night)})
 		if nightCanHappen(st.night) {
 			rows = append(rows, settingRow{id: "atnight", label: tr("at_night"), sub: atNightSubText(),
@@ -120,6 +122,8 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 			if nightClockOn() {
 				rows = append(rows, settingRow{id: "nightstyle", label: tr("night_clock"), sub: tr("how_the_night_clock_looks"),
 					kind: ctlChoice, value: nightStyleLabel()})
+				rows = append(rows, settingRow{id: "nightbright", label: tr("night_clock_digits"), sub: tr("night_clock_digits_sub"),
+					kind: ctlChoice, value: nightBrightnessLabel()})
 			}
 			if config.Get().Screen.NightLight {
 				label := tr("night_light_brightness")
@@ -132,7 +136,7 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 			if nightClockOn() {
 				rows = append(rows, settingRow{id: "nightinfo", label: tr("night_clock_next_up_and_alerts"),
 					sub: tr("dim_red_and_no_brighter"), kind: ctlToggle, on: config.Get().Screen.NightInfo})
-				if nightAlarmHere() {
+				if nightAlarmRow && nightAlarmHere() {
 					rows = append(rows, settingRow{id: "nightalarm", label: tr("night_clock_next_alarm"),
 						sub: tr("dim_red_and_no_brighter"), kind: ctlToggle, on: !config.Get().Screen.NoNightAlarm})
 				}
@@ -152,6 +156,10 @@ func categoryRows(sv sheetView) (rows []settingRow, note string) {
 			fontRow(),
 			textSizeRow(),
 			clockStyleRow(),
+			// Auto-cycle's on/off; the dwell and the faces it steps through stay on the setup
+			// page, next to the checklist that picks them (#1156).
+			settingRow{id: "stylecycle", label: tr("style_cycle_label"), sub: tr("style_cycle_sub"),
+				kind: ctlToggle, on: config.Get().Screen.StyleCycleActive()},
 			settingRow{id: "clock", label: tr("clock_format"), kind: ctlChoice, value: clockLabels[clockIndex()]},
 		)
 		rows = append(rows, clockLayoutRows()...)
@@ -383,9 +391,11 @@ func securityRows(sv sheetView) []settingRow {
 		rows = append(rows, settingRow{id: "baby", label: tr("baby_monitor"), sub: tr("room_sound_in_a_browser_with_the_link"),
 			kind: ctlToggle, on: sec.Baby})
 	}
-	return append(rows,
-		setupRow(st.demo),
-		link, certs)
+	rows = append(rows, setupRow(st.demo))
+	if tailscale.Available() {
+		rows = append(rows, setupTailnetOnlyRow())
+	}
+	return append(rows, link, certs)
 }
 
 // generalRows are the General card's: the device's name, weather, updates, what it is, and Restart.
@@ -500,10 +510,18 @@ func connectionRows(sv sheetView) []settingRow {
 	if st.wifiOK {
 		wifiRow.id, wifiRow.kind, wifiRow.button = "wifi", ctlButton, tr("ui_change")
 	}
+	v6row := st.ipv6 != ""
 	if st.address == "-" {
 		wifiRow.sub = tr("ui_no_address_yet")
+		// No IPv4 address but an IPv6 one (#1063): that is the address, in the Wi-Fi row itself.
+		if v6row {
+			wifiRow.sub, v6row = st.ipv6, false
+		}
 	}
 	rows := []settingRow{wifiRow}
+	if v6row {
+		rows = append(rows, settingRow{label: tr("ipv6_address"), sub: st.ipv6, kind: ctlValue})
+	}
 	if st.addressSet != "" {
 		rows = append(rows, settingRow{id: "address", label: tr("network_address"), sub: st.addressSet, kind: ctlButton, button: tr("ui_change")})
 	}
@@ -727,6 +745,8 @@ func pickerForRaw(id string, sv sheetView) (pickerView, bool) {
 		return pickerView{title: tr("at_night"), opts: atNightOptions, cur: atNightIndex()}, true
 	case "nightstyle":
 		return nightStylePicker()
+	case "nightbright":
+		return nightBrightnessPicker()
 	case "night":
 		p := pickerView{title: tr("night_hours"), cur: -1}
 		cur := sv.st.night
@@ -770,12 +790,19 @@ func pickerForRaw(id string, sv sheetView) (pickerView, bool) {
 	case "wakeword":
 		p := pickerView{title: tr("wake_word"), cur: -1}
 		cur := config.Get().Wake.Slot(0).ID
-		for i, m := range wake.Lib().Ours() {
-			p.opts = append(p.opts, cmpOr(m.Phrase, strings.ReplaceAll(m.ID, "_", " ")))
+		models := wake.Lib().AssistantModels()
+		ids := make([]string, len(models))
+		for i, m := range models {
+			ids[i] = m.ID
+			p.opts = append(p.opts, wakeWordLabel(m))
 			if m.ID == cur {
 				p.cur = i
 			}
 		}
+		wakeWordShown.Lock()
+		wakeWordShown.ids = ids
+		wakeWordShown.opts = slices.Clone(p.opts)
+		wakeWordShown.Unlock()
 		return p, len(p.opts) > 0
 	case "ttsvoice":
 		return voicePicker()
@@ -895,6 +922,8 @@ func pickerForRaw(id string, sv sheetView) (pickerView, bool) {
 		return p, len(p.opts) > 1
 	case "slideshow":
 		return pickerView{title: tr("slideshow"), opts: slideshowLabels(), cur: slideshowIndex()}, true
+	case "weatherart":
+		return pickerView{title: tr("ui_weather_art"), opts: weatherArtLabels(), cur: weatherArtIndex()}, true
 	case "photoevery":
 		return pickerView{title: tr("time_per_photo"), opts: everyOptions, cur: everyIndex()}, true
 	}
@@ -914,20 +943,13 @@ func (d *Display) choose(id string, i int) {
 		d.setAtNight(i)
 	case "nightstyle":
 		d.setNightStyle(i)
+	case "nightbright":
+		d.setNightBrightness(i + 1)
 	case "night":
 		if i < len(nightPresets) {
-			if err := config.Set().Screen().Night(nightPresets[i]); err != nil {
-				slog.Warn("saving the night setting failed", "err", err)
-			}
-			if err := config.Set().Screen().NightByHA(false); err != nil {
-				slog.Warn("saving the night setting failed", "err", err)
-			}
-			d.nightHoursChanged()
+			d.setNight(nightPresets[i])
 		} else if i == len(nightPresets) {
-			if err := config.Set().Screen().NightByHA(false); err != nil {
-				slog.Warn("saving the night setting failed", "err", err)
-			}
-			d.openPicker("nightfromh")
+			d.openPicker("nightfromh") // nothing is saved before the last list: Back leaves the night as it was
 		} else if i == len(nightPresets)+1 {
 			d.nightLeftToHA()
 		}
@@ -963,10 +985,7 @@ func (d *Display) choose(id string, i int) {
 			slog.Info("night hours: the start and the end are the same time; not changed")
 			return
 		}
-		if err := config.Set().Screen().Night(config.FormatWindow(from, to)); err != nil {
-			slog.Warn("saving the night setting failed", "err", err)
-		}
-		d.nightHoursChanged()
+		d.setNight(config.FormatWindow(from, to))
 	case "musicstrip":
 		d.setMusicStrip(i)
 	case "musiclayout":
@@ -1036,8 +1055,7 @@ func (d *Display) choose(id string, i int) {
 			d.openPicker("calpopcals")
 		}
 	case "wakeword":
-		if models := wake.Lib().Ours(); i < len(models) {
-			id := models[i].ID
+		if id := resolveWakeWordChoice(i, "", wake.Lib().AssistantModels()); id != "" {
 			safe.Go("wake word from the screen", func() { voice.Get().ChooseWakeWord(id) })
 		}
 	case "ttsvoice":
@@ -1103,6 +1121,11 @@ func (d *Display) choose(id string, i int) {
 	case "slideshow":
 		if i < len(slideshowModes) {
 			home.Get().ChooseSlideshowMode(slideshowModes[i])
+		}
+	case "weatherart":
+		if i >= 0 && i < len(weatherArtModes) {
+			home.Get().ChooseSlideshowArt(weatherArtModes[i])
+			d.wake()
 		}
 	case "photoevery":
 		if i < len(everyDurations) {
@@ -1213,6 +1236,12 @@ func (d *Display) tapOption(id, what string, opt int, drawn string) {
 			d.setClockStyleDrawn(drawn)
 			return
 		}
+		if id == "wakeword" {
+			if chosen := resolveWakeWordChoice(opt, drawn, wake.Lib().AssistantModels()); chosen != "" {
+				safe.Go("wake word from the screen", func() { voice.Get().ChooseWakeWord(chosen) })
+			}
+			return
+		}
 		d.choose(id, opt)
 	})
 }
@@ -1252,6 +1281,8 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		on := d.autoOn
 		d.mu.Unlock()
 		d.setAuto(!on, true)
+	case "stylecycle":
+		d.setStyleCycleFromSettings()
 	case "callbutton":
 		setCallButtonSaved(d.callBtn, !callButton.Load())
 	case "micoff":
@@ -1365,19 +1396,11 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		default:
 			return
 		}
-		v = min(max(v, -asp.ToneRange), asp.ToneRange)
-		var err error
 		if id == "treble" {
-			err = config.Set().Speaker().Treble(v)
+			media.Get().SetTreble(v)
 		} else {
-			err = config.Set().Speaker().Bass(v)
+			media.Get().SetBass(v)
 		}
-		if err != nil {
-			slog.Error("saving a setting failed", "setting", id, "err", err)
-			return
-		}
-		c = config.Get().Speaker
-		speaker.Get().SetTone(asp.Tone{Bass: c.Bass, Treble: c.Treble})
 	case "sendspin":
 		sp := sendspin.Get()
 		sp.SetEnabled(!sp.Enabled())
@@ -1435,6 +1458,12 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		if err := config.Set().Alarms().SunriseFace(!config.Get().Alarms.SunriseFace); err != nil {
 			slog.Warn("saving the sun's face failed", "err", err)
 		}
+	case "setuptailnet":
+		safe.Go("setup page tailnet-only from the screen", func() {
+			if err := setup.Get().SetTailnetOnly(!config.Get().SetupPage.TailnetOnly); err != nil {
+				slog.Warn("saving the setup page's tailnet-only setting failed", "err", err)
+			}
+		})
 	case "setuppage":
 		if setup.Get().On() {
 			setup.Get().Close()
@@ -1446,6 +1475,7 @@ func (d *Display) rowTap(id string, p part, opt int) {
 			d.showForecast()
 			return
 		}
+		home.Get().RefreshWeatherSources() // a weather entity added since the last look is offered on the next one
 		d.openPicker(id)
 	case "updatecheck":
 		d.rowTap("updates", partExtra, opt)
@@ -1510,9 +1540,6 @@ func (d *Display) rowTap(id string, p part, opt int) {
 	case "shuffle":
 		_, shuffle, _ := home.Get().SlideshowSettings()
 		home.Get().SetSlideshowShuffle(!shuffle)
-	case "weatherart":
-		home.Get().SetSlideshowArt(!home.Get().SlideshowArt())
-		d.wake()
 	case "subfolders":
 		_, _, subfolders := home.Get().SlideshowSettings()
 		home.Get().SetSlideshowSubfolders(!subfolders)
@@ -1526,10 +1553,16 @@ func (d *Display) rowTap(id string, p part, opt int) {
 		home.Get().SetSlideshowCountdown(!home.Get().SlideshowCountdown())
 	case "immichfav":
 		home.Get().SetImmichFavorites(!home.Get().ImmichFavorites())
-	case "night", "atnight", "nightstyle", "clock", "clockstyle", "font", "textsize", "skin", "clockpos", "weatherpos", "datecolor", "glancesize", "glancemusic", "camtime", "camfit", "cambands", "camshade", "answertime", "idledim", "callring", "turnstyle", "timerstyle", "radarsrc", "calendars", "calpopwhen", "calpopallday", "calpopcals", "musicstrip", "follow", "awayoff", "slideshow", "photoevery", "screenlang", "newtimer", "sleep", "sunrise",
+	case "night", "atnight", "nightstyle", "clock", "clockstyle", "font", "textsize", "skin", "clockpos", "weatherpos", "datecolor", "glancesize", "glancemusic", "camtime", "camfit", "cambands", "camshade", "answertime", "idledim", "callring", "turnstyle", "timerstyle", "radarsrc", "calendars", "calpopwhen", "calpopallday", "calpopcals", "musicstrip", "follow", "awayoff", "slideshow", "weatherart", "photoevery", "screenlang", "newtimer", "sleep", "sunrise",
 		"timezone", "wakeword", "waketone", "ttsvoice", "quiet", "output", "clocktap", "callscreen", "musiclayout":
 		d.openPicker(id)
 	default:
+		// Any other row with a list of choices opens it: a row added without its id in the list above
+		// used to do nothing when tapped (Night clock digits, #1037).
+		if _, ok := pickerFor(id, sheetView{}); ok {
+			d.openPicker(id)
+			return
+		}
 		if addr, ok := strings.CutPrefix(id, "btinforget:"); ok && addr != "" {
 			d.mu.Lock()
 			armed := strings.EqualFold(d.forgetInAddr, addr) && !d.forgetInArm.IsZero() && time.Since(d.forgetInArm) < restartWindow
@@ -1654,6 +1687,40 @@ func (d *Display) stepBrightness(by int) {
 func repeatedWordNote() string {
 	if config.Get().Wake.RepeatedWord() != "" {
 		return tr("ui_same_wake_word_twice")
+	}
+	return ""
+}
+
+// wakeWordShown remembers the model IDs and labels last drawn by the "wakeword" picker so a tap
+// selects the word that was drawn rather than indexing a shifted AssistantModels() slice.
+var wakeWordShown struct {
+	sync.Mutex
+	ids  []string
+	opts []string
+}
+
+func wakeWordLabel(m wake.Model) string {
+	return cmpOr(m.Phrase, strings.ReplaceAll(m.ID, "_", " "))
+}
+
+func resolveWakeWordChoice(opt int, drawn string, models []wake.Model) string {
+	wakeWordShown.Lock()
+	ids := slices.Clone(wakeWordShown.ids)
+	opts := slices.Clone(wakeWordShown.opts)
+	wakeWordShown.Unlock()
+
+	if opt >= 0 && opt < len(ids) && (drawn == "" || (opt < len(opts) && opts[opt] == drawn)) {
+		if m, ok := wake.Find(models, ids[opt]); ok {
+			return m.ID
+		}
+		return ""
+	}
+	if drawn != "" {
+		for _, m := range models {
+			if wakeWordLabel(m) == drawn {
+				return m.ID
+			}
+		}
 	}
 	return ""
 }

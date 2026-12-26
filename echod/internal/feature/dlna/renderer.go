@@ -27,6 +27,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/netguard"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/tlsskip"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/useragent"
 )
 
@@ -115,12 +116,12 @@ const firstBytes = 15 * time.Second
 // connection is made, so redirects and rebinding are covered too. Every request names the device
 // (useragent): a song can come from a server that answers Go's own name differently (#730).
 var fetchClient = &http.Client{
-	Transport: useragent.Transport(&http.Transport{
+	Transport: useragent.Transport(tlsskip.Wrap(&http.Transport{
 		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, Control: refuseOwn}).DialContext,
 		ResponseHeaderTimeout: 10 * time.Second,
 		MaxIdleConns:          4,
 		IdleConnTimeout:       30 * time.Second,
-	}),
+	})),
 	CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 3 {
 			return errors.New("too many redirects")
@@ -1058,8 +1059,13 @@ type source struct {
 	body  io.Closer
 	ended func()
 
-	mu    sync.Mutex
-	timer *time.Timer
+	mu     sync.Mutex
+	timer  *time.Timer
+	arm    uint64 // which deadline timer is the armed one (expired)
+	closed bool
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func newSource(pcm io.Reader, body io.Closer, ended func()) *source {
@@ -1069,6 +1075,7 @@ func newSource(pcm io.Reader, body io.Closer, ended func()) *source {
 func (s *source) Read(p []byte) (int, error) {
 	n, err := s.Reader.Read(p)
 	s.mu.Lock()
+	s.arm++ // a timer going off now, too late to be stopped, is not the one armed
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
@@ -1082,22 +1089,50 @@ func (s *source) Read(p []byte) (int, error) {
 
 func (s *source) Close() error {
 	s.mu.Lock()
+	s.closed = true
+	s.arm++
 	if s.timer != nil {
 		s.timer.Stop()
+		s.timer = nil
 	}
 	s.mu.Unlock()
-	return s.body.Close()
+	return s.closeBody()
 }
 
 func (s *source) SetReadDeadline(t time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.arm++
 	if s.timer != nil {
 		s.timer.Stop()
 		s.timer = nil
 	}
-	if !t.IsZero() {
-		s.timer = time.AfterFunc(time.Until(t), func() { _ = s.body.Close() })
+	if !t.IsZero() && !s.closed {
+		arm := s.arm
+		s.timer = time.AfterFunc(time.Until(t), func() { s.expired(arm) })
 	}
 	return nil
+}
+
+// expired is the deadline timer armed as arm (s.arm) going off. A timer that went off just as Read,
+// Close or another SetReadDeadline disarmed it is no longer the one armed, and must not close the
+// song.
+func (s *source) expired(arm uint64) {
+	s.mu.Lock()
+	if arm != s.arm || s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.timer = nil
+	s.mu.Unlock()
+	_ = s.closeBody()
+}
+
+// closeBody closes body once, so a deadline firing beside Close never closes it twice or
+// concurrently.
+func (s *source) closeBody() error {
+	s.closeOnce.Do(func() {
+		s.closeErr = s.body.Close()
+	})
+	return s.closeErr
 }

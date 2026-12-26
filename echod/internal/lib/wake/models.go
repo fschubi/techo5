@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/zserge/microwakeword"
@@ -29,12 +30,31 @@ const (
 	FeatureStep = 10
 )
 
+// AddonPrefix is the wake word id prefix reserved for words registered by add-ons (wake1,
+// pkg/addonapi.WakePrefix). Built-in, uploaded, and Home Assistant custom wake words never use it.
+const AddonPrefix = "addon_"
+
+// VendorPrefix is the wake word id prefix reserved for the unit's own Amazon engine (KindVendor).
+// Nothing uploaded or offered by Home Assistant may use it, so no model can pose as that engine.
+const VendorPrefix = "vendor_"
+
+// reservedID is whether an id belongs to an add-on or to the vendor engine, never to a model file.
+func reservedID(id string) bool {
+	return strings.HasPrefix(id, AddonPrefix) || strings.HasPrefix(id, VendorPrefix)
+}
+
 // Kind is which engine runs a wake word.
 type Kind string
 
 const (
 	KindOpenWakeWord  Kind = "openwakeword"
 	KindMicroWakeWord Kind = "microwakeword"
+	// KindAddon is a wake word detected by a running add-on over the mic1 stream rather than by
+	// TECHO5's own local TFLite engine.
+	KindAddon Kind = "addon"
+	// KindVendor is a wake word heard by the unit's own copy of Amazon's engine (Pryon), adopted from
+	// its Fire OS and run in the vendorwake sandbox. Dots only; nothing of Amazon's ships with TECHO5.
+	KindVendor Kind = "vendor"
 )
 
 type Model struct {
@@ -64,9 +84,24 @@ type Model struct {
 	// nearly always somebody's own trained model and so runs on the exact front end, like an upload.
 	FromHomeAssistant bool
 
+	// FromImage is whether this file is one the image carried (image.go): neither sent from the setup
+	// page nor downloaded from Home Assistant. Purge cache leaves it alone; the setup page can remove
+	// or replace it.
+	FromImage bool
+
 	// Retired is whether this file is an earlier image's word that is no longer offered for new choices
 	// (image.go): kept only while the device already has it chosen.
 	Retired bool
+	// NotSetUp is whether it is offered only so the owner knows it exists: the vendor engine's word on a
+	// unit with no copy of that engine and nothing of its own to copy it from.
+	NotSetUp bool
+
+	// Addon is the add-on id that registered this wake word when Kind is KindAddon.
+	Addon string
+
+	// Tail reports whether Home Assistant wake word audio for this add-on word waits for a short
+	// trailing window after the reported wake end instead of slicing strictly at the end sample.
+	Tail bool
 }
 
 // manifest is the JSON that ships beside a model, as Home Assistant serves it from
@@ -167,6 +202,7 @@ func load(dir, id string) Model {
 		Languages: []string{"en"},
 		Kind:      kind,
 		Path:      path,
+		FromImage: isShipped(hash),
 		Retired:   isRetired(hash),
 		Config: microwakeword.Config{
 			SlidingWindowSize: WindowSize,
@@ -210,6 +246,7 @@ func load(dir, id string) Model {
 			m.Config.ModelPath = m.Path
 		}
 	}
+	m.FromImage = !m.Uploaded && !m.FromHomeAssistant && isShipped(hash)
 	m.Retired = !m.Uploaded && !m.FromHomeAssistant && isRetired(hash)
 
 	// Window and step describe the model. probability_cutoff is deliberately ignored: the
@@ -263,4 +300,20 @@ func OfKind(models []Model, k Kind) []Model {
 		}
 	}
 	return out
+}
+
+// Fallback is the word that listens when none of the chosen ones can: DefaultModel, or else the first that
+// used does not name. Never an add-on's word, nor the vendor engine's: a fallback must not copy Amazon's
+// engine from Fire OS without the owner choosing it.
+func Fallback(models []Model, used func(id string) bool) (Model, bool) {
+	can := func(m Model) bool {
+		return m.Kind != KindAddon && m.Kind != KindVendor && (used == nil || !used(m.ID))
+	}
+	if m, ok := Find(models, DefaultModel); ok && can(m) {
+		return m, true
+	}
+	if i := slices.IndexFunc(models, can); i >= 0 {
+		return models[i], true
+	}
+	return Model{}, false
 }

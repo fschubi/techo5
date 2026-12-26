@@ -18,6 +18,7 @@ import (
 func TestEveryCapabilityHasItsConsentLine(t *testing.T) {
 	want := map[string]string{
 		"commands":          "Adds commands Home Assistant and voice can call: next, start cooking.",
+		"assistant":         "Lets this device's voice assistant run these commands by itself, and gives their answers to the AI service it uses: start cooking.",
 		"events":            "Sends events of its own to Home Assistant.",
 		"speak":             "Says words on this device.",
 		"sound":             "Plays short sounds on this device.",
@@ -31,24 +32,40 @@ func TestEveryCapabilityHasItsConsentLine(t *testing.T) {
 		"screen.full":       "Can show its page on the whole screen, without the name bar; the × in its corner and a swipe down from the top always leave it.",
 		"screen.hold":       "Holds the screen on its page when Home Assistant asks, with touches going only to its page and swipes nowhere; hold both volume buttons for 5 seconds or use this page to end it.",
 		"panel":             "Takes the whole screen to run its own display, receiving touches and playing audio through this device; swipe down from the top edge, hold both volume buttons for 5 seconds, or use this page to leave it.",
+		"video.stream":      "Streams video from its panel through this device's hardware video decoder.",
 		"turn.style":        "Adds its own look for voice turns, on the screen or the light ring, shown while you talk to this device. It never sees what is said.",
 		"screen.skin":       "Adds its own skin for the whole screen: colors, cards and a picture behind them, chosen with the Skin setting. It sees nothing on the screen.",
 		"screen.face":       "Can be chosen as the home screen, shown instead of the clock when nothing else is on the screen.",
+		"screen.standin":    "Can show its page in place of TECHO5's forecast page, if you choose it.",
 		"library.read":      "Reads the files in the folders of your network libraries that you choose for it: Your game collection; Saved games.",
+		"camera.view":       "Shows the cameras you choose on this screen, and takes still pictures from them while they are shown.",
+		"listen.longer":     "Can keep the device listening for a while after an answer, without the wake word. What is said near it in that time goes to your voice service.",
 		"voice.events":      "Knows when somebody talks to this device (listening, thinking, answering), never what is said.",
 		"voice.transcripts": "Gets the words of everything said to this device, and its answers, as text: what anyone near it says to it reaches this add-on's code.",
+		"answer.entities":   "Is told which Home Assistant entities an answer is about, whichever they are, the rooms they are in, and the state they are in for two minutes: lights, locks, temperatures and the like, never cameras, people or calendars, and never what was said.",
+		"answer.control":    "Controls the Home Assistant entities an answer is about when somebody touches its page or card, and is told their state for as long as that goes on: lights, switches, fans, humidifiers, heating and cooling, blinds, playback and volume. Never locks, alarms, scenes or scripts, and it opens nothing Home Assistant has as a door, garage, gate or window.",
 		"mic.listen":        "Hears the room through this device's microphones, all the time, as audio: anything said or played near it reaches this add-on's code.",
+		"wake.detect":       "Adds wake words to this device and starts a voice turn whenever it reports hearing a wake word you chose from it.",
 		"ha.read":           "Reads these from Home Assistant, as they change: light.example, weather.example (its temperature).",
 		"ha.call":           "Asks Home Assistant to run these actions, on the entities it reads and no others: light.turn_on, light.turn_off.",
 		"buttons":           "Is told when this device's buttons are pressed; the device still does what it always does.",
+		"buttons.claim":     "Takes presses of this device's action button for itself; the device then leaves those presses to it.",
 		"sound.tone":        "Changes the tone of everything this device plays, with up to 5 filters, within 6 dB.",
-		"device.state":      "Knows whether the microphones are muted, the volume, the screen, night, Do not disturb and quiet hours, and whether Home Assistant and Wi-Fi are connected, with the signal's strength.",
+		"volume.set":        "Changes the volume of this device and mutes or unmutes its speaker.",
+		"device.state":      "Knows whether the microphones are muted, the volume, whether the speaker is muted, the screen, night, Do not disturb and quiet hours, and whether Home Assistant and Wi-Fi are connected, with the signal's strength.",
 		"alarms.read":       "Sees the alarms and timers set on this device.",
+		"weather.read":      "Reads this device's weather and forecast: now, today's high and low, and the next few hours.",
+		"calendar.read":     "Reads the calendars this device shows: the titles and times of events now and in the next two weeks.",
+		"sound.upload":      "Plays sounds you upload for it on this page.",
+		"audio.play":        "Plays its own audio on this device's speaker, whenever it runs, and is told when the device needs the speaker (a call, a voice request, an alarm).",
+		"nowplaying":        "Shows what it plays on this device and gets the play, pause and skip buttons pressed for it.",
 	}
 	l := plexListing(true, "", false)
 	l.Version.API, l.Version.Capabilities = 1, addonapi.Capabilities
 	l.Version.Commands, l.Version.Entities = []string{"next", "start_cooking"}, []string{"sensor.step"}
 	l.Version.HARead, l.Version.HACall = []string{"light.example", "weather.example:temperature"}, []string{"light.turn_on", "light.turn_off"}
+	l.Version.Assistant = &addonapi.Assistant{Commands: []addonapi.AssistantCommand{{Name: "start_cooking", Description: "Starts a recipe."}},
+		Sends: "Sends the recipe's name to <Example AI>"}
 	l.Version.Libraries = []addonapi.LibraryUse{{ID: "roms", For: "Your game collection"}, {ID: "saves", For: "Saved games"}}
 	for _, c := range addonapi.Capabilities {
 		if got := capabilityLine(c, l.Version); got != want[c] {
@@ -70,13 +87,17 @@ func TestEveryCapabilityHasItsConsentLine(t *testing.T) {
 	}
 	// Holding the screen, the transcripts' line and what reaches into the rest of the home are in bold,
 	// as root is, and no other capability's line is.
-	for _, c := range []string{addonapi.CapScreenHold, addonapi.CapPanel, addonapi.CapVoiceTranscripts, addonapi.CapMicListen, addonapi.CapHARead, addonapi.CapHACall,
-		addonapi.CapLibraryRead} {
+	for _, c := range []string{addonapi.CapScreenHold, addonapi.CapPanel, addonapi.CapVoiceTranscripts, addonapi.CapAnswerEntities, addonapi.CapAnswerControl, addonapi.CapMicListen, addonapi.CapWakeDetect, addonapi.CapHARead, addonapi.CapHACall,
+		addonapi.CapLibraryRead, addonapi.CapAssistant} {
 		if !strings.Contains(body, "<li><strong>"+escaped(want[c])+"</strong></li>") {
 			t.Errorf("the %s line is not in bold:\n%s", c, body)
 		}
 	}
-	if n := strings.Count(body, "<li><strong>"); n != 7 {
+	// What the assistant's commands send out is a line of its own, bold too, in the author's words.
+	if !strings.Contains(body, "<li><strong>What it sends out, in its author's words: Sends the recipe&#39;s name to &lt;Example AI&gt;</strong></li>") {
+		t.Errorf("what it sends out is not said in bold:\n%s", body)
+	}
+	if n := strings.Count(body, "<li><strong>"); n != 14 {
 		t.Errorf("%d lines in bold", n)
 	}
 	// A listing without the API says nothing of it.

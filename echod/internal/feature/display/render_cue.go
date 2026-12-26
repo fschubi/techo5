@@ -61,13 +61,18 @@ func (r *renderer) turnCue(s scene) {
 		// over it.
 	}
 	light, words := cueOver(s)
-	over := r.packOverView() // an add-on's pictures over the page (render_pack_over.go)
+	over := r.packOverViewFor(s) // an add-on's pictures over the page (render_pack_over.go)
 	wordsNone := over != nil && over.pack.WordsNone()
-	packCaptions := over != nil && turnPageStyles[turnOverBase(over.pack.Over)]
+	packCaptions := over != nil && (s.turnOver || turnPageStyles[turnOverBase(over.pack.Over)])
 	if over != nil && light && !rainbow {
 		// Under the captions, which are drawn after them: words are never behind a picture.
 		hasStrip := words && (s.failed != "" || !wordsNone || (packCaptions && turnPackHeading(&over.pack, s.cue) != ""))
 		r.packOverCue(s, over, hasStrip)
+	} else if s.turnOver && light && !rainbow {
+		// A built-in picture turn screen (Wave, Bars, VU, Orb, HAL 9000, Face) over a page opened
+		// during this turn, drawn before the light and captions as an add-on's pictures are.
+		hasStrip := words && (s.failed != "" || cueWords(s.cue, s.heard, s.reply) != "")
+		r.turnOverCue(s, hasStrip)
 	}
 	if light && cueLit(s.cue) && !rainbow {
 		// The device's own light that it is listening, always, and over an add-on's pictures, so no
@@ -134,7 +139,9 @@ func (r *renderer) cueLight(s scene) {
 	case "listening":
 		// With the period of the listening title's bar (status): 1.6 s. The tab first, so the band
 		// covers its top.
-		r.cueMic(c, band)
+		if !s.longer.up() { // its sign says it, and hangs there
+			r.cueMic(c, band)
+		}
 		k := 0.6 + 0.4*math.Sin(2*math.Pi*since/1600)
 		draw.Draw(r.dst, band, image.NewUniform(color.Black), image.Point{}, draw.Src)
 		draw.Draw(r.dst, band, image.NewUniform(faded(c, uint8(255*k))), image.Point{}, draw.Over)
@@ -333,4 +340,30 @@ func (r *renderer) captionsPack(s scene, v *turnPackView, text string, isReply b
 			drawHeading()
 		}
 	})
+}
+
+// longerSign is the sign of longer listening (turn_longer.go): a microphone, the add-on's name and the
+// time left, on a tab under the band, in the middle of the top edge. As wide at one second as at the
+// next, and with nothing soft about it, so that a page kept and drawn on again (rainbowKept) shows only
+// the newest. It keeps where it was drawn, for a tap.
+func (r *renderer) longerSign(s scene) {
+	if !s.longer.up() {
+		r.setLongerAt(image.Rectangle{})
+		return
+	}
+	icon, pad, h := r.s(26), r.s(12), r.s(40)
+	clock := r.width(r.tiny, "0:00")
+	name := r.clipTo(r.tiny, s.longer.addon, r.w/2-icon-clock-4*pad)
+	w := icon + r.width(r.tiny, name) + clock + 4*pad
+	x, y := (r.w-w)/2, r.cueTop()+r.s(cueBand)
+	tab := image.Rect(x, y, x+w, y+h)
+	c, ink := cueColor(s, amber), color.RGBA{0x14, 0x0e, 0x0a, 0xff}
+	r.roundFill(tab, float64(r.s(10)), c, c)
+	r.mdiIconIn("microphone", image.Rect(x+pad, y, x+pad+icon, y+h), 26, ink)
+	base := y + r.s(28)
+	onPhoto(func() {
+		r.text(r.tiny, name, x+2*pad+icon, base, ink)
+		r.text(r.tiny, s.longer.time(), x+w-pad-clock, base, ink)
+	})
+	r.setLongerAt(tab)
 }

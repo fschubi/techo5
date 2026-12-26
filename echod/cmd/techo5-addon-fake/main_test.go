@@ -55,7 +55,8 @@ func TestTheFakeServesAnAddon(t *testing.T) {
 	defer os.RemoveAll(dir)
 	man := filepath.Join(dir, "addon.json")
 	if err := os.WriteFile(man, []byte(`{"id":"meals","version":"0.1.0","command":["meals"],"ports":[],"root":false,
-	 "memory_mb":10,"api":1,"capabilities":["commands","timers"],"commands":[{"name":"next"}]}`), 0o644); err != nil {
+	 "memory_mb":10,"api":1,"capabilities":["commands","timers","assistant"],"commands":[{"name":"next"},{"name":"back"}],
+	 "assistant":{"commands":[{"name":"next","description":"Reads the next step."}],"sends":"Sends nothing"}}`), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	in, keys := io.Pipe()
@@ -94,6 +95,11 @@ func TestTheFakeServesAnAddon(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, out, `Home Assistant is answered: "Step two"`)
+	if _, err := io.WriteString(keys, "assistant next\nassistant back\n"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, out, `the assistant is answered: "Step two"`)
+	waitFor(t, out, `does not give the assistant a command "back"`)
 	_, _ = io.WriteString(keys, "quit\n")
 	if err := <-done; err != nil {
 		t.Fatal(err)
@@ -431,6 +437,60 @@ func TestTheFakeDrawsScenes(t *testing.T) {
 	}
 }
 
+// The fake says which entities an answer is about and what state they are in, and refuses what no device
+// would tell.
+func TestTheFakeAnswers(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("the API refuses root")
+	}
+	dir := t.TempDir()
+	run1, err := os.MkdirTemp("", "afake") // a socket's path is short
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(run1)
+	man := filepath.Join(dir, "addon.json")
+	if err := os.WriteFile(man, []byte(`{"id":"pause","version":"0.1.0","command":["pause"],"ports":[],"root":false,
+	 "memory_mb":10,"api":1,"capabilities":["voice.events","answer.entities"]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	in, keys := io.Pipe()
+	out := &syncBuffer{}
+	go func() { _ = run(man, "", filepath.Join(run1, "run"), "show", nil, in, out, drawing{}) }()
+	defer keys.Close()
+	waitFor(t, out, "export TECHO5_ADDON_API=")
+	path := regexp.MustCompile(`TECHO5_ADDON_API=(\S+)`).FindStringSubmatch(out.String())[1]
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	c, err := addonapi.Dial(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, _ = io.WriteString(keys, "answer camera.door\nanswer light.example sensor.warm\n"+
+		"answer state sensor.warm 21.5\nanswer state sensor.warm 21.5 {\"device_class\":\"temperature\",\"secret\":1}\n")
+	for _, want := range []string{
+		`answer.entities {"ask":1,"entities":["light.example","sensor.warm"],"seconds":20}`,
+		`answer.state {"ask":1,"entity":"sensor.warm","state":"21.5","attrs":{"device_class":"temperature"}}`,
+	} {
+		for got := ""; got != want; {
+			select {
+			case ev := <-c.Events():
+				if !strings.HasPrefix(ev.Event, "answer.") {
+					continue
+				}
+				if got = ev.Event + " " + string(ev.Data); got != want {
+					t.Fatalf("got %s, want %s", got, want)
+				}
+			case <-ctx.Done():
+				t.Fatalf("no event; want %s", want)
+			}
+		}
+	}
+	waitFor(t, out, "nothing of camera.door")
+	waitFor(t, out, "needs its device_class")
+}
+
 // The fake tells an add-on of somebody talking to the device as the keyboard says it, the words only
 // to one granted transcripts.
 func TestTheFakeTalks(t *testing.T) {
@@ -476,6 +536,7 @@ func TestTheFakeTalks(t *testing.T) {
 			{State: addonapi.VoiceListening},
 			{State: addonapi.VoiceThinking, Heard: words("what's the weather")},
 			{State: addonapi.VoiceReplying, Heard: words("what's the weather"), Reply: words("Done.")},
+			{State: addonapi.VoiceReplying, Heard: words("what's the weather"), Reply: words("Done."), Audio: true},
 			{State: addonapi.VoiceIdle},
 		} {
 			select {
@@ -489,6 +550,28 @@ func TestTheFakeTalks(t *testing.T) {
 		}
 		_, _ = io.WriteString(keys, "voice heard nothing\n")
 		waitFor(t, out, "no turn is open")
+		_, _ = io.WriteString(keys, "voice audio\n")
+		waitFor(t, out, "voice audio is for replying")
+
+		// Drive replying and audio step by step, then a replying turn with no audio.
+		_, _ = io.WriteString(keys, "voice listening\nvoice replying\nvoice audio\nvoice idle\nvoice replying\nvoice idle\n")
+		for _, want := range []addonapi.VoiceEvent{
+			{State: addonapi.VoiceListening},
+			{State: addonapi.VoiceReplying},
+			{State: addonapi.VoiceReplying, Audio: true},
+			{State: addonapi.VoiceIdle},
+			{State: addonapi.VoiceReplying},
+			{State: addonapi.VoiceIdle},
+		} {
+			select {
+			case v := <-voice:
+				if v != want {
+					t.Errorf("transcripts %v step: %+v, want %+v", transcripts, v, want)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("transcripts %v step: no voice event; want %+v", transcripts, want)
+			}
+		}
 		c.Close()
 		_, _ = io.WriteString(keys, "quit\n")
 		if err := <-done; err != nil {

@@ -77,6 +77,7 @@ func findWords(q string) []string {
 // card's own words, which are the page's language.
 var findKeywords = map[string][]string{
 	"now":         {"status", "connected", "version"},
+	"resources":   {"cpu", "processor", "memory", "ram", "temperature", "storage", "flash", "processes", "load"},
 	"switchedon":  {"ssh", "status"},
 	"diagnostics": {"help", "log", "bug", "debug", "problem"},
 
@@ -103,13 +104,16 @@ var findKeywords = map[string][]string{
 
 	"doorbell": {"bell", "chime"},
 
-	"wifi":       {"wifi", "network", "password", "ssid", "internet", "router"},
-	"address":    {"ip", "static", "dhcp"},
-	"haaccess":   {"key", "token", "sign", "login"},
-	"adopt":      {"ha", "adopt"},
-	"timeserver": {"ntp", "time"},
-	"tailscale":  {"vpn", "tailnet", "away"},
-	"netbird":    {"vpn", "away"},
+	"wifi":        {"wifi", "network", "password", "ssid", "internet", "router"},
+	"address":     {"ip", "static", "dhcp"},
+	"haaccess":    {"key", "token", "sign", "login"},
+	"adopt":       {"ha", "adopt"},
+	"timeserver":  {"ntp", "time"},
+	"tailscale":   {"vpn", "tailnet", "away"},
+	"tailnetonly": {"vpn", "tailnet", "away", "private", "lan"},
+	"netbird":     {"vpn", "away"},
+	"ownca":       {"certificate", "https", "tls", "ssl", "pem", "x509", "ca"},
+	"webtls":      {"https", "tls", "ssl", "certificate", "pem", "key", "encrypt", "redirect", "let's encrypt"},
 
 	"lock":   {"pin", "lock", "code"},
 	"baby":   {"monitor"},
@@ -117,6 +121,7 @@ var findKeywords = map[string][]string{
 
 	"name":         {"rename", "hostname"},
 	"place":        {"location", "weather", "city"},
+	"jarvishome":   {"jarvis", "kachel", "tiles", "home"}, // echo-jarvis-os: jarvishome.go
 	"timezone":     {"zone", "timezone", "time", "clock", "dst"},
 	"calendars":    {"calendar", "calendars", "events", "schedule"},
 	"calendar":     {"calendar", "ical", "ics"},

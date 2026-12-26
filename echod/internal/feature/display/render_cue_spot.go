@@ -47,7 +47,7 @@ func (r *roundRenderer) turnCue(s roundScene) {
 	if !cueFace(s) {
 		return
 	}
-	over := r.packOverView() // an add-on's pictures over the face (render_pack_over_spot.go)
+	over := r.packOverViewFor(s) // an add-on's pictures over the face (render_pack_over_spot.go)
 	switch {
 	case s.failed != "" && !s.nightClockFace():
 		r.rim(s) // the failed request's red, over a face that painted the rim out
@@ -76,7 +76,7 @@ func (r *roundRenderer) turnCue(s roundScene) {
 		// A request that failed: why, in the captions' place (turn_failed.go).
 		text, c, failed = line, colTimer, true
 	}
-	packCaptions := over != nil && turnPageStyles[turnOverBase(over.pack.Over)]
+	packCaptions := over != nil && (s.turnOver || turnPageStyles[turnOverBase(over.pack.Over)])
 	heading := ""
 	if packCaptions && !failed {
 		heading = turnPackHeading(&over.pack, s.cue)
@@ -85,6 +85,10 @@ func (r *roundRenderer) turnCue(s roundScene) {
 	if over != nil {
 		// Under the captions, which are drawn after them: words are never behind a picture.
 		r.packOverCue(s, over, hasStrip)
+	} else if s.turnOver {
+		// A built-in picture turn screen (Wave, Bars, VU, Orb, HAL 9000, Face) over a page opened
+		// during this turn, drawn before the captions as an add-on's pictures are.
+		r.turnOverCue(s, hasStrip)
 	}
 	if !hasStrip {
 		return
@@ -157,3 +161,25 @@ func (r *roundRenderer) captionsPackSpot(s roundScene, v *turnPackView, text, he
 		r.centered(headFace, r.clipToSpaced(headFace, heading, avail, 0), y, headCol)
 	}
 }
+
+// longerSign is the sign of longer listening (turn_longer.go): the add-on's name and the time left under
+// it, in the middle of the top of the face, inside the rim. It keeps where it was drawn, for a tap.
+func (r *roundRenderer) longerSign(s roundScene) {
+	if !s.longer.up() {
+		r.setLongerAt(image.Rectangle{})
+		return
+	}
+	const w, h, top = 200, 58, 24
+	pill := image.Rect(center-w/2, top, center+w/2, top+h)
+	c := colListening
+	if s.nightClockFace() {
+		c = nightRed
+	}
+	r.roundFill(pill, 20, captionDark, captionDark)
+	r.centered(r.label, r.clipToSpaced(r.label, s.longer.addon, w-40, 0), top+24, c)
+	r.centered(r.label, s.longer.time(), top+48, c)
+	r.setLongerAt(pill)
+}
+
+// captionDark is the sign's ground: solid, as it goes over whatever is up.
+var captionDark = color.RGBA{0x10, 0x10, 0x10, 0xff}

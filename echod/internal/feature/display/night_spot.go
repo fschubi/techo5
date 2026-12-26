@@ -140,10 +140,10 @@ func (d *Display) night(now time.Time, on bool, view voice.State) bool {
 			// Asked for since the last touch or turn: only a short wait from then, never a longer one.
 			recent = recent && now.Sub(soonAt) < nightSoon
 		}
-		active := view.Phase != "idle" || recent || using || video.Get().State().Active()
+		active := view.Phase != "idle" || recent || using || video.Get().State().Active() || d.panelActive()
 		if out {
 			_, reminding := remind.Get().Showing()
-			if lift || active || reminding || announcing() || announce.Get().Recording() || ringingNow(now).any() {
+			if lift || active || addonCameraUp() || reminding || announcing() || announce.Get().Recording() || ringingNow(now).any() {
 				return false
 			}
 			slog.Info("screen: night, going dark")

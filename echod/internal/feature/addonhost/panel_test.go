@@ -47,6 +47,31 @@ func (f *fakePanelDisplay) ReleasePanel(id string) {
 	f.mu.Unlock()
 }
 
+func (f *fakePanelDisplay) SuspendPanelForVideo(id string, allow func() bool) error {
+	f.mu.Lock()
+	if allow != nil && !allow() {
+		f.mu.Unlock()
+		return fmt.Errorf("suspend denied for %s", id)
+	}
+	f.events = append(f.events, "suspend:"+id)
+	f.mu.Unlock()
+	return nil
+}
+
+func (f *fakePanelDisplay) ResumePanelFromVideo(id string, allow func() bool) {
+	f.mu.Lock()
+	if allow != nil && !allow() {
+		f.mu.Unlock()
+		return
+	}
+	f.events = append(f.events, "resume:"+id)
+	f.mu.Unlock()
+}
+
+func (f *fakePanelDisplay) PanelVideoSuspendedFor(string) bool {
+	return true
+}
+
 func TestPanelButtonsActionBackAndVolumeEscape(t *testing.T) {
 	skipWithoutAddons(t)
 	proc := t.TempDir()
@@ -187,7 +212,7 @@ func TestPanelAudioScalingDuckingAndQuietHours(t *testing.T) {
 
 	// Opening audio.sock without sending PCM does not attach or interrupt active background audio.
 	var empty bytes.Buffer
-	runPanelAudio(ctx, "meals", &empty, func() bool { return false })
+	runPanelAudio(ctx, "meals", &empty, func() bool { return false }, 0, nil)
 	if attached != 0 || detached != 0 {
 		t.Fatalf("idle audio stream attached=%d detached=%d, want 0/0", attached, detached)
 	}
@@ -197,7 +222,7 @@ func TestPanelAudioScalingDuckingAndQuietHours(t *testing.T) {
 		_ = binary.Write(&pcm, binary.LittleEndian, int16(1234))
 		_ = binary.Write(&pcm, binary.LittleEndian, int16(-1234))
 	}
-	runPanelAudio(ctx, "meals", &pcm, func() bool { return false })
+	runPanelAudio(ctx, "meals", &pcm, func() bool { return false }, 0, nil)
 	if attached != 1 || detached != 1 {
 		t.Fatalf("attached=%d detached=%d", attached, detached)
 	}

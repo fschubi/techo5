@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
@@ -59,6 +60,12 @@ func (r Reader) Temperatures() map[string]float64 {
 		}
 		milli, err := number(zone + "/temp")
 		if err != nil {
+			continue
+		}
+		// MediaTek's mtktswmt asks the combo chip through the WMT stub. The Lenovo Smart Clock's MT7668
+		// is a chip of its own on SDIO that the stub does not know, so the zone is there and reads 0:
+		// no reading, not 0 degrees, as with wifi_temp below.
+		if name == "mtktswmt" && milli == 0 {
 			continue
 		}
 		out[name] = milli / 1000
@@ -118,6 +125,26 @@ func zoneNumber(path string) int {
 		return math.MaxInt
 	}
 	return n
+}
+
+// ThermalZone reads one thermal zone by the name the kernel gives it, in degrees, without reading
+// the rest of the board's zones. Where two zones share a name, the lower-numbered one is taken,
+// matching Temperatures.
+func (r Reader) ThermalZone(name string) Reading {
+	zones, _ := filepath.Glob(r.path("sys/class/thermal/thermal_zone*"))
+	slices.SortFunc(zones, func(a, b string) int { return cmp.Compare(zoneNumber(a), zoneNumber(b)) })
+	for _, zone := range zones {
+		kind, err := text(zone + "/type")
+		if err != nil || kind != name {
+			continue
+		}
+		milli, err := number(zone + "/temp")
+		if err != nil || math.IsNaN(milli) || math.IsInf(milli, 0) {
+			continue
+		}
+		return known(milli / 1000)
+	}
+	return Reading{}
 }
 
 // cpuZones are the names the CPU's zone goes by, best first. Amazon's MediaTek kernels call it
@@ -239,13 +266,16 @@ func (r Reader) Memory() (available, total Reading) {
 // The kernel keeps the signal as an unsigned byte, so anything above 127 is a negative dBm.
 //
 // A kernel built without the wireless extensions' proc file, as the Show 8 2nd gen's is (#642), has
-// no /proc/net/wireless at all. There the signal is what iw reports for the link instead, and every
-// other board keeps reading the proc file as before.
+// no /proc/net/wireless at all. There the signal is what iw reports for the link instead, or what
+// wpa_supplicant says where the image has no iw, as the Echo Dot 4th gen's on Linux 6.18. Every other
+// board keeps reading the proc file as before.
 func (r Reader) Wifi() (signal, rx, tx Reading) {
 	body, err := os.ReadFile(r.path("proc/net/wireless"))
 	if errors.Is(err, fs.ErrNotExist) {
 		if out, err := iwLink(r.wifiInterface()); err == nil {
 			signal = linkSignal(out)
+		} else if out, err := wpaSignal(r.wifiInterface()); err == nil {
+			signal = pollSignal(out)
 		}
 	}
 	if err == nil {
@@ -286,7 +316,7 @@ func (r Reader) Wifi() (signal, rx, tx Reading) {
 // It is a variable so a test can say what iw would have printed. It gives up after a few seconds, so a
 // stuck iw never holds up the readings.
 var iwLink = func(iface string) ([]byte, error) {
-	path, err := iwPath()
+	path, err := toolPath("iw")
 	if err != nil {
 		return nil, err
 	}
@@ -295,15 +325,42 @@ var iwLink = func(iface string) ([]byte, error) {
 	return exec.CommandContext(ctx, path, "dev", iface, "link").Output()
 }
 
-// iwPath finds iw where the images keep it, /usr/sbin on the Show 8 2nd gen, and otherwise on the
-// PATH.
-func iwPath() (string, error) {
-	for _, path := range []string{"/usr/sbin/iw", "/sbin/iw", "/usr/bin/iw"} {
-		if _, err := os.Stat(path); err == nil {
-			return path, nil
+// wpaSignal runs "wpa_cli signal_poll", which asks the supplicant about the access point the radio is
+// joined to. The control socket is where the boot scripts open it. Like iwLink, a variable for tests and
+// never waited for longer than a few seconds.
+var wpaSignal = func(iface string) ([]byte, error) {
+	path, err := toolPath("wpa_cli")
+	if err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, path, "-p", "/run/wpa", "-i", iface, "signal_poll").Output()
+}
+
+// pollSignal is the "RSSI=-43" line of signal_poll, in dBm. A radio that is not joined answers FAIL, and
+// one whose driver has no value says 0 or -9999: the signal is unknown then.
+func pollSignal(out []byte) Reading {
+	for line := range strings.SplitSeq(string(out), "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "RSSI="); ok {
+			if signal := parse(value); signal.Known && signal.Value < 0 && signal.Value > -128 {
+				return signal
+			}
+			return Reading{}
 		}
 	}
-	return exec.LookPath("iw")
+	return Reading{}
+}
+
+// toolPath finds a program where the images keep it, iw in /usr/sbin on the Show 8 2nd gen and wpa_cli in
+// /sbin on the Dots, and otherwise on the PATH.
+func toolPath(name string) (string, error) {
+	for _, dir := range []string{"/usr/sbin/", "/sbin/", "/usr/bin/"} {
+		if _, err := os.Stat(dir + name); err == nil {
+			return dir + name, nil
+		}
+	}
+	return exec.LookPath(name)
 }
 
 // linkSignal is the "signal: -43 dBm" line of iw's link report, in dBm. A radio that is not joined
@@ -367,10 +424,30 @@ func (r Reader) path(p string) string {
 	return r.Root + "/" + p
 }
 
+// text reads a small kernel file with plain read calls, not os.File's. sysfs files accept epoll, so Go
+// hands them to its poller, and one that answers EAGAIN (the Meta Portal's cam_thermal while the
+// camera is held) is waited on forever: the HA API's start read the temperatures and never got past
+// it. Here EAGAIN is an error like any other, and the zone is skipped.
 func text(path string) (string, error) {
-	body, err := os.ReadFile(path)
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC, 0)
 	if err != nil {
-		return "", err
+		return "", &fs.PathError{Op: "open", Path: path, Err: err}
+	}
+	defer syscall.Close(fd)
+	var body []byte
+	buf := make([]byte, 4096)
+	for len(body) < 1<<20 {
+		n, err := syscall.Read(fd, buf)
+		if err == syscall.EINTR {
+			continue
+		}
+		if err != nil {
+			return "", &fs.PathError{Op: "read", Path: path, Err: err}
+		}
+		if n <= 0 {
+			break
+		}
+		body = append(body, buf[:n]...)
 	}
 	return strings.TrimSpace(string(body)), nil
 }

@@ -17,6 +17,7 @@
 #
 # <indir> layout (what deploy-rootfs.sh stages):
 #   bin/techo5 bin/fbprobe bin/audioprobe bin/rebootto bin/btbridge  Go binaries, armv7
+#   bin/panelprobe                                                   Go, arm64 (Panel Master, #494)
 #   bin/techo5-aec                                         WebRTC echo canceller helper (C++, build-aec.sh), optional
 #   bin/techo5-librespot                                   Spotify Connect receiver (Rust, build-librespot.sh), optional
 #   bin/techo5-ffmpeg                                      the Show's video decoder (C, build-ffmpeg.sh), optional
@@ -26,7 +27,11 @@
 #                                                          and the Skylight's, for their 64-bit kernels, optional
 #   bin/techo5-gpu                                         the GPU helper (tools/gpu/build.sh), optional; with it
 #   inputs/techo5-mesa.tar.gz                              the lean Mesa it loads (build-mesa.sh), laid over /usr
+#   bin/techo5-vdec                                        the video decoder helper (tools/vdec/build.sh), cronos618's (optional)
+#                                                          and checkers618's
 #   bin/techo5-jpeg                                        the JPEG decoder (tools/jpeg/build.sh), athena's, optional
+#   bin/vendorwake/{pryon_stream,vendorwake-exec}           Amazon's wake engine's helpers (#866), optional
+#   bin/vendorwake/{vendorwake.wasm.gz,wasm_exec.js}        the setup page's reader for them, optional
 #   tools/slotctl tools/bootctl tools/techo5-lib.sh tools/packages-rootfs.txt
 #   overlay/                                               tools/linux/rootfs from the repo
 #   inputs/alpine-minirootfs-*-<arch>.tar.gz               <arch>: -a's, else apk's own (armv7, or
@@ -37,6 +42,11 @@
 #   inputs/kernel.tar.gz                                   optional, development only: a mainline kernel's
 #                                                          modules and firmware. Published images never
 #                                                          carry it
+#   inputs/modules.tar.gz                                  optional: a mainline kernel's lib/modules/<release>/extra
+#                                                          (tools/linux/cronos618, checkers618); sets etc/techo5/kernel-release
+#   inputs/kernel-id.tar.gz                                optional: a mainline kernel without modules says which it
+#                                                          is (tools/linux/rook618): etc/techo5/kernel-release and
+#                                                          etc/techo5/kernel-build; not with modules.tar.gz
 #   inputs/apks312/*.apk                                   wpa_supplicant 2.9 + libssl1.1 + libcrypto1.1,
 #                                                          unless -W alpine
 set -e
@@ -163,9 +173,23 @@ fi
 
 # Our binaries and scripts.
 install -d "$R/usr/local/bin" "$R/usr/local/sbin" "$R/lib" "$R/var/lib/bluetooth" "$R/var/lib/bluealsa" "$R/usr/var/lib/bluealsa"
-for b in techo5 fbprobe audioprobe rebootto btbridge techo5-aec techo5-librespot techo5-ffmpeg techo5-ffmpeg64 techo5-gpu techo5-jpeg tailscaled techo5-shairport-sync techo5-nqptp; do
+for b in techo5 fbprobe audioprobe rebootto btbridge panelprobe techo5-aec techo5-librespot techo5-ffmpeg techo5-ffmpeg64 techo5-gpu techo5-vdec techo5-jpeg tailscaled techo5-shairport-sync techo5-nqptp; do
 	[ -e "$IN/bin/$b" ] && install -m 755 "$IN/bin/$b" "$R/usr/local/bin/$b"
 done
+
+# Amazon's wake engine's helpers (#866), where deploy-rootfs.sh staged them: in /usr/local/lib/techo5, where
+# echod looks for them (vendorwake/sandbox), as on the Dots.
+if [ -e "$IN/bin/vendorwake/pryon_stream" ] && [ -e "$IN/bin/vendorwake/vendorwake-exec" ]; then
+	install -d "$R/usr/local/lib/techo5"
+	install -m 755 "$IN/bin/vendorwake/pryon_stream" "$R/usr/local/lib/techo5/pryon_stream"
+	install -m 755 "$IN/bin/vendorwake/vendorwake-exec" "$R/usr/local/lib/techo5/vendorwake-exec"
+	# The setup page's reader, served from beside them (feature/setup): read on the owner's computer.
+	for f in vendorwake.wasm.gz wasm_exec.js; do
+		if [ -e "$IN/bin/vendorwake/$f" ]; then
+			install -m 644 "$IN/bin/vendorwake/$f" "$R/usr/local/lib/techo5/$f"
+		fi
+	done
+fi
 
 # The video decoder (feature/video) parses whatever a stream holds, so it runs as a user of its own that owns
 # nothing, in the inet group for its one network socket (see the receivers' user above).
@@ -174,6 +198,12 @@ if [ -e "$IN/bin/techo5-ffmpeg" ]; then
 	grep -q '^techo5-video:' "$R/etc/passwd" || echo 'techo5-video:x:89:89:techo5-video:/var/empty:/sbin/nologin' >> "$R/etc/passwd"
 	grep -q '^inet:' "$R/etc/group" || echo 'inet:x:3003:' >> "$R/etc/group"
 	grep -Eq "^inet:.*[:,]techo5-video(,|\$)" "$R/etc/group" || sed -i -E "/^inet:/{s/:\$/:techo5-video/;t;s/\$/,techo5-video/}" "$R/etc/group"
+fi
+# The hardware video decoder's helper (echod hardware/vdec) runs in a chroot as a user of its own that owns
+# nothing and has no group but its own: no network, no inet. (uid 90 is techo5-dns's.)
+if [ -e "$IN/bin/techo5-vdec" ]; then
+	grep -q '^techo5-vdec:' "$R/etc/group" || echo 'techo5-vdec:x:91:' >> "$R/etc/group"
+	grep -q '^techo5-vdec:' "$R/etc/passwd" || echo 'techo5-vdec:x:91:91:techo5-vdec:/var/empty:/sbin/nologin' >> "$R/etc/passwd"
 fi
 # The sign-in hotspot's DHCP and DNS (echod feature/portal): dnsmasq drops root for a user of its own once
 # its sockets are open, owning nothing but the hotspot's leases, with inet (3003) as its group for the
@@ -216,6 +246,61 @@ fi
 if [ -f "$IN/inputs/kernel.tar.gz" ]; then
 	say "kernel modules and firmware (development image: not for publishing)"
 	tar -xzf "$IN/inputs/kernel.tar.gz" -C "$R"
+fi
+
+# A mainline kernel's module tree (inputs/modules.tar.gz, tools/linux/cronos618 and checkers618: lib/modules/<release>/extra/
+# with the Wi-Fi driver and the Bluetooth modules; GPL, built from published source, so unlike
+# kernel.tar.gz it may be published). The root then says which kernel it is for, etc/techo5/kernel-release,
+# which the 6.18 init checks against the running kernel, and modules.dep is made. Absent: nothing happens.
+if [ -f "$IN/inputs/modules.tar.gz" ]; then
+	say "kernel modules (inputs/modules.tar.gz)"
+	tar -xzf "$IN/inputs/modules.tar.gz" -C "$R"
+	[ "$(ls "$R/lib/modules" | wc -l)" -eq 1 ] || { echo "mkrootfs: inputs/modules.tar.gz must hold exactly one lib/modules/<release>" >&2; exit 1; }
+	krel=$(ls "$R/lib/modules")
+	[ -f "$R/lib/modules/$krel/extra/mt76x8_wlan.ko" ] || { echo "mkrootfs: no extra/mt76x8_wlan.ko in the module tree for $krel" >&2; exit 1; }
+	command -v depmod >/dev/null 2>&1 || { echo "mkrootfs: depmod (kmod) is needed to index the modules" >&2; exit 1; }
+	depmod -b "$R" "$krel" || { echo "mkrootfs: depmod failed" >&2; exit 1; }
+	echo "$krel" > "$R/etc/techo5/kernel-release"
+	# The kernel's build id (the "#N" of uname -v), made by the kernel build and carried in the module tree
+	# tarball: which kernel build these modules belong to, since two builds share the release string.
+	if [ -f "$R/etc/techo5/kernel-build" ]; then
+		grep -Eqx '[0-9]+' "$R/etc/techo5/kernel-build" || { echo "mkrootfs: etc/techo5/kernel-build is not a build id" >&2; exit 1; }
+	else
+		echo "mkrootfs: WARNING: the module tree carries no etc/techo5/kernel-build; the slot fits only a kernel built before build ids (#1)" >&2
+	fi
+	# The Wi-Fi regulatory database (wireless-regdb, ISC; its license is in usr/share/licenses): the kernel
+	# asks for it as firmware, and without it the world domain holds 5 GHz passive only.
+	for f in regulatory.db regulatory.db.p7s; do
+		[ -f "$R/lib/firmware/$f" ] || { echo "mkrootfs: $f is missing from lib/firmware (add the wireless-regdb package)" >&2; exit 1; }
+	done
+	[ -f "$R/usr/share/licenses/wireless-regdb/LICENSE" ] || { echo "mkrootfs: the wireless-regdb license is missing" >&2; exit 1; }
+fi
+
+# A mainline kernel without modules (inputs/kernel-id.tar.gz, tools/linux/rook618: the Echo Spot on 6.18, whose
+# Wi-Fi and Bluetooth drivers are built in): the root says which kernel it is for, etc/techo5/kernel-release and
+# etc/techo5/kernel-build (one line each), which the 6.18 init checks against the running kernel. Nothing else
+# comes from the tarball, and there is no module tree to index. Absent: nothing happens.
+if [ -f "$IN/inputs/kernel-id.tar.gz" ]; then
+	say "kernel id (inputs/kernel-id.tar.gz)"
+	[ ! -f "$IN/inputs/modules.tar.gz" ] || { echo "mkrootfs: inputs/kernel-id.tar.gz and inputs/modules.tar.gz do not go together" >&2; exit 1; }
+	kid=$(tar -tzf "$IN/inputs/kernel-id.tar.gz" | sed 's|^\./||' | grep -v '/$' | LC_ALL=C sort | tr '\n' ' ')
+	[ "$kid" = "etc/techo5/kernel-build etc/techo5/kernel-release " ] ||
+		{ echo "mkrootfs: inputs/kernel-id.tar.gz must hold exactly etc/techo5/kernel-release and etc/techo5/kernel-build (has: $kid)" >&2; exit 1; }
+	mkdir -p "$R/etc/techo5"
+	for f in kernel-release kernel-build; do
+		v=$(tar -xzOf "$IN/inputs/kernel-id.tar.gz" "etc/techo5/$f" 2>/dev/null || tar -xzOf "$IN/inputs/kernel-id.tar.gz" "./etc/techo5/$f")
+		[ "$(printf '%s\n' "$v" | grep -c '')" = 1 ] || { echo "mkrootfs: etc/techo5/$f is not one line" >&2; exit 1; }
+		case "$f" in
+		kernel-release) printf '%s\n' "$v" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+[-A-Za-z0-9._+]*' ;;
+		kernel-build) printf '%s\n' "$v" | grep -Eqx '[0-9]+' ;;
+		esac || { echo "mkrootfs: etc/techo5/$f is not a kernel $f: $v" >&2; exit 1; }
+		printf '%s\n' "$v" > "$R/etc/techo5/$f"
+		chmod 644 "$R/etc/techo5/$f"
+	done
+	for f in regulatory.db regulatory.db.p7s; do
+		[ -f "$R/lib/firmware/$f" ] || { echo "mkrootfs: $f is missing from lib/firmware (add the wireless-regdb package)" >&2; exit 1; }
+	done
+	[ -f "$R/usr/share/licenses/wireless-regdb/LICENSE" ] || { echo "mkrootfs: the wireless-regdb license is missing" >&2; exit 1; }
 fi
 
 # State that must survive an image change lives on userdata.

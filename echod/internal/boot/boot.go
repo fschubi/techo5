@@ -13,17 +13,24 @@ import (
 	"strings"
 
 	"github.com/HuskerMinion/techo5/echod/internal/android/prop"
+	"github.com/HuskerMinion/techo5/echod/internal/android/setup"
+	"github.com/HuskerMinion/techo5/echod/internal/asp"
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	_ "github.com/HuskerMinion/techo5/echod/internal/component/all"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/firstrun"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/media"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/notify"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/ring"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/wakeword"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/led"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/metrics"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
+	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/tlsskip"
 	"github.com/HuskerMinion/techo5/echod/internal/service"
 	"github.com/HuskerMinion/techo5/echod/internal/update"
 )
@@ -58,6 +65,11 @@ func Run(ctx context.Context) error {
 	// Whether this device was set up before first run existed, looked at once, before anything asks
 	// whether first run is pending.
 	firstrun.Settle()
+	// Where the root certificates are found, before anything can connect: crypto/x509 reads them at the
+	// first certificate checked and never again, and restoring the components below can already reach
+	// out. After Settle, whose wipe is the one a gift install gets, so a certificate authority the last
+	// home saved is not trusted on the new home's first start. Nothing above connects.
+	setup.ApplyRoots()
 
 	// Before any hardware: an update that was installed and never settled either gets its turn here or
 	// sends the device round for another boot, where something outside this binary can put the old one
@@ -72,6 +84,11 @@ func Run(ctx context.Context) error {
 	// than only by an install. Writes nothing when nothing differs.
 	update.Ensure()
 
+	// A Dot 4 on 6.18 keeps its slots as images: an update cut between its durable writes is classified under
+	// the update lock (a pending switch is left for the owner to resume or cancel, never decided here). Does
+	// nothing on any other board or store.
+	update.ReconcileImage(ctx)
+
 	// restarting is the reason echod is going away, and empty means it is not.
 	var restarting string
 
@@ -82,7 +99,9 @@ func Run(ctx context.Context) error {
 	// Everything the device remembers, put back in the order the components registered and before
 	// anything is listening: how the device behaves is not Home Assistant's business. Silent —
 	// restoring is not an event, so nothing chimes and nothing reaches the logbook.
-	component.Default().Restore(config.Get())
+	restoreComponents(component.Default(), config.Get())
+	// After the restore, which can settle a saved effect this version no longer has to None.
+	keepRingDarkFile()
 	slog.Info("state restored")
 
 	// A language split into variants left its devices saved under the old key: whoever set it chose
@@ -118,6 +137,14 @@ func Run(ctx context.Context) error {
 	return err
 }
 
+// restoreComponents puts the saved "Skip certificate checks" switch in force before any component is
+// restored: diag restores late (Network phase, order 90), and earlier ones such as home (Device phase,
+// order 36) start downloads from their Restore (#953).
+func restoreComponents(reg *component.Registry, c config.Config) {
+	tlsskip.Set(c.Diag.InsecureTLS)
+	reg.Restore(c)
+}
+
 // run keeps everything going until the context is done or something asks to be restarted, and reports
 // which it was through restarting.
 //
@@ -129,6 +156,7 @@ func run(ctx context.Context, group *service.Group, restarting *string) error {
 	defer stop()
 	resident := mic.Get()
 	resident.BindASP(inner)
+	resident.SetASPState(aspStateFlags)
 	// Required-service early errors enter Group.stop without ctx cancellation;
 	// the hook cancels a blocked exchange BEFORE Group waits for Run.
 	group.SetBeforeWait(resident.StopASP)
@@ -150,12 +178,22 @@ func run(ctx context.Context, group *service.Group, restarting *string) error {
 		slog.Info("restarting", "why", why)
 
 		// Something is coming back, so the ring says so rather than going dark for the gap.
-		led.Get().HoldOnStop(led.UpdateColor)
+		led.Get().HoldOnStop(restartHold(config.Get()))
 
 		stop()
 		resident.StopASP()
 		return <-done
 	}
+}
+
+// restartHold is the color the ring holds while echod is gone for a restart: the update teal, or dark
+// when every ring effect is None (config.RingEffectsNone), so a ring kept dark on purpose is not lit by
+// a restart (techo5-dot#134). In quiet hours the driver dims what is held.
+func restartHold(c config.Config) led.Color {
+	if wakeword.RingEffectsNone(c) {
+		return led.Color{}
+	}
+	return led.UpdateColor
 }
 
 // selinuxContext is the domain echod is running in, which decides what it may touch. Logging it makes
@@ -167,4 +205,26 @@ func selinuxContext() string {
 		return "unknown"
 	}
 	return strings.TrimRight(string(b), "\x00\n")
+}
+
+// aspStateFlags is what a 0xA6 External ASP helper is told with each exchange. It lives here because
+// the mic package cannot import the voice, media and speaker packages that know. The first two bits
+// are the add-on mic frame's (addonhost micFrameFlags); replying is the turn's reply phase or an
+// answer or announcement being said.
+func aspStateFlags() uint16 {
+	var f uint16
+	if speaker.Get().Sounding() || speaker.Sound().Busy() || ring.IsSounding() {
+		f |= asp.StateSpeakerPlaying
+	}
+	v := voice.Get()
+	if v.Busy() {
+		f |= asp.StateVoiceTurn
+	}
+	if v.Listening() {
+		f |= asp.StateListening
+	}
+	if v.Replying() || media.Get().Speaking() {
+		f |= asp.StateReplying
+	}
+	return f
 }

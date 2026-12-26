@@ -7,7 +7,6 @@ import (
 	"image/color"
 	"math"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/HuskerMinion/techo5/echod/internal/lib/fonts"
@@ -54,6 +53,8 @@ type paint struct {
 
 	// glass holds what is behind a raindrop on the glass while it is drawn (weatherfx_glass.go).
 	glass []uint8
+	// picSky is the weather over the pictures of a drawn dashboard (picture_weather.go).
+	picSky picWeather
 	// onBackdrop is drawing the cards that sit on the backdrop, between frostBegin and frostEnd, and
 	// frostPix the backdrop's blur, which they show when the skin's cards are frosted (skin_frost.go).
 	onBackdrop bool
@@ -84,6 +85,7 @@ type paint struct {
 	// slideshow photo while drawing a dashboard whose skin asks for a slideshow background.
 	dashTiles     []dashTile
 	dashContent   int
+	roomsAt       roomShown // the rooms page where it was last drawn (drawn_rooms.go), under zmu
 	bigTiles      bool
 	nameBelow     bool
 	dashSlideshow *image.RGBA
@@ -101,6 +103,7 @@ type paint struct {
 	// captionsAt is where a cue turn's captions were drawn in the frame last drawn, under zmu: empty
 	// while there are none (turn_cue.go).
 	captionsAt image.Rectangle
+	longerAt   image.Rectangle // the sign of longer listening as last drawn, for a tap (turn_longer.go)
 
 	// sNum and sDen scale this screen's fixed sizes against the panel the layout was drawn for. The
 	// Echo Show 5 is that panel and stays 1:1; the Show 8 is 4:3 of it across.
@@ -292,27 +295,10 @@ func (r *paint) width(face font.Face, s string) int {
 	return fonts.MeasureString(face, s).Ceil()
 }
 
-// wrap breaks text into lines no wider than maxW, on spaces; a single word wider than the line is
-// left to overflow rather than split.
+// wrap breaks text into lines no wider than maxW, on spaces, and inside a Japanese run, which has
+// none (wrapBy); a single Latin word wider than the line is left to overflow rather than split.
 func (r *paint) wrap(face font.Face, s string, maxW int) []string {
-	var lines []string
-	var line string
-	for _, word := range strings.Fields(s) {
-		try := word
-		if line != "" {
-			try = line + " " + word
-		}
-		if line != "" && r.width(face, try) > maxW {
-			lines = append(lines, line)
-			line = word
-			continue
-		}
-		line = try
-	}
-	if line != "" {
-		lines = append(lines, line)
-	}
-	return lines
+	return wrapBy(func(t string) int { return r.width(face, t) }, s, maxW)
 }
 
 // shift lightens (positive) or darkens (negative) a color by d per channel.
@@ -789,6 +775,9 @@ func (r *paint) settingRow(card image.Rectangle, top int, row settingRow) {
 		if len(plan.sub) > 0 {
 			row.sub = plan.sub[0]
 		}
+		if plan.stacked {
+			cy = top + plan.controlY
+		}
 	} else {
 		labels, subs = r.wordLines(card, row)
 		row.label, row.sub, labelEnd = r.rowWords(card, row, face)
@@ -845,7 +834,11 @@ func (r *paint) settingRow(card image.Rectangle, top int, row settingRow) {
 		}
 		if row.rowTap {
 			add(whole, partRow)
-			add(image.Rect(x-r.s(14), top, card.Max.X-r.s(8), top+rh), partMain)
+			ctrlTop := top
+			if planned && plan.stacked {
+				ctrlTop = cy - r.s(24)
+			}
+			add(image.Rect(x-r.s(14), ctrlTop, card.Max.X-r.s(8), top+rh), partMain)
 			break
 		}
 		add(whole, partMain) // the whole row flips the switch: a small target otherwise
@@ -854,6 +847,10 @@ func (r *paint) settingRow(card image.Rectangle, top int, row settingRow) {
 	case ctlDays:
 		chipW, chipGap := r.dayChip()
 		x0 := right - 7*chipW - 6*chipGap
+		ctrlTop := top
+		if planned && plan.stacked {
+			ctrlTop = cy - r.s(25)
+		}
 		for i, name := range weekdayInitials() {
 			b := image.Rect(x0+i*(chipW+chipGap), cy-r.s(21), x0+i*(chipW+chipGap)+chipW, cy+r.s(21))
 			ink, rad := cream, r.sf(21)
@@ -867,7 +864,7 @@ func (r *paint) settingRow(card image.Rectangle, top int, row settingRow) {
 			}
 			r.text(fc.button, name, b.Min.X+(chipW-r.width(fc.button, name))/2, cy+r.s(8), ink)
 			if row.id != "" {
-				r.addZone(zone{r: image.Rect(b.Min.X-chipGap/2, top, b.Max.X+chipGap/2, top+rh), kind: zoneRow, id: row.id, part: partDay, opt: i, label: row.label})
+				r.addZone(zone{r: image.Rect(b.Min.X-chipGap/2, ctrlTop, b.Max.X+chipGap/2, top+rh), kind: zoneRow, id: row.id, part: partDay, opt: i, label: row.label})
 			}
 		}
 	case ctlStepper:
@@ -891,7 +888,11 @@ func (r *paint) settingRow(card image.Rectangle, top int, row settingRow) {
 		if row.button != "" {
 			bx := r.pillButton(x-r.s(12), cy, row.button, btnSecondary)
 			add(whole, partMain)
-			add(image.Rect(bx-r.s(6), top, x-r.s(6), top+rh), partExtra)
+			btop := top
+			if planned && plan.stacked {
+				btop = cy - r.s(24) // the words run over this column on a stacked row: a tap on them opens the choice
+			}
+			add(image.Rect(bx-r.s(6), btop, x-r.s(6), top+rh), partExtra)
 			break
 		}
 		add(whole, partMain)
@@ -907,7 +908,11 @@ func (r *paint) settingRow(card image.Rectangle, top int, row settingRow) {
 		if row.rowTap {
 			add(whole, partMain) // the whole row does what its button does
 		}
-		add(image.Rect(x-r.s(8), top+r.s(4), card.Max.X-r.s(12), top+rh-r.s(4)), partMain)
+		ctrlTop := top + r.s(4)
+		if planned && plan.stacked {
+			ctrlTop = cy - r.s(24)
+		}
+		add(image.Rect(x-r.s(8), ctrlTop, card.Max.X-r.s(12), top+rh-r.s(4)), partMain)
 	}
 }
 
@@ -1279,9 +1284,14 @@ func (r *paint) blendAt(x, y int, c color.RGBA, a float64) {
 	if a <= 0 || !(image.Point{x, y}).In(r.dst.Rect) {
 		return
 	}
-	a = math.Min(a, 1)
 	i := r.dst.PixOffset(x, y)
 	p := r.dst.Pix[i : i+4 : i+4]
+	if a >= 1 {
+		// Covered whole, the blend below works out to c itself (c + 0.5, truncated), so it is
+		// written as it is: most of what is blended is inside a shape, not on its edge.
+		p[0], p[1], p[2], p[3] = c.R, c.G, c.B, 255
+		return
+	}
 	p[0] = uint8(float64(p[0])*(1-a) + float64(c.R)*a + 0.5)
 	p[1] = uint8(float64(p[1])*(1-a) + float64(c.G)*a + 0.5)
 	p[2] = uint8(float64(p[2])*(1-a) + float64(c.B)*a + 0.5)
@@ -1328,13 +1338,46 @@ func (r *paint) roundFill(b image.Rectangle, rad float64, top, bottom color.RGBA
 	// Only the corners are worked out a pixel at a time; between them each row is solid. The rows
 	// just outside the top and bottom edges are left alone: no pixel center there is covered.
 	corner := min(int(math.Ceil(rad))+1, b.Dx()/2)
+	// The rows between the curves of the corners (rrDist's qy not positive) cover each pixel by its
+	// column alone: past the straight side, rrDist is qx - rad whatever the row, and inside it, at
+	// most -rad, which with a radius of half a pixel or more is covered whole whatever the row. So
+	// those rows' edges are worked out once, at the first of them, and kept for the rest: the same
+	// coverage, without a square root for each pixel of a card's sides on every row.
+	var keep [2 * 64]float64
+	band := keep[:0]
+	if 2*(corner+2) > len(keep) {
+		band = nil // a corner too large to keep: every row works its own out
+	}
+	banded := false
 	for y := b.Min.Y; y < b.Max.Y; y++ {
 		c := lerp(top, bottom, clamp01((float64(y)-y0)/(y1-y0)))
+		py := float64(y) + 0.5
+		inBand := band != nil && rad >= 0.5 && math.Abs(py-(y0+y1)/2)-((y1-y0)/2-rad) <= 0
+		if inBand && !banded {
+			for x := b.Min.X - 1; x < b.Min.X+corner; x++ {
+				band = append(band, clamp01(0.5-rrDist(float64(x)+0.5, py, x0, y0, x1, y1, rad)))
+			}
+			for x := b.Max.X - corner; x <= b.Max.X; x++ {
+				band = append(band, clamp01(0.5-rrDist(float64(x)+0.5, py, x0, y0, x1, y1, rad)))
+			}
+			banded = true
+		}
+		i := 0
 		for x := b.Min.X - 1; x < b.Min.X+corner; x++ {
-			r.blendAt(x, y, c, clamp01(0.5-rrDist(float64(x)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)))
+			if inBand {
+				r.blendAt(x, y, c, band[i])
+				i++
+				continue
+			}
+			r.blendAt(x, y, c, clamp01(0.5-rrDist(float64(x)+0.5, py, x0, y0, x1, y1, rad)))
 		}
 		for x := b.Max.X - corner; x <= b.Max.X; x++ {
-			r.blendAt(x, y, c, clamp01(0.5-rrDist(float64(x)+0.5, float64(y)+0.5, x0, y0, x1, y1, rad)))
+			if inBand {
+				r.blendAt(x, y, c, band[i])
+				i++
+				continue
+			}
+			r.blendAt(x, y, c, clamp01(0.5-rrDist(float64(x)+0.5, py, x0, y0, x1, y1, rad)))
 		}
 		r.span(y, b.Min.X+corner, b.Max.X-corner, c)
 	}
@@ -1493,27 +1536,91 @@ func (r *paint) aaLine(x0, y0, x1, y1, w float64, c color.RGBA) {
 }
 
 // aaRing is an arc of a circle of radius rad and width w, from angle a0 to a1 (y points down).
+//
+// Only pixels whose centers lie within half a pixel of the band get any coverage, and blendAt leaves
+// the rest alone, so each row is walked only across the band (ringSpans), and a partial arc only over
+// the box round its sector (sectorBox): the same pixels at the same coverage as walking the whole
+// square round the circle, an angle for every one, which on the Spot cost the settings screen's
+// scroll thumb, an arc a quarter of the way round the edge, 140 ms of a 200 ms frame.
 func (r *paint) aaRing(cx, cy, rad, w, a0, a1 float64, c color.RGBA) {
 	full := a1-a0 >= 2*math.Pi-1e-9
-	for y := int(cy - rad - w - 1); y <= int(cy+rad+w+1); y++ {
-		for x := int(cx - rad - w - 1); x <= int(cx+rad+w+1); x++ {
-			px, py := float64(x)+0.5-cx, float64(y)+0.5-cy
-			if !full {
-				a := math.Atan2(py, px)
-				for a < a0 {
-					a += 2 * math.Pi
+	x0, y0 := int(cx-rad-w-1), int(cy-rad-w-1)
+	x1, y1 := int(cx+rad+w+1), int(cy+rad+w+1)
+	// A pixel the ring covers at all has its center nearer than this to the circle; the margin past
+	// the half pixel is slack for the rounding of the spans below, never a pixel more blended.
+	reach := w/2 + 1.5
+	if !full {
+		bx0, by0, bx1, by1 := sectorBox(max(rad-reach, 0), rad+reach, a0, a1)
+		x0, y0 = max(x0, int(math.Floor(cx+bx0))-2), max(y0, int(math.Floor(cy+by0))-2)
+		x1, y1 = min(x1, int(math.Ceil(cx+bx1))+2), min(y1, int(math.Ceil(cy+by1))+2)
+	}
+	for y := y0; y <= y1; y++ {
+		py := float64(y) + 0.5 - cy
+		for _, sp := range ringSpans(cx, py, rad+reach, rad-reach) {
+			for x := max(sp[0], x0); x <= min(sp[1], x1); x++ {
+				px := float64(x) + 0.5 - cx
+				d := math.Abs(math.Hypot(px, py)-rad) - w/2
+				if d >= 0.5 {
+					continue // clamp01(0.5-d) is 0: nothing to blend
 				}
-				for a > a0+2*math.Pi {
-					a -= 2 * math.Pi
+				if !full {
+					a := math.Atan2(py, px)
+					for a < a0 {
+						a += 2 * math.Pi
+					}
+					for a > a0+2*math.Pi {
+						a -= 2 * math.Pi
+					}
+					if a > a1 {
+						continue
+					}
 				}
-				if a > a1 {
-					continue
-				}
+				r.blendAt(x, y, c, clamp01(0.5-d))
 			}
-			d := math.Abs(math.Hypot(px, py)-rad) - w/2
-			r.blendAt(x, y, c, clamp01(0.5-d))
 		}
 	}
+}
+
+// ringSpans is the stretch of the row at py (from the center, y down) that lies between the circles of
+// radius inner and outer about a center at cx: one span where the row passes outside the hole, two
+// where it crosses it (one again if the hole is too narrow for two), none where it misses the ring.
+// Each end is a pixel wide of the exact edge.
+func ringSpans(cx, py, outer, inner float64) [][2]int {
+	if math.Abs(py) >= outer {
+		return nil
+	}
+	xo := math.Sqrt(outer*outer - py*py)
+	left, right := int(math.Floor(cx-xo))-1, int(math.Ceil(cx+xo))+1
+	if inner <= 0 || math.Abs(py) >= inner {
+		return [][2]int{{left, right}}
+	}
+	xi := math.Sqrt(inner*inner - py*py)
+	leftEnd, rightStart := int(math.Ceil(cx-xi))+1, int(math.Floor(cx+xi))-1
+	if leftEnd >= rightStart {
+		// A hole narrower than the slack: the two spans would overlap, and the pixels they share
+		// would be blended twice. They make one span between them.
+		return [][2]int{{left, right}}
+	}
+	return [][2]int{{left, leftEnd}, {rightStart, right}}
+}
+
+// sectorBox bounds the sector from angle a0 to a1 (radians, y down, a1 at most a full turn past a0)
+// between radii inner and outer about the origin: its four corners, and the outer circle wherever
+// the sector crosses one of the axes.
+func sectorBox(inner, outer, a0, a1 float64) (x0, y0, x1, y1 float64) {
+	x0, y0, x1, y1 = math.Inf(1), math.Inf(1), math.Inf(-1), math.Inf(-1)
+	take := func(rr, a float64) {
+		x, y := rr*math.Cos(a), rr*math.Sin(a)
+		x0, y0, x1, y1 = min(x0, x), min(y0, y), max(x1, x), max(y1, y)
+	}
+	for _, a := range []float64{a0, a1} {
+		take(inner, a)
+		take(outer, a)
+	}
+	for k := math.Ceil(a0 / (math.Pi / 2)); k*math.Pi/2 <= a1; k++ {
+		take(outer, k*math.Pi/2)
+	}
+	return x0, y0, x1, y1
 }
 
 func (r *paint) aaDisc(cx, cy, rad float64, c color.RGBA) {

@@ -33,6 +33,8 @@ type cred struct {
 
 // spec is one start of an add-on's program.
 type spec struct {
+	// ID is the add-on's id, as its folder and its catalog entry name it.
+	ID   string
 	Path string
 	Args []string
 	Dir  string
@@ -40,11 +42,24 @@ type spec struct {
 	Cred *cred
 	Out  io.Writer // its standard output and error, both
 
+	// Serve, when not nil, is what the add-on's standard input and output are instead of the
+	// program's own: the Panel runs the add-on as a wasm module and bridges its stdio to the API
+	// this answers (wasm_panel.go). The stream is a ReadWriteCloser because ServePipe asks its Close
+	// to end the connection. MemoryMB is its manifest's memory cap, which on an Echo bounds the
+	// address space and on the Panel bounds the wasm linear memory.
+	Serve    func(io.ReadWriteCloser) error
+	MemoryMB int
+
 	// Limits, for an add-on that does not run as root: at most NProc processes and threads for its user,
 	// and at most AddressMB of address space each (0 for none).
 	NProc     int
 	AddressMB int
 }
+
+// maxModuleMB bounds the size of a wasm module the Panel host will read: the interpreter's own
+// cost grows with the module — measured at about 24 times its size — so an unbounded module is
+// an unbounded daemon. A variable for tests. docs/addons-panel.md.
+var maxModuleMB = 32
 
 // process is a started program.
 type process interface {
@@ -118,15 +133,25 @@ var spawn = func(s spec) (process, error) {
 	go func() {
 		runtime.LockOSThread()
 		noNewPrivs := s.Cred != nil
+		keepLocked := noNewPrivs // a thread changed for good is never handed back: Go retires it with the goroutine
 		if noNewPrivs {
 			if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
 				started <- fmt.Errorf("setting no_new_privs: %w", err)
 				return // the thread stays locked, and goes with the goroutine
 			}
 		}
-		if err := cmd.Start(); err != nil {
+		// The add-on starts at addonNice: nice is per thread and a child takes the level of the thread
+		// that forked it, so this thread is lowered for the fork alone and put back right after.
+		// (getpriority's raw answer is 20 - nice.)
+		raw, perr := unix.Getpriority(unix.PRIO_PROCESS, 0)
+		lowered := perr == nil && unix.Setpriority(unix.PRIO_PROCESS, 0, addonNice) == nil
+		err := cmd.Start()
+		if lowered && unix.Setpriority(unix.PRIO_PROCESS, 0, 20-raw) != nil {
+			keepLocked = true
+		}
+		if err != nil {
 			started <- err
-			if !noNewPrivs {
+			if !keepLocked {
 				runtime.UnlockOSThread()
 			}
 			return
@@ -134,7 +159,7 @@ var spawn = func(s spec) (process, error) {
 		started <- nil
 		p.err = cmd.Wait()
 		close(p.done)
-		if !noNewPrivs {
+		if !keepLocked {
 			runtime.UnlockOSThread()
 		}
 	}()
@@ -145,6 +170,13 @@ var spawn = func(s spec) (process, error) {
 	_ = os.WriteFile("/proc/"+strconv.Itoa(cmd.Process.Pid)+"/oom_score_adj", []byte("900"), 0)
 	return p, nil
 }
+
+// addonNice is the nice level add-ons run at, the threads they start and their children included. The
+// daemon's own work (the speaker above all, see speaker.writeNice) then comes first when an add-on
+// fills the CPU: the Browser playing YouTube in software on a Show 5 2nd gen took all four cores and
+// the speaker ran dry (2026-12-14). An add-on still gets every cycle the daemon leaves idle, which is
+// nearly all of them.
+const addonNice = 10
 
 // stopGrace is how long a stopped add-on has to finish before it is killed.
 var stopGrace = 5 * time.Second

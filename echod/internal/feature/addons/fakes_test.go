@@ -21,6 +21,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/feature/addons/catalog"
 	"github.com/HuskerMinion/techo5/echod/internal/update"
+	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
 
 // The fakes the supervisor is tested with: a clock moved on by hand, programs that start and exit when
@@ -332,11 +333,11 @@ func newRig(t *testing.T) *rig {
 
 	restore := []func(){}
 	swap := func(f func()) { restore = append(restore, f) }
-	oldFetch, oldVerify, oldSpawn, oldDrop, oldChown := fetchSigned, verifySigned, spawn, canDrop, chown
+	oldFetch, oldVerify, oldSpawn, oldStart, oldDrop, oldChown := fetchSigned, verifySigned, spawn, start, canDrop, chown
 	oldMem, oldFree, oldFirst, oldMost, oldLong, oldTrial, oldCheck := memAvailableMB, freeMB, restartFirst, restartMost, ranLong, trialFor, checkEvery
 	oldProc, oldTmp, oldKill, oldDu, oldRead := procDir, tmpDirs, killPID, duMB, readProcs
 	swap(func() {
-		fetchSigned, verifySigned, spawn, canDrop, chown = oldFetch, oldVerify, oldSpawn, oldDrop, oldChown
+		fetchSigned, verifySigned, spawn, start, canDrop, chown = oldFetch, oldVerify, oldSpawn, oldStart, oldDrop, oldChown
 		memAvailableMB, freeMB, restartFirst, restartMost, ranLong, trialFor, checkEvery = oldMem, oldFree, oldFirst, oldMost, oldLong, oldTrial, oldCheck
 		procDir, tmpDirs, killPID, duMB, readProcs = oldProc, oldTmp, oldKill, oldDu, oldRead
 	})
@@ -384,7 +385,7 @@ func newRig(t *testing.T) *rig {
 		}
 		return body, []byte(sig), nil
 	}
-	spawn = r.procs.spawn
+	spawn, start = r.procs.spawn, r.procs.spawn
 	canDrop = func() bool { return true }
 	chown = func(path string, c *cred) {
 		r.mu.Lock()
@@ -472,8 +473,12 @@ func (r *rig) stopRun() {
 
 // manifestFor is the addon.json a version would ship.
 func manifestFor(id string, v catalog.Version) []byte {
+	var cmds []addonapi.Command
+	for _, c := range v.Commands {
+		cmds = append(cmds, addonapi.Command{Name: c})
+	}
 	b, _ := json.Marshal(catalog.Manifest{ID: id, Version: v.Version, Command: []string{id}, Args: []string{"-data", "{state}"},
-		Ports: v.Ports, Root: v.Root, Page: "http://{device}:32501/", MemoryMB: v.MemoryMB})
+		Ports: v.Ports, Root: v.Root, API: v.API, Capabilities: v.Capabilities, Commands: cmds, HARead: v.HARead, HACall: v.HACall, Page: "http://{device}:32501/", MemoryMB: v.MemoryMB})
 	return b
 }
 

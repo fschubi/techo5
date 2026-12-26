@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/zserge/microwakeword"
 	"github.com/zserge/microwakeword/audiofrontend"
@@ -41,8 +42,23 @@ type backend interface {
 	close()
 }
 
+// stopBackend is an optional backend interface for engines (such as vendorBackend) that report a
+// follow-up STOP right after an accepted wake word, off the wake-word scoring path.
+type stopBackend interface {
+	stopped() []string
+}
+
+// endBackend is an optional backend interface for engines (such as vendorBackend) that say when the word
+// just heard ended, so its turn starts there rather than a fixed reach back (#1155).
+type endBackend interface {
+	endedAt(id string) time.Time
+}
+
 // newBackend builds the engine for one of them.
 func newBackend(k wake.Kind) (backend, error) {
+	if k == wake.KindVendor {
+		return newVendorBackend(), nil
+	}
 	if k == wake.KindOpenWakeWord {
 		front, err := oww.New()
 		if err != nil {

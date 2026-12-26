@@ -62,6 +62,7 @@ var (
 		boardAthena:     "Echo Show 8 2nd gen (athena)",
 		boardSkylight:   "Skylight Calendar 15 (150-CAL)",
 		boardThinkSmart: "Lenovo ThinkSmart View (CD-18781Y)",
+		boardSparrow:    "Lenovo Smart Clock (sparrow)",
 	}[Board]
 
 	// DefaultName is the fallback display name when a device has none recorded.
@@ -75,6 +76,7 @@ const (
 	boardAthena     = "athena"
 	boardSkylight   = "skylight"
 	boardThinkSmart = "thinksmart"
+	boardSparrow    = "sparrow"
 
 	// gatingDir is Amazon's own mute driver, amazon-gating, which the 1st gen Show 5 and the Show 8
 	// both carry; the 2nd gen Show 5 has gpio-privacy instead.
@@ -99,6 +101,9 @@ func Crown() bool { return Board == boardCrown }
 
 // Athena is whether this is the 2nd gen Echo Show 8.
 func Athena() bool { return Board == boardAthena }
+
+// Cronos is whether this is the 2nd gen Echo Show 5, on either of its kernels.
+func Cronos() bool { return Board == boardCronos }
 
 // The Skylight hangs on a wall and is read from across a hall: at the layout's own size only its clock
 // could be, the calendar's words coming out about 5 mm tall. Its words start a step larger, and a step
@@ -147,6 +152,9 @@ func Show8() bool { return Crown() || Athena() }
 //
 // The 2nd gen Show 8, the Skylight and the ThinkSmart View come first, from their device trees: none
 // of their kernels names a panel on its command line.
+//
+// TECHO5's 6.18 device trees name the MT8163 board outright ("amazon,checkers"), which is taken over
+// anything the command line says. Amazon's 4.9 trees carry no such name, so nothing changes there.
 func showBoard(cmdline, gating string, compatible []string) string {
 	for _, c := range compatible {
 		if c == athenaCompatible || strings.HasPrefix(c, athenaCompatible+"-") {
@@ -157,6 +165,17 @@ func showBoard(cmdline, gating string, compatible []string) string {
 		}
 		if c == thinkSmartCompatible {
 			return boardThinkSmart
+		}
+		if c == sparrowCompatible {
+			return boardSparrow
+		}
+		switch c {
+		case "amazon," + boardCheckers:
+			return boardCheckers
+		case "amazon," + boardCrown:
+			return boardCrown
+		case "amazon," + boardCronos:
+			return boardCronos
 		}
 	}
 	for _, f := range strings.Fields(cmdline) {

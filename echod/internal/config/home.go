@@ -73,6 +73,13 @@ type Home struct {
 	// "reolink:0", "local"): four at most for a camera, in the order drawn (home_camera_buttons, the
 	// setup page).
 	CameraButtons map[string][]CameraButton `json:"camera_buttons,omitempty"`
+	// AddonCameras are the cameras each add-on may show and take stills of (camera.view), by the add-on's
+	// id: entities as CameraButtons has them, ticked on the add-on's card on the setup page. One that is
+	// not here may show none.
+	AddonCameras map[string][]string `json:"addon_cameras,omitempty"`
+	// AddonListen is the most seconds each add-on may have the device listen on for after an answer
+	// (listen.longer), by its id, chosen on its card: addonapi.DefaultListenLimit for one not here.
+	AddonListen map[string]int `json:"addon_listen,omitempty"`
 
 	// Reolink is a Reolink NVR, Home Hub or camera read directly, for a device with no Home Assistant
 	// to proxy its cameras (feature/home/reolink.go). Its cameras join the list.
@@ -91,6 +98,8 @@ type Home struct {
 	// Glance are Home Assistant entities shown as chips along the foot of the clock page, each only
 	// while it has something to say (feature/home/glance.go), in the order given.
 	Glance []string `json:"glance,omitempty"`
+	// echo-jarvis-os: JarvisTiles are the tiles of the Jarvis Home page (jarvis_home.go).
+	JarvisTiles []JarvisTile `json:"jarvis_tiles,omitempty"`
 
 	// Slideshow is the idle photo slideshow's source and display mode.
 	Slideshow Slideshow `json:"slideshow"`
@@ -170,11 +179,28 @@ type Slideshow struct {
 	// under it unless TopOnly, are shown in a shuffled order unless InOrder.
 	Source string `json:"source,omitempty"`
 
+	// Sources are extra photo sources walked alongside Source into the same slideshow rotation.
+	// Source stays the primary source so existing setups behave unchanged when Sources is empty.
+	Sources []string `json:"sources,omitempty"`
+
 	// TopOnly leaves out the photos in the source's subfolders; InOrder shows them in the source's
 	// own order instead of shuffled. Both off is the default: a library of year and event folders
 	// picked at its top shows all of it, mixed.
 	TopOnly bool `json:"top_only,omitempty"`
 	InOrder bool `json:"in_order,omitempty"`
+
+	// Exclude is folder paths relative to each source left out of the slideshow walk, along with
+	// everything under them. Each path segment may use '*' as a wildcard, matched without regard to
+	// letter case.
+	Exclude []string `json:"exclude,omitempty"`
+
+	// Hidden is photo ids and folder ids hidden from the slideshow by a long press on the screen.
+	// A hidden folder hides everything under it without walking into it.
+	Hidden []string `json:"hidden,omitempty"`
+
+	// Memories enables "On this day" memories: photos from today's date (or this week) in earlier
+	// years shown as collages and singles at the start of the morning and about once an hour.
+	Memories bool `json:"memories,omitempty"`
 
 	// Mode is SlideshowBackground (behind the ordinary idle page, always on), SlideshowScreensaver
 	// (full screen, after IdleMinutes idle), or empty for off.
@@ -212,9 +238,15 @@ type Slideshow struct {
 	// sides, rather than cropped to fill the screen (the default), which cuts off much of a tall photo.
 	WholePhoto bool `json:"whole_photo,omitempty"`
 
-	// Art shows weather art in place of the photos: a landscape the device draws for the weather and
-	// the time of day (display/weather_art.go). Source is kept, for turning it off again.
+	// Art is the older boolean for weather art in place of photos, kept alongside ArtMode so an older
+	// daemon reading this file still sees "instead" as on, and old files with weather_art: true migrate
+	// to SlideshowArtInstead on load.
 	Art bool `json:"weather_art,omitempty"`
+
+	// ArtMode chooses how weather art (display/weather_art.go) is shown: empty for off,
+	// SlideshowArtInstead in place of photos, or SlideshowArtBetween every fifth photo. Source is kept
+	// for turning it back off.
+	ArtMode string `json:"weather_art_mode,omitempty"`
 
 	// Pairs shows two tall photos side by side, each filling half the screen, rather than one with
 	// blurred sides. The Show only: a round screen has no halves.
@@ -232,6 +264,34 @@ type Slideshow struct {
 	ImmichFrom      string `json:"immich_from,omitempty"`
 	ImmichTo        string `json:"immich_to,omitempty"`
 	ImmichPerson    string `json:"immich_person,omitempty"`
+}
+
+// Equal is whether two slideshow settings match. Slideshow holds a slice, so callers compare with
+// Equal instead of ==.
+func (s Slideshow) Equal(o Slideshow) bool {
+	return s.Source == o.Source &&
+		s.TopOnly == o.TopOnly &&
+		s.InOrder == o.InOrder &&
+		s.Mode == o.Mode &&
+		s.Overlay == o.Overlay &&
+		s.OverlayAt == o.OverlayAt &&
+		s.Weather == o.Weather &&
+		s.Countdown == o.Countdown &&
+		s.IdleMinutes == o.IdleMinutes &&
+		s.EverySeconds == o.EverySeconds &&
+		s.WholePhoto == o.WholePhoto &&
+		s.Art == o.Art &&
+		s.ArtMode == o.ArtMode &&
+		s.Pairs == o.Pairs &&
+		s.Caption == o.Caption &&
+		s.ImmichFavorites == o.ImmichFavorites &&
+		s.ImmichFrom == o.ImmichFrom &&
+		s.ImmichTo == o.ImmichTo &&
+		s.ImmichPerson == o.ImmichPerson &&
+		s.Memories == o.Memories &&
+		slices.Equal(s.Exclude, o.Exclude) &&
+		slices.Equal(s.Sources, o.Sources) &&
+		slices.Equal(s.Hidden, o.Hidden)
 }
 
 // PhotoDay is the form ImmichFrom and ImmichTo are kept in.
@@ -342,6 +402,33 @@ const (
 	SlideshowBackground  = "background"  // behind the ordinary idle page, always on
 	SlideshowScreensaver = "screensaver" // full screen, after idle
 )
+
+// The slideshow's weather art modes (Slideshow.ArtMode). Empty is off.
+const (
+	SlideshowArtInstead = "instead" // in place of photos, as the old weather_art boolean did
+	SlideshowArtBetween = "between" // every fifth photo, for one photo's interval
+)
+
+// WeatherArtMode returns the active weather art choice: empty for off, SlideshowArtInstead, or
+// SlideshowArtBetween. An unmigrated Art: true reads as SlideshowArtInstead.
+func (s Slideshow) WeatherArtMode() string {
+	switch s.ArtMode {
+	case SlideshowArtInstead, SlideshowArtBetween:
+		return s.ArtMode
+	}
+	if s.Art {
+		return SlideshowArtInstead
+	}
+	return ""
+}
+
+// migrateSlideshowArt lifts an old weather_art: true into ArtMode on load so upgraded devices stay
+// on "instead" without needing a manual change.
+func (c *Config) migrateSlideshowArt() {
+	if c.Home.Slideshow.Art && c.Home.Slideshow.ArtMode == "" {
+		c.Home.Slideshow.ArtMode = SlideshowArtInstead
+	}
+}
 
 // The screensaver's clock/date overlay. Empty is the normal, full-size clock.
 const (
@@ -549,6 +636,44 @@ func (w HomeWriter) CameraButtons(camera string, buttons []CameraButton) error {
 	})
 }
 
+// AddonListen sets the most seconds add-on id may have the device listen on for; 0 forgets its choice.
+func (w HomeWriter) AddonListen(id string, seconds int) error {
+	return w.st.Update(func(c *Config) {
+		m := maps.Clone(c.Home.AddonListen)
+		if seconds == 0 {
+			delete(m, id)
+		} else {
+			if m == nil {
+				m = map[string]int{}
+			}
+			m[id] = seconds
+		}
+		if len(m) == 0 {
+			m = nil
+		}
+		c.Home.AddonListen = m
+	})
+}
+
+// AddonCameras sets the cameras add-on id may show; none takes them all away.
+func (w HomeWriter) AddonCameras(id string, cameras []string) error {
+	return w.st.Update(func(c *Config) {
+		m := maps.Clone(c.Home.AddonCameras)
+		if len(cameras) == 0 {
+			delete(m, id)
+		} else {
+			if m == nil {
+				m = map[string][]string{}
+			}
+			m[id] = slices.Clone(cameras)
+		}
+		if len(m) == 0 {
+			m = nil
+		}
+		c.Home.AddonCameras = m
+	})
+}
+
 // AllCameraButtons sets every camera's buttons at once (the setup page): a camera left out has none.
 func (w HomeWriter) AllCameraButtons(all map[string][]CameraButton) error {
 	return w.st.Update(func(c *Config) {
@@ -567,6 +692,9 @@ func (w HomeWriter) AllCameraButtons(all map[string][]CameraButton) error {
 }
 
 func (w HomeWriter) Slideshow(s Slideshow) error {
+	s.Exclude = slices.Clone(s.Exclude)
+	s.Sources = slices.Clone(s.Sources)
+	s.Hidden = slices.Clone(s.Hidden)
 	return w.st.Update(func(c *Config) { c.Home.Slideshow = s })
 }
 

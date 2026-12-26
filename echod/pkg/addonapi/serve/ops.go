@@ -20,63 +20,82 @@ import (
 // needs is the capability each op needs. hello needs none; command.reply needs commands, as only a
 // command event asks for one.
 var needs = map[string]string{
-	addonapi.OpCommandReply:  addonapi.CapCommands,
-	addonapi.OpEventFire:     addonapi.CapEvents,
-	addonapi.OpSpeak:         addonapi.CapSpeak,
-	addonapi.OpSpeakCancel:   addonapi.CapSpeak,
-	addonapi.OpSoundPlay:     addonapi.CapSound,
-	addonapi.OpToneSet:       addonapi.CapSoundTone,
-	addonapi.OpToneClear:     addonapi.CapSoundTone,
-	addonapi.OpTimerStart:    addonapi.CapTimers,
-	addonapi.OpTimerCancel:   addonapi.CapTimers,
-	addonapi.OpTimerList:     addonapi.CapTimers,
-	addonapi.OpAwakeHold:     addonapi.CapKeepAwake,
-	addonapi.OpAwakeRenew:    addonapi.CapKeepAwake,
-	addonapi.OpAwakeRelease:  addonapi.CapKeepAwake,
-	addonapi.OpSettingsGet:   addonapi.CapSettings,
-	addonapi.OpSettingsReply: addonapi.CapSettings,
-	addonapi.OpEntitySet:     addonapi.CapEntities,
-	addonapi.OpMediaPlay:     addonapi.CapMedia,
-	addonapi.OpMediaPause:    addonapi.CapMedia,
-	addonapi.OpMediaResume:   addonapi.CapMedia,
-	addonapi.OpMediaStop:     addonapi.CapMedia,
-	addonapi.OpMediaStatus:   addonapi.CapMedia,
-	addonapi.OpRadioList:     addonapi.CapRadioControl,
-	addonapi.OpRadioPlay:     addonapi.CapRadioControl,
-	addonapi.OpRadioStop:     addonapi.CapRadioControl,
-	addonapi.OpRadioStatus:   addonapi.CapRadioControl,
-	addonapi.OpSceneSet:      addonapi.CapScreen,
-	addonapi.OpScenePatch:    addonapi.CapScreen,
-	addonapi.OpScreenOpen:    addonapi.CapScreen,
-	addonapi.OpScreenHold:    addonapi.CapScreenHold,
-	addonapi.OpScreenRelease: addonapi.CapScreenHold,
-	addonapi.OpScreenClose:   addonapi.CapScreen,
-	addonapi.OpCardClear:     addonapi.CapScreen,
-	addonapi.OpImagePut:      addonapi.CapScreen,
-	addonapi.OpImageDrop:     addonapi.CapScreen,
-	addonapi.OpPanelTake:     addonapi.CapPanel,
-	addonapi.OpPanelRelease:  addonapi.CapPanel,
-	addonapi.OpVoiceStatus:   addonapi.CapVoiceEvents,
-	addonapi.OpHAGet:         addonapi.CapHARead,
-	addonapi.OpHACall:        addonapi.CapHACall,
-	addonapi.OpTurnFrame:     addonapi.CapTurnStyle,
-	addonapi.OpTurnPack:      addonapi.CapTurnStyle,
-	addonapi.OpTurnClear:     addonapi.CapTurnStyle,
-	addonapi.OpSkinFile:      addonapi.CapScreenSkin,
-	addonapi.OpSkinPack:      addonapi.CapScreenSkin,
-	addonapi.OpSkinClear:     addonapi.CapScreenSkin,
-	addonapi.OpFaceStatus:    addonapi.CapScreenFace,
-	addonapi.OpLibraryStatus: addonapi.CapLibraryRead,
-	addonapi.OpLibraryList:   addonapi.CapLibraryRead,
-	addonapi.OpLibraryStat:   addonapi.CapLibraryRead,
-	addonapi.OpLibraryOpen:   addonapi.CapLibraryRead,
-	addonapi.OpLibraryClose:  addonapi.CapLibraryRead,
-	addonapi.OpLibraryForget: addonapi.CapLibraryRead,
-	addonapi.OpDeviceStatus:  addonapi.CapDeviceState,
-	addonapi.OpAlarmsList:    addonapi.CapAlarmsRead,
-	addonapi.OpMicStart:      addonapi.CapMicListen,
-	addonapi.OpMicStop:       addonapi.CapMicListen,
-	addonapi.OpMicStatus:     addonapi.CapMicListen,
+	addonapi.OpCommandReply:       addonapi.CapCommands,
+	addonapi.OpEventFire:          addonapi.CapEvents,
+	addonapi.OpSpeak:              addonapi.CapSpeak,
+	addonapi.OpSpeakCancel:        addonapi.CapSpeak,
+	addonapi.OpSoundPlay:          addonapi.CapSound,
+	addonapi.OpToneSet:            addonapi.CapSoundTone,
+	addonapi.OpToneClear:          addonapi.CapSoundTone,
+	addonapi.OpVolumeSet:          addonapi.CapVolumeSet,
+	addonapi.OpButtonsClaim:       addonapi.CapButtonsClaim,
+	addonapi.OpTimerStart:         addonapi.CapTimers,
+	addonapi.OpTimerCancel:        addonapi.CapTimers,
+	addonapi.OpTimerList:          addonapi.CapTimers,
+	addonapi.OpAwakeHold:          addonapi.CapKeepAwake,
+	addonapi.OpAwakeRenew:         addonapi.CapKeepAwake,
+	addonapi.OpAwakeRelease:       addonapi.CapKeepAwake,
+	addonapi.OpSettingsGet:        addonapi.CapSettings,
+	addonapi.OpSettingsReply:      addonapi.CapSettings,
+	addonapi.OpEntitySet:          addonapi.CapEntities,
+	addonapi.OpMediaPlay:          addonapi.CapMedia,
+	addonapi.OpMediaPause:         addonapi.CapMedia,
+	addonapi.OpMediaResume:        addonapi.CapMedia,
+	addonapi.OpMediaStop:          addonapi.CapMedia,
+	addonapi.OpMediaStatus:        addonapi.CapMedia,
+	addonapi.OpNowPlayingSet:      addonapi.CapNowPlaying,
+	addonapi.OpTransportReply:     addonapi.CapNowPlaying,
+	addonapi.OpRadioList:          addonapi.CapRadioControl,
+	addonapi.OpRadioPlay:          addonapi.CapRadioControl,
+	addonapi.OpRadioStop:          addonapi.CapRadioControl,
+	addonapi.OpRadioStatus:        addonapi.CapRadioControl,
+	addonapi.OpSceneSet:           addonapi.CapScreen,
+	addonapi.OpScenePatch:         addonapi.CapScreen,
+	addonapi.OpScreenOpen:         addonapi.CapScreen,
+	addonapi.OpScreenHold:         addonapi.CapScreenHold,
+	addonapi.OpScreenRelease:      addonapi.CapScreenHold,
+	addonapi.OpScreenClose:        addonapi.CapScreen,
+	addonapi.OpCardClear:          addonapi.CapScreen,
+	addonapi.OpImagePut:           addonapi.CapScreen,
+	addonapi.OpImageDrop:          addonapi.CapScreen,
+	addonapi.OpPanelTake:          addonapi.CapPanel,
+	addonapi.OpPanelRelease:       addonapi.CapPanel,
+	addonapi.OpVideoStreamOpen:    addonapi.CapVideoStream,
+	addonapi.OpVideoStreamControl: addonapi.CapVideoStream,
+	addonapi.OpVideoStreamClose:   addonapi.CapVideoStream,
+	addonapi.OpVoiceStatus:        addonapi.CapVoiceEvents,
+	addonapi.OpHAGet:              addonapi.CapHARead,
+	addonapi.OpHACall:             addonapi.CapHACall,
+	addonapi.OpAnswerCall:         addonapi.CapAnswerControl,
+	addonapi.OpTurnFrame:          addonapi.CapTurnStyle,
+	addonapi.OpTurnPack:           addonapi.CapTurnStyle,
+	addonapi.OpTurnClear:          addonapi.CapTurnStyle,
+	addonapi.OpSkinFile:           addonapi.CapScreenSkin,
+	addonapi.OpSkinPack:           addonapi.CapScreenSkin,
+	addonapi.OpSkinClear:          addonapi.CapScreenSkin,
+	addonapi.OpFaceStatus:         addonapi.CapScreenFace,
+	addonapi.OpLibraryStatus:      addonapi.CapLibraryRead,
+	addonapi.OpLibraryList:        addonapi.CapLibraryRead,
+	addonapi.OpLibraryStat:        addonapi.CapLibraryRead,
+	addonapi.OpLibraryOpen:        addonapi.CapLibraryRead,
+	addonapi.OpLibraryClose:       addonapi.CapLibraryRead,
+	addonapi.OpLibraryForget:      addonapi.CapLibraryRead,
+	addonapi.OpDeviceStatus:       addonapi.CapDeviceState,
+	addonapi.OpAlarmsList:         addonapi.CapAlarmsRead,
+	addonapi.OpWeatherGet:         addonapi.CapWeatherRead,
+	addonapi.OpCalendarGet:        addonapi.CapCalendarRead,
+	addonapi.OpCameraList:         addonapi.CapCameraView,
+	addonapi.OpCameraOpen:         addonapi.CapCameraView,
+	addonapi.OpCameraStill:        addonapi.CapCameraView,
+	addonapi.OpCameraClose:        addonapi.CapCameraView,
+	addonapi.OpUploadsList:        addonapi.CapSoundUpload,
+	addonapi.OpMicStart:           addonapi.CapMicListen,
+	addonapi.OpMicStop:            addonapi.CapMicListen,
+	addonapi.OpMicStatus:          addonapi.CapMicListen,
+	addonapi.OpWakeRegister:       addonapi.CapWakeDetect,
+	addonapi.OpWakeUnregister:     addonapi.CapWakeDetect,
+	addonapi.OpWakeStatus:         addonapi.CapWakeDetect,
+	addonapi.OpWakeReport:         addonapi.CapWakeDetect,
 }
 
 func bad(format string, a ...any) error {
@@ -127,10 +146,18 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		if err := args(req, &r); err != nil {
 			return nil, err
 		}
-		if utf8.RuneCountInString(r.Text) > addonapi.MaxAnswer {
+		if utf8.RuneCountInString(r.Text) > addonapi.MaxAnswer && !s.longAnswer(c.a, r.Call) {
 			return nil, addonapi.Errorf(addonapi.CodeTooLarge, "an answer is at most %d characters", addonapi.MaxAnswer)
 		}
-		if !s.answer(c.a, r.Call, false, r) {
+		if r.ListenSeconds != 0 {
+			if !g.Has(addonapi.CapListenLonger) {
+				return nil, addonapi.Errorf(addonapi.CodeDenied, "listen_seconds needs the %s capability, which this add-on was not granted", addonapi.CapListenLonger)
+			}
+			if r.ListenSeconds < 1 || r.ListenSeconds > addonapi.MaxListenSeconds {
+				return nil, bad("listen_seconds is 1 to %d", addonapi.MaxListenSeconds)
+			}
+		}
+		if !s.answer(c.a, r.Call, addonapi.OpCommandReply, r) {
 			return nil, bad("no command is waiting for call %d", r.Call)
 		}
 		return nil, nil
@@ -143,8 +170,39 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		if utf8.RuneCountInString(r.Text) > addonapi.MaxTestAnswer {
 			return nil, addonapi.Errorf(addonapi.CodeTooLarge, "a test's answer is at most %d characters", addonapi.MaxTestAnswer)
 		}
-		if !s.answer(c.a, r.Call, true, addonapi.CommandReply(r)) {
+		if !s.answer(c.a, r.Call, addonapi.OpSettingsReply, addonapi.CommandReply{Call: r.Call, OK: r.OK, Text: r.Text}) {
 			return nil, bad("no test is waiting for call %d", r.Call)
+		}
+		return nil, nil
+
+	case addonapi.OpNowPlayingSet:
+		var n addonapi.NowPlaying
+		if err := args(req, &n); err != nil {
+			return nil, err
+		}
+		// The names are a file's tags, shown on the screen and to Home Assistant: cleaned, not refused.
+		for _, v := range []*string{&n.Source, &n.Title, &n.Artist, &n.Album} {
+			*v = addonapi.StripHidden(*v)
+		}
+		if err := checkNowPlaying(n); err != nil {
+			return nil, err
+		}
+		s.mu.Lock()
+		ok := c.a.tracks.take(s.Now())
+		s.mu.Unlock()
+		if !ok {
+			s.strike(c.a)
+			return nil, addonapi.Errorf(addonapi.CodeRateLimited, "nowplaying.set at most %d times a second", addonapi.NowPlayingSetsPerSecond)
+		}
+		return nil, s.nowPlayingSet(c, n)
+
+	case addonapi.OpTransportReply:
+		var r addonapi.TransportReply
+		if err := args(req, &r); err != nil {
+			return nil, err
+		}
+		if !s.answer(c.a, r.Call, addonapi.OpTransportReply, addonapi.CommandReply{Call: r.Call, OK: r.OK}) {
+			return nil, bad("no transport command is waiting for call %d", r.Call)
 		}
 		return nil, nil
 
@@ -371,6 +429,8 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		return s.imageOp(c.a, req)
 	case addonapi.OpPanelTake, addonapi.OpPanelRelease:
 		return s.panelOp(c, req)
+	case addonapi.OpVideoStreamOpen, addonapi.OpVideoStreamControl, addonapi.OpVideoStreamClose:
+		return s.videoStreamOp(c, req)
 	case addonapi.OpTurnFrame, addonapi.OpTurnPack, addonapi.OpTurnClear:
 		return s.turnOp(c.a, req)
 	case addonapi.OpSkinFile, addonapi.OpSkinPack, addonapi.OpSkinClear:
@@ -379,8 +439,14 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		return s.faceOp(c.a, req)
 	case addonapi.OpRadioList, addonapi.OpRadioPlay, addonapi.OpRadioStop, addonapi.OpRadioStatus:
 		return s.radioOp(c.a, req)
+	case addonapi.OpCameraList, addonapi.OpCameraOpen, addonapi.OpCameraStill, addonapi.OpCameraClose:
+		return s.cameraOp(c.a, req)
 	case addonapi.OpToneSet, addonapi.OpToneClear:
 		return s.toneOp(c, req)
+	case addonapi.OpVolumeSet:
+		return s.volumeOp(c, req)
+	case addonapi.OpButtonsClaim:
+		return s.claimOp(c, req)
 
 	case addonapi.OpDeviceStatus:
 		if err := args(req, &addonapi.None{}); err != nil {
@@ -394,6 +460,24 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		}
 		return s.alarmsList()
 
+	case addonapi.OpWeatherGet:
+		if err := args(req, &addonapi.None{}); err != nil {
+			return nil, err
+		}
+		return s.weatherGet()
+
+	case addonapi.OpCalendarGet:
+		if err := args(req, &addonapi.None{}); err != nil {
+			return nil, err
+		}
+		return s.calendarGet()
+
+	case addonapi.OpUploadsList:
+		if err := args(req, &addonapi.None{}); err != nil {
+			return nil, err
+		}
+		return s.uploadsList(c.a)
+
 	case addonapi.OpVoiceStatus:
 		if err := args(req, &addonapi.None{}); err != nil {
 			return nil, err
@@ -401,11 +485,15 @@ func (s *Server) handle(c *conn, req addonapi.Request) (any, error) {
 		return s.voiceStatus(), nil
 	case addonapi.OpHAGet, addonapi.OpHACall:
 		return s.haOp(c, req)
+	case addonapi.OpAnswerCall:
+		return s.answerOp(c, req)
 	case addonapi.OpLibraryStatus, addonapi.OpLibraryList, addonapi.OpLibraryStat,
 		addonapi.OpLibraryOpen, addonapi.OpLibraryClose, addonapi.OpLibraryForget:
 		return s.libraryOp(c, req)
 	case addonapi.OpMicStart, addonapi.OpMicStop, addonapi.OpMicStatus:
 		return s.micOp(c, req)
+	case addonapi.OpWakeRegister, addonapi.OpWakeUnregister, addonapi.OpWakeStatus, addonapi.OpWakeReport:
+		return s.wakeOp(c, req)
 	}
 	return nil, addonapi.Errorf(addonapi.CodeUnknownOp, "there is no op %q at API level %d", req.Op, addonapi.Version)
 }
@@ -466,8 +554,14 @@ func (s *Server) sayAll(a *addon) {
 // sound plays one of the fixed sounds, or a WAV of the add-on's own files.
 func (s *Server) sound(a *addon, so addonapi.Sound) error {
 	g := a.grant
-	if (so.Name == "") == (so.File == "") {
-		return bad("sound.play names one of %s, or one of the add-on's files", strings.Join(addonapi.Sounds, ", "))
+	named := 0
+	for _, n := range []string{so.Name, so.File, so.Upload} {
+		if n != "" {
+			named++
+		}
+	}
+	if named != 1 {
+		return bad("sound.play names one of %s, one of the add-on's files, or one sound uploaded for it", strings.Join(addonapi.Sounds, ", "))
 	}
 	if s.Device.Quiet() {
 		return addonapi.Errorf(addonapi.CodeBusy, "it is quiet hours on this device")
@@ -485,6 +579,15 @@ func (s *Server) sound(a *addon, so addonapi.Sound) error {
 		w, err := readWAV(filepath.Join(g.BinDir, so.File))
 		if err != nil {
 			return bad("%v", err)
+		}
+		wav = &w
+	}
+	if so.Upload != "" {
+		// Only a name in its own uploads folder, which only the device writes, read again here through no
+		// link (uploads.go).
+		w, err := uploadedWAV(g, so.Upload)
+		if err != nil {
+			return err
 		}
 		wav = &w
 	}
@@ -668,10 +771,10 @@ func (s *Server) Awake() bool {
 
 // answer hands a reply to the call waiting for it, when it is a call of that kind: a command's reply
 // cannot answer a settings test, which is held to a shorter answer, nor the other way round.
-func (s *Server) answer(a *addon, call uint64, test bool, r addonapi.CommandReply) bool {
+func (s *Server) answer(a *addon, call uint64, op string, r addonapi.CommandReply) bool {
 	s.mu.Lock()
 	p, ok := a.calls[call]
-	ok = ok && p.test == test
+	ok = ok && p.op == op
 	if ok {
 		delete(a.calls, call)
 	}
@@ -680,6 +783,14 @@ func (s *Server) answer(a *addon, call uint64, test bool, r addonapi.CommandRepl
 		p.ch <- r
 	}
 	return ok
+}
+
+// longAnswer is whether call is the assistant's, whose answer may be longer than Home Assistant's.
+func (s *Server) longAnswer(a *addon, call uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p, ok := a.calls[call]
+	return ok && p.long
 }
 
 // timerToken takes one of the add-on's timer.start and timer.cancel tokens: each writes nothing to
@@ -722,8 +833,8 @@ func (s *Server) first(id string) (*addon, *conn) {
 }
 
 // ask sends an event to the add-on's first connection and waits for its reply, as a command or a test
-// does, until ctx ends.
-func (s *Server) ask(ctx context.Context, id, event string, test bool, data func(call uint64) any) (addonapi.CommandReply, error) {
+// does, until ctx ends. long lets the answer be past addonapi.MaxAnswer.
+func (s *Server) ask(ctx context.Context, id, event, op string, long bool, data func(call uint64) any) (addonapi.CommandReply, error) {
 	a, c := s.first(id)
 	if c == nil {
 		return addonapi.CommandReply{}, errNotRunning(id)
@@ -732,7 +843,7 @@ func (s *Server) ask(ctx context.Context, id, event string, test bool, data func
 	s.mu.Lock()
 	a.nextCall++
 	call := a.nextCall
-	a.calls[call] = &pending{ch: ch, test: test}
+	a.calls[call] = &pending{ch: ch, op: op, long: long}
 	s.mu.Unlock()
 	c.send(addonapi.Event{Event: event, Data: mustJSON(data(call))})
 	select {
@@ -759,48 +870,97 @@ func mustJSON(v any) json.RawMessage {
 
 // Command calls one of an add-on's commands, checked against its declaration. With wait it waits,
 // until ctx ends, for the add-on's answer, which it returns; without, it returns once the command is
-// sent. from is "action" or "button".
+// sent. from is "action", "button" or, through Assistant, addonapi.FromAssistant.
 func (s *Server) Command(ctx context.Context, id, name string, args map[string]any, from string, wait bool) (string, error) {
+	r, err := s.command(ctx, id, name, args, from, wait)
+	return r.Text, err
+}
+
+// command is Command with the whole of the answer.
+func (s *Server) command(ctx context.Context, id, name string, args map[string]any, from string, wait bool) (addonapi.CommandReply, error) {
+	var none addonapi.CommandReply
 	g, ok := s.Grant(id)
 	if !ok {
-		return "", errNotRunning(id)
+		return none, errNotRunning(id)
 	}
 	if !g.Has(addonapi.CapCommands) {
-		return "", addonapi.Errorf(addonapi.CodeDenied, "the add-on %s has no commands", id)
+		return none, addonapi.Errorf(addonapi.CodeDenied, "the add-on %s has no commands", id)
 	}
 	cmd, ok := addonapi.FindCommand(g.Commands, name)
 	if !ok {
-		return "", bad("the add-on %s has no command %q", id, name)
+		return none, bad("the add-on %s has no command %q", id, name)
 	}
 	args = cmd.CoerceArgs(args)
 	if err := cmd.CheckArgs(args); err != nil {
-		return "", bad("%v", err)
+		return none, bad("%v", err)
 	}
-	// Home Assistant asked something of the add-on: for a moment it may bring its page up or hold the
-	// screen (screen.open, screen.hold).
-	s.homeAsked(id)
+	assistant := from == addonapi.FromAssistant
+	if assistant {
+		s.assistantAsked(id)
+	} else {
+		// Home Assistant asked something of the add-on: for a moment it may bring its page up or hold the
+		// screen (screen.open, screen.hold).
+		s.homeAsked(id)
+	}
 	if !wait {
 		_, c := s.first(id)
 		if c == nil {
-			return "", errNotRunning(id)
+			return none, errNotRunning(id)
 		}
 		c.send(addonapi.Event{Event: addonapi.EventCommand, Data: mustJSON(addonapi.CommandEvent{Command: name, Args: args, From: from})})
-		return "", nil
+		return none, nil
 	}
-	r, err := s.ask(ctx, id, addonapi.EventCommand, false, func(call uint64) any {
+	r, err := s.ask(ctx, id, addonapi.EventCommand, addonapi.OpCommandReply, assistant, func(call uint64) any {
 		return addonapi.CommandEvent{Call: call, Command: name, Args: args, From: from}
 	})
 	if err != nil {
-		return "", err
+		return none, err
+	}
+	if assistant && len(r.Text) > addonapi.MaxAssistantAnswer {
+		r.Text = strings.ToValidUTF8(r.Text[:addonapi.MaxAssistantAnswer], "")
 	}
 	if !r.OK {
 		why := r.Text
 		if why == "" {
 			why = "it did not work"
 		}
-		return "", fmt.Errorf("%s: %s", id, why)
+		return none, fmt.Errorf("%s: %s", id, why)
 	}
-	return r.Text, nil
+	return r, nil
+}
+
+// Assistant is Command for the device's voice assistant: only a command the add-on gives it, and one at a
+// time, a call it stopped waiting for no longer counted.
+func (s *Server) Assistant(ctx context.Context, id, name string, args map[string]any) (string, error) {
+	r, err := s.AssistantAnswer(ctx, id, name, args)
+	return r.Text, err
+}
+
+// AssistantAnswer is Assistant with the whole of the answer: its words, and how long the add-on asks the
+// device to go on listening after them.
+func (s *Server) AssistantAnswer(ctx context.Context, id, name string, args map[string]any) (addonapi.CommandReply, error) {
+	var none addonapi.CommandReply
+	s.mu.Lock()
+	a := s.addons[id]
+	switch {
+	case a == nil:
+		s.mu.Unlock()
+		return none, errNotRunning(id)
+	case !a.grant.Has(addonapi.CapAssistant) || !slices.Contains(a.grant.Assistant, name):
+		s.mu.Unlock()
+		return none, addonapi.Errorf(addonapi.CodeDenied, "the add-on %s does not give the assistant a command %q", id, name)
+	case a.assisting:
+		s.mu.Unlock()
+		return none, addonapi.Errorf(addonapi.CodeBusy, "the add-on %s is still working on the last command", id)
+	}
+	a.assisting = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		a.assisting = false
+		s.mu.Unlock()
+	}()
+	return s.command(ctx, id, name, args, addonapi.FromAssistant, true)
 }
 
 // Test asks an add-on whether the settings in the form work: ok, or why not.
@@ -812,7 +972,7 @@ func (s *Server) Test(ctx context.Context, id string, values map[string]any) (bo
 	if !g.Has(addonapi.CapSettings) || g.Settings == nil || !g.Settings.Test {
 		return false, "", addonapi.Errorf(addonapi.CodeDenied, "the add-on %s has no settings test", id)
 	}
-	r, err := s.ask(ctx, id, addonapi.EventSettingsTest, true, func(call uint64) any {
+	r, err := s.ask(ctx, id, addonapi.EventSettingsTest, addonapi.OpSettingsReply, false, func(call uint64) any {
 		return addonapi.SettingsTest{Call: call, Values: values}
 	})
 	if err != nil {
@@ -823,12 +983,20 @@ func (s *Server) Test(ctx context.Context, id string, values map[string]any) (bo
 
 // EntityCommand tells an add-on Home Assistant set one of its entities or pressed one of its buttons.
 // A switch turned on or off from Home Assistant is Home Assistant asking the add-on, so for a moment
-// it may bring its page up or hold the screen (screen.open, screen.hold), as a command allows.
+// it may bring its page up or hold the screen (screen.open, screen.hold), as a command allows. A text
+// set from Home Assistant allows bringing the page up, and never holding the screen.
 func (s *Server) EntityCommand(id string, ev addonapi.EntityCommand) {
 	if g, ok := s.Grant(id); ok {
-		if ent, found := addonapi.FindEntity(g.Entities, ev.ID); found && ent.Domain == addonapi.DomainSwitch {
-			if _, isBool := ev.State.(bool); isBool {
-				s.homeAsked(id)
+		if ent, found := addonapi.FindEntity(g.Entities, ev.ID); found {
+			switch ev.State.(type) {
+			case bool:
+				if ent.Domain == addonapi.DomainSwitch {
+					s.homeAsked(id)
+				}
+			case string:
+				if ent.Domain == addonapi.DomainText {
+					s.textAsked(id)
+				}
 			}
 		}
 	}

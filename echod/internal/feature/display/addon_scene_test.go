@@ -27,9 +27,12 @@ type fakeHost struct {
 	scenes  map[string]hostScene // by id and where: "meals/page"
 	images  map[string][]byte    // by name
 	holding string
+	listens bool // its add-ons hold listen.longer
 	calls   []string
 	revs    []uint64 // the revisions taps were sent with
 }
+
+func (h *fakeHost) ListensLonger(string) bool { return h.listens }
 
 func (h *fakeHost) note(s string) { h.mu.Lock(); h.calls = append(h.calls, s); h.mu.Unlock() }
 
@@ -129,6 +132,9 @@ func (h *fakeHost) PanelTouch(id string, finger int, phase string, x, y int) boo
 func (h *fakeHost) PanelInput(id string, inputs []addonapi.PanelInput) bool {
 	h.note(fmt.Sprintf("panel-input %s %d", id, len(inputs)))
 	return true
+}
+func (h *fakeHost) VideoStreamTap(id string) {
+	h.note("video-stream-tap " + id)
 }
 func (h *fakeHost) setHolding(id string) {
 	h.mu.Lock()

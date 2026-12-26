@@ -56,7 +56,7 @@ views:
                 name: CPU
               - entity: sensor.kitchen_echo_cpu_usage
                 name: CPU usage
-              - entity: sensor.kitchen_echo_wake_word_load
+              - entity: sensor.kitchen_echo_microphone_wake_word_load
                 name: Wake word
               - entity: sensor.kitchen_echo_memory_available
                 name: Memory
@@ -89,6 +89,17 @@ Fire OS's setup; a current one uses the bootloader message the unlock's bootload
 such window. Run
 `python3 tools/update-boot.py --serial <serial> --address <address>` from the techo5-dot repo, with SSH
 switched on, to bring it up to date. It keeps the slots, the settings and the Home Assistant key.
+
+On an Echo Dot 5th gen, **Board temperature (near room)** reads the board's `ap_ntc0` thermistor raw,
+updated about once a minute and disabled by default. It tracks the room closely while idle, but reads
+above room temperature by an offset that differs per unit and runs a bit high for about an hour and a
+half after music plays. To estimate room temperature, enable the entity on the device's page in Home
+Assistant, measure the offset against a thermometer next to the Dot, and subtract it in a Home
+Assistant template sensor (**Settings → Devices & services → Helpers → Create helper → Template →
+Sensor**, for example
+`{% set t = states('sensor.kitchen_echo_board_temperature_near_room') | float(none) %}{{ (t - 5.5) | round(1) if t is not none else none }}`,
+with device class **Temperature** and unit **°C**; the `none` keeps the helper unknown while the
+Dot is restarting instead of logging an error).
 
 Three more come from the eMMC, the soldered flash that is the first part of an old Echo to wear out.
 **Flash life used** is the chip's own estimate of how much of its rated life is gone, in steps of ten
@@ -161,8 +172,10 @@ its settings grouped by section, and change them. It also has:
 
 - **All devices.** Turn it on and each change you make to the selected device is copied to every other
   device that has that setting. Settings that belong to one device are never copied: microphone mute,
-  screen power, the LED ring, Bluetooth, SSH and web access, Drop In and talking through cameras,
-  AirPlay, Spotify Connect and DLNA, and the update channel and automatic updates.
+  screen power, the LED ring, Bluetooth, SSH, web access and the settings lock, Drop In and talking
+  through cameras, AirPlay, Spotify Connect, DLNA and Sendspin, which dashboard to show, what Now
+  Playing follows, the media sleep timer, the update channel and automatic updates, and Minimum CPU
+  cores.
 - **Copy all to others.** Copies every copyable setting from the selected device to the rest.
 - **Update all** and **Check all for updates.**
 - A **Compare** page with one table per section that marks the settings that differ between devices.

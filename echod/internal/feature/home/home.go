@@ -82,6 +82,10 @@ type Radio struct {
 	// Followed is another of Home Assistant's players on the page (follow.go): its buttons go to it,
 	// and Done puts it away rather than stopping it.
 	Followed bool
+
+	// Modes is the shuffle and repeat of the Home Assistant player behind the page, for Now Playing's
+	// two buttons: empty unless that player takes them (playmodes.go).
+	Modes PlayModes
 }
 
 type Feature struct {
@@ -178,6 +182,9 @@ type Feature struct {
 	// claimAsked is a claim made for a station asked for here (askStation), not named by Home
 	// Assistant: only those count as steps.
 	claimAsked bool
+	// askedFailed is whether the last station asked for failed (unask) while an earlier step's
+	// stream was still owed, so a later failure leaving nothing owed clears the claim.
+	askedFailed bool
 	// stationGen counts the stations asked for and forgotten, so a put-back waiting its seconds can
 	// tell a Stop or another station came in between (putBack).
 	stationGen uint64
@@ -197,6 +204,10 @@ type Feature struct {
 	forecast  []hass.Day
 	hourly    []hass.Day
 	fetched   time.Time
+	// fetchedOwn is whether that forecast was the device's own (own_weather.go) and not Home Assistant's.
+	fetchedOwn bool
+	// ownF is whether the device's own forecast was asked for in Fahrenheit, as it was fetched.
+	ownF bool
 	// own is the weather now as the device fetched it itself (own_weather.go), for a device with no
 	// Home Assistant; ownAt is when.
 	own   openmeteo.Now
@@ -220,6 +231,13 @@ type Feature struct {
 	// endedID and endedWhy are the last notification's view that went other than by running out, and
 	// how (PictureEnded).
 	endedID, endedWhy string
+	// addonEnded is the number of the last add-on's view that went other than by running out, and
+	// addonEndedWhy why (camera_addon.go).
+	addonEnded    uint64
+	addonEndedWhy string
+	// addonClosed is when each add-on's view was last closed other than by the add-on: only somebody
+	// asking since brings one back.
+	addonClosed map[string]time.Time
 	// camGen numbers the camera views whose frames are fetched (CameraView.gen), and camCancel ends what
 	// the one up fetches with.
 	camGen    uint64
@@ -254,14 +272,21 @@ type Feature struct {
 	slideshowIdleNum *esphome.Number
 
 	// slideshowEveryNum is how long one photo stays up; slideshowFolderTxt names the folder the
-	// photos come from, which is picked on the screen or with the home_slideshow action.
-	slideshowEveryNum  *esphome.Number
-	slideshowFolderTxt *esphome.TextSensor
+	// photos come from, slideshowSourceTxt edits its primary source id, slideshowSourcesTxt edits
+	// extra source ids, slideshowExcludeTxt edits the excluded folders, and slideshowScanTxt reports
+	// what the last gather found.
+	slideshowEveryNum   *esphome.Number
+	slideshowFolderTxt  *esphome.TextSensor
+	slideshowSourceTxt  *esphome.Text
+	jarvisTiles         jarvisTileTexts // echo-jarvis-os: jarvis_tiles.go
+	slideshowSourcesTxt *esphome.Text
+	slideshowExcludeTxt *esphome.Text
+	slideshowScanTxt    *esphome.TextSensor
 
 	// slideshowShuffleSw and slideshowSubfoldersSw are how the photos are picked from the source.
 	slideshowShuffleSw *esphome.Switch
-	// slideshowArtSw is weather art in place of the photos (Weather art).
-	slideshowArtSw        *esphome.Switch
+	// slideshowArtSel chooses how weather art is shown (Off, Instead of photos, Between photos).
+	slideshowArtSel       *esphome.Select
 	slideshowSubfoldersSw *esphome.Switch
 	// slideshowWholeSw shows photos whole, with blurred sides, instead of cropped to fill.
 	slideshowWholeSw *esphome.Switch
@@ -273,19 +298,27 @@ type Feature struct {
 	slideshowWeatherSw *esphome.Switch
 	// slideshowCountdownSw draws each photo's time going over the screensaver (#656).
 	slideshowCountdownSw *esphome.Switch
+	// slideshowMemoriesSw turns "On this day" memories and collages on or off.
+	slideshowMemoriesSw *esphome.Switch
 	// immichFavoritesSw, immichPersonTxt, immichFromTxt and immichToTxt narrow an Immich source.
 	immichFavoritesSw *esphome.Switch
 	immichPersonTxt   *esphome.Text
 	immichFromTxt     *esphome.Text
 	immichToTxt       *esphome.Text
 
-	slideshow slideshowState
+	slideshow     slideshowState
+	slideshowScan SlideshowScan
 	// slideshowGen counts the slideshow's changes of source (changeSlideshow, ResetImmich), so a list
 	// gathered for the source before is not kept for the one after.
 	slideshowGen uint64
-	// slideshowTicks is when slideshowLoop started, its looks every slideshowTick from then; zero
-	// while it is not running.
-	slideshowTicks time.Time
+	// hideGen counts photos and folders hidden from the screen (hideSlideshowItem), which rebuild the
+	// shown history: a photo being fetched when one is hidden is dropped (showSeen). Kept apart from
+	// slideshowGen so a hide does not throw away a walk of the library under way (keepGathered filters
+	// Hidden itself).
+	hideGen uint64
+	// slideshowWake has slideshowLoop work out again when to look: a photo was put up outside it (a
+	// swipe, a hide), and may be due before the look it was waiting for. Nil while it is not running.
+	slideshowWake chan struct{}
 }
 
 // forecastEvery is how often the forecast is refreshed while there is a weather entity.
@@ -299,7 +332,7 @@ func (f *Feature) Run(ctx context.Context) error {
 	go f.metaLoop(ctx)
 	go f.nowPlayingLoop(ctx)
 	if hasScreen {
-		go f.slideshowLoop(ctx)
+		go f.slideshowLoop(ctx, f.advanceSlideshow)
 	}
 	for {
 		f.refreshSources()
@@ -332,7 +365,7 @@ func (f *Feature) refreshForecast() {
 	// Hourly forecast is optional: integrations without hourly support fall back to daily.
 	hours, _ := hass.Get().HourlyForecast(entity)
 	f.mu.Lock()
-	f.forecast, f.hourly, f.fetched = days, hours, time.Now()
+	f.forecast, f.hourly, f.fetched, f.fetchedOwn = days, hours, time.Now(), false
 	f.mu.Unlock()
 	f.Changed.Emit(struct{}{})
 }
@@ -369,6 +402,9 @@ func Get() *Feature {
 		shared.buildSlideshowSelect()
 		shared.buildRadioSensors()
 		shared.buildNowPlayingSensors()
+		if hasScreen {
+			shared.buildJarvisTiles() // echo-jarvis-os: jarvis_tiles.go
+		}
 		hastate.Get().Changed.Listen(shared.stateChanged)
 		hastate.Get().Changed.Listen(shared.stationStarted)
 		hastate.Get().Changed.Listen(shared.todoChanged)
@@ -556,14 +592,20 @@ func (f *Feature) Restore(c config.Config) {
 		f.slideshowIdleNum.Set(float32(idle))
 		f.slideshowEveryNum.Set(float32(slideshowInterval(c.Home.Slideshow) / time.Second))
 		f.slideshowFolderTxt.Set(slideshowFolderName(c.Home.Slideshow.Source))
+		f.slideshowSourceTxt.Set(haTextLimit(c.Home.Slideshow.Source))
+		f.restoreJarvisTiles(c.Home) // echo-jarvis-os: jarvis_tiles.go
+		f.slideshowSourcesTxt.Set(haTextTruncate(FormatSlideshowSources(c.Home.Slideshow.Sources)))
+		f.slideshowExcludeTxt.Set(haTextTruncate(FormatSlideshowExcludes(c.Home.Slideshow.Exclude)))
+		f.slideshowScanTxt.Set(formatSlideshowScan(f.SlideshowScan()))
 		f.slideshowShuffleSw.Set(!c.Home.Slideshow.InOrder)
-		f.slideshowArtSw.Set(c.Home.Slideshow.Art)
+		f.slideshowArtSel.Set(slideshowArtLabelFor(c.Home.Slideshow.WeatherArtMode()))
 		f.slideshowSubfoldersSw.Set(!c.Home.Slideshow.TopOnly)
 		f.slideshowWholeSw.Set(c.Home.Slideshow.WholePhoto)
 		f.slideshowPairsSw.Set(c.Home.Slideshow.Pairs && PairsHere())
 		f.slideshowCaptionSw.Set(c.Home.Slideshow.Caption)
 		f.slideshowWeatherSw.Set(c.Home.Slideshow.Weather)
 		f.slideshowCountdownSw.Set(c.Home.Slideshow.Countdown)
+		f.slideshowMemoriesSw.Set(c.Home.Slideshow.Memories)
 		f.immichFavoritesSw.Set(c.Home.Slideshow.ImmichFavorites)
 		f.immichPersonTxt.Set(c.Home.Slideshow.ImmichPerson)
 		f.immichFromTxt.Set(c.Home.Slideshow.ImmichFrom)
@@ -576,7 +618,8 @@ func (f *Feature) want(h config.Home) {
 	var keys []hastate.Key
 	if w := h.WeatherEntity(); w != "" {
 		keys = append(keys, hastate.Key{Entity: w}, hastate.Key{Entity: w, Attribute: "temperature"},
-			hastate.Key{Entity: w, Attribute: "temperature_unit"}, hastate.Key{Entity: w, Attribute: "friendly_name"})
+			hastate.Key{Entity: w, Attribute: "temperature_unit"}, hastate.Key{Entity: w, Attribute: "friendly_name"},
+			hastate.Key{Entity: w, Attribute: "humidity"}, hastate.Key{Entity: w, Attribute: "precipitation_unit"})
 	}
 	// Where the rain map and weather alerts are centered: home, or the zone this device was given.
 	zone := h.HomeZone()
@@ -601,6 +644,7 @@ func (f *Feature) want(h config.Home) {
 		for _, l := range config.Get().Todo.Lists {
 			keys = append(keys, hastate.Key{Entity: l})
 		}
+		keys = append(keys, jarvisTileKeys(h)...) // echo-jarvis-os: the Jarvis Home tiles (jarvis_tiles.go)
 	}
 	// The sunrise and sunset sensors, whose times the Sun clock, the night sky and the weather art take
 	// (sun.go): a screen redraws when they change.
@@ -762,22 +806,41 @@ func (f *Feature) Weather() Weather {
 		return Weather{}
 	}
 	t := hastate.Get()
-	w := Weather{Condition: t.State(entity)}
-	if w.Condition == "unknown" || w.Condition == "unavailable" {
-		w.Condition = ""
-	}
-	// Nothing from Home Assistant: the device's own, when it has fetched some.
-	if w.Condition == "" {
+	state := t.State(entity)
+	temp, hasTemp := t.Value(entity, "temperature")
+	_, isNum := number(temp)
+	hasTemp = hasTemp && isNum
+	var w Weather
+	switch {
+	case state == "" || state == "unavailable" || (state == "unknown" && !hasTemp):
+		// Nothing usable from Home Assistant: the device's own, when it has fetched some.
 		w = f.ownWeather()
-	} else if temp, ok := t.Value(entity, "temperature"); ok && temp != "" && temp != "None" {
-		unit, _ := t.Value(entity, "temperature_unit")
-		w.Temp = readingTemp(temp, unit == "°F")
-		if h, ok := t.Value(entity, "humidity"); ok && h != "" && h != "None" {
-			w.Humidity = whole(h) + "%"
+	default:
+		// Integrations like NWS report state "unknown" when no present-weather condition is
+		// available while still supplying temperature, humidity and forecasts (#1039). Keep
+		// Home Assistant's reading with no condition rather than dropping it.
+		if state != "unknown" {
+			w.Condition = state
+		}
+		if hasTemp {
+			unit, _ := t.Value(entity, "temperature_unit")
+			w.Temp = readingTemp(temp, unit == "°F")
+			if h, ok := t.Value(entity, "humidity"); ok && isReading(h) {
+				w.Humidity = whole(h) + "%"
+			}
 		}
 	}
-	w.Condition = f.SkyAt(w.Condition, time.Now())
+	if w.Condition != "" {
+		w.Condition = f.SkyAt(w.Condition, time.Now())
+	}
 	return w
+}
+
+// isReading is whether a Home Assistant reading is a number (not "None", "unknown", "NaN", "n/a" and
+// the like), as number reads it.
+func isReading(v string) bool {
+	_, ok := number(v)
+	return ok
 }
 
 // whole is a reading from Home Assistant to the nearest whole number: -1.8 is -2 and -0.4 is 0, not -1
@@ -1118,7 +1181,7 @@ const (
 	DLNAName    = "DLNA"
 )
 
-// Receiver is whether a received track's name is one of the receivers'.
+// Receiver is whether a received track's name is one of the receivers', or an add-on's (media.AddonPrefix).
 func Receiver(from string) bool {
-	return from == AirPlayName || from == SpotifyName || from == DLNAName
+	return from == AirPlayName || from == SpotifyName || from == DLNAName || strings.HasPrefix(from, media.AddonPrefix)
 }

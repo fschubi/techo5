@@ -12,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/gpu"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
@@ -105,6 +106,7 @@ func (d *Device) Yield(uid uint32) (PanelInfo, error) {
 	// runs ends the job's GPU context under it, which can crash kbase on the vendor kernel (gpu.go).
 	_ = d.settleGPU()
 	d.revoked = false
+	d.videoSuspended = false
 	if !d.yielded {
 		gpu.SetYielded(true)
 		if d.gpu != nil {
@@ -128,6 +130,7 @@ func (d *Device) Yield(uid uint32) (PanelInfo, error) {
 	}
 
 	info := d.detectPanel(panelSysRoot, panelDevRoot)
+	d.yieldedFB = info.Kind == "fbdev"
 
 	seen := map[string]bool{}
 	var candidates []string
@@ -230,6 +233,32 @@ func (d *Device) Revoke() {
 	d.granted = nil
 }
 
+// Xorg's fbdev driver can leave just one visible page in the virtual mode (480x960
+// instead of 480x2880 on checkers). We still have the original pages mapped and
+// pan between them. Repair only that loss of rows, never a different display mode.
+func restorePageHeight(want varInfo, pages int, mode func(uintptr, *varInfo) error) error {
+	if pages <= 1 || want.Yres == 0 || uint64(want.YresVirtual) < uint64(want.Yres)*uint64(pages) {
+		return nil
+	}
+	var now varInfo
+	if err := mode(fbioGetVScreenInfo, &now); err != nil {
+		return err
+	}
+	if now.Xres != want.Xres || now.Yres != want.Yres || now.XresVirtual != want.XresVirtual ||
+		now.BitsPerPixel != want.BitsPerPixel || uint64(now.YresVirtual) >= uint64(want.Yres)*uint64(pages) {
+		return nil
+	}
+	now.YresVirtual = want.YresVirtual
+	now.Xoffset, now.Yoffset, now.Activate = 0, 0, 0 // FB_ACTIVATE_NOW; pageOnShow reads the new offset
+	if err := mode(fbioPutVScreenInfo, &now); err != nil {
+		return err
+	}
+	if now.YresVirtual < want.YresVirtual {
+		return errors.New("framebuffer driver clamped the virtual height")
+	}
+	return nil
+}
+
 // Reclaim restores ownership of every panel node, marks every framebuffer page stale so the next
 // frame writes all rows afresh, unblanks DRM fbdev emulation where needed, and starts techo5-gpu
 // again on boards that use it.
@@ -238,21 +267,32 @@ func (d *Device) Reclaim() {
 	defer d.yieldMu.Unlock()
 	d.revoked = false
 	if !d.yielded {
+		d.videoSuspended = false
 		return
 	}
+	wasVideo := d.videoSuspended
+	d.videoSuspended = false
 	for _, g := range d.granted {
 		restoreNode(g)
 	}
 	d.granted = nil
 
+	if d.yieldedFB && d.f != nil && d.out == nil && !wasVideo {
+		if err := restorePageHeight(d.v, d.pages, func(req uintptr, v *varInfo) error {
+			return ioctl(d.f.Fd(), req, unsafe.Pointer(v))
+		}); err != nil {
+			slog.Warn("screen: could not restore framebuffer pages after handoff", "err", err)
+		}
+	}
+	d.yieldedFB = false
 	d.shadow = nil
 	d.stale = make([]bool, max(d.pages, 1))
 	for i := range d.stale {
 		d.stale[i] = true
 	}
-	if d.f != nil {
+	if d.f != nil && !wasVideo {
 		d.v.Xoffset, d.v.Yoffset = 0, 0
-		if layout.AthenaMainline() || layout.CronosMainline() || layout.Skylight() || layout.ThinkSmart() || unblankOnOpen {
+		if layout.AthenaMainline() || layout.ShowMainline() || layout.Skylight() || layout.ThinkSmart() || unblankOnOpen {
 			_ = ioctl(d.f.Fd(), fbioBlank, nil)
 		}
 	}
@@ -260,7 +300,7 @@ func (d *Device) Reclaim() {
 	// the GPU is not back at once, goes to one not in view.
 	d.pageOnShow()
 	gpu.SetYielded(false)
-	if d.gpuPath.disp != nil && !d.closing {
+	if d.gpu == nil && d.gpuPath.disp != nil && !d.closing {
 		d.gpuPath.wait = 0
 		d.gpuPath.retryAt = time.Time{}
 		if err := d.enterGPU(); err != nil && !errors.Is(err, errPanelMode) {
@@ -273,6 +313,58 @@ func (d *Device) Reclaim() {
 	}
 	d.yielded = false
 	slog.Info("screen: reclaimed panel from add-on")
+}
+
+// SuspendForVideo reclaims DRM master for techo5-gpu while keeping the add-on's panel lease and
+// granted render/input nodes intact (videostream1). Caller must have already disabled the add-on's
+// compositor and dropped DRM master on its card fd via seat.sock.
+func (d *Device) SuspendForVideo() error {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if !d.yielded || d.revoked {
+		return errors.New("screen: panel is not yielded to an add-on")
+	}
+	if d.videoSuspended {
+		return nil
+	}
+	if d.gpuPath.disp == nil || d.closing {
+		return ErrNoGPU
+	}
+	gpu.SetYielded(false)
+	d.gpuPath.wait = 0
+	d.gpuPath.retryAt = time.Time{}
+	if err := d.enterGPU(); err != nil {
+		gpu.SetYielded(true)
+		return err
+	}
+	d.videoSuspended = true
+	slog.Info("screen: suspended add-on panel for hardware video")
+	return nil
+}
+
+// ResumeFromVideo stops techo5-gpu (releasing DRM master) so DRM master can be restored to the
+// add-on's compositor via seat.sock while the add-on keeps its panel lease.
+func (d *Device) ResumeFromVideo() {
+	d.yieldMu.Lock()
+	defer d.yieldMu.Unlock()
+	if !d.videoSuspended {
+		return
+	}
+	_ = d.settle()
+	_ = d.settleGPU()
+	gpu.SetYielded(true)
+	if d.gpu != nil {
+		d.gpuPath.disp.Release(errors.New("screen: resumed add-on panel from video"))
+		if err := gpu.ResetColor(); err != nil {
+			slog.Warn("screen: could not reset panel color after video", "err", err)
+		}
+		d.gpu = nil
+		d.gpuPath.ahead = false
+		useLift(nil)
+		d.tintTable = tintTable(d.tint)
+	}
+	d.videoSuspended = false
+	slog.Info("screen: resumed add-on panel from hardware video")
 }
 
 // Yielded reports whether an add-on currently holds the panel.
@@ -327,11 +419,12 @@ func detectDRMPanel(sysRoot, devRoot string) (PanelInfo, bool) {
 		if _, err := os.Stat(dev); err != nil {
 			continue
 		}
+		// A portrait panel in a landscape device is turned with the wl_output transform 270, the
+		// ThinkSmart View's too: its kernel turns the picture half a turn for the fbdev the core draws
+		// on, not for a compositor on the card, so 90 showed an add-on's picture upside down
+		// (techo5-browser#1, checked on a unit with wlr-randr).
 		rot := 0
-		switch {
-		case layout.ThinkSmart() && w == 800 && h == 1280:
-			rot = 90
-		case (w == 800 && h == 1280) || (w == 480 && h == 960):
+		if (w == 800 && h == 1280) || (w == 480 && h == 960) {
 			rot = 270
 		}
 		return PanelInfo{

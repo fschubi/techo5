@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"errors"
 	"image"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -27,7 +28,7 @@ func skipAt(t *testing.T) (now, ring time.Time) {
 // skipState points the config store at a file of this test's own, with a device that has been set up.
 func skipState(t *testing.T) {
 	t.Helper()
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	notify.Get().Dismiss() // a card another test left up would take the first tap, as it should
 	if err := config.Set().Screen().Welcomed(true); err != nil {
 		t.Fatal(err)
@@ -172,6 +173,42 @@ func TestARefusedPressIsAnsweredAndGoesNoFurther(t *testing.T) {
 	}
 }
 
+// With Send voice text off, the left-out alarm's name stays out of the log, which goes into the diagnostics. With it
+// on, it is logged under label, which the log over the API gives as a length (feature/remote).
+func TestALeftOutAlarmsNameFollowsSendVoiceText(t *testing.T) {
+	for _, refused := range []error{nil, errors.New("ask again")} {
+		for _, kept := range []bool{true, false} {
+			skipState(t)
+			now, ring := skipAt(t)
+			d := noticeDisplay(t, showWide, showHigh)
+			skipLight(t)
+			if err := config.Set().Security().WordsKept(kept); err != nil {
+				t.Fatal(err)
+			}
+			skipPut(t, config.Alarm{ID: "wake", Hour: 7, Days: config.DaysEvery, Label: "Dentist", On: true})
+			skipStubs(t, 0.5, &alarm.SkipToken{ID: "wake", At: ring}, refused)
+			b := skipFrame(t, d, now, scene{})
+
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+			tapAt(d, image.Pt(b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()/2))
+			slog.SetDefault(prev)
+
+			if !strings.Contains(logs.String(), "today's alarm") {
+				t.Fatalf("the press was not logged:\n%s", logs.String())
+			}
+			if got := strings.Contains(logs.String(), "label=Dentist"); got == kept {
+				t.Errorf("words kept %v, refused %v: logged under label %v, want %v:\n%s", kept, refused, got, !kept, logs.String())
+			}
+			if n := strings.Count(logs.String(), "Dentist") - strings.Count(logs.String(), "label=Dentist"); n != 0 {
+				t.Errorf("words kept %v, refused %v: the name is in the log outside label:\n%s", kept, refused, logs.String())
+			}
+		}
+	}
+}
+
 // Nothing drawn over the page is anything to press: the frame publishes no button, where the page
 // under it drew one, and a card dismissed after the frame was drawn leaves no button behind it.
 func TestAFrameWithSomethingOverThePageOffersNoButton(t *testing.T) {
@@ -297,7 +334,7 @@ func TestTheRealEngineOffersAndMarksANormalAlarmOnly(t *testing.T) {
 	skipState(t)
 	d := noticeDisplay(t, showWide, showHigh)
 	path := filepath.Join(t.TempDir(), "state.json")
-	config.Use(path)
+	useConfig(t, path)
 	if err := config.Set().Screen().Welcomed(true); err != nil {
 		t.Fatal(err)
 	}
@@ -327,7 +364,7 @@ func TestTheRealEngineOffersAndMarksANormalAlarmOnly(t *testing.T) {
 	skipFrame(t, d, now, scene{showNotification: true, notification: n})
 	notify.Get().Dismiss()
 	tapAt(d, mid)
-	config.Use(path)
+	useConfig(t, path)
 	if marks := config.Get().Alarms.Skipped; len(marks) != 0 {
 		t.Fatalf("a tap on the covered frame persisted a hidden skip: %+v", marks)
 	}
@@ -335,7 +372,7 @@ func TestTheRealEngineOffersAndMarksANormalAlarmOnly(t *testing.T) {
 		t.Fatal("the clear redraw did not restore the button")
 	}
 	tapAt(d, mid)
-	config.Use(path)
+	useConfig(t, path)
 	var marked []config.Skip
 	for _, sk := range config.Get().Alarms.Skipped {
 		if sk.ID == "wake" {

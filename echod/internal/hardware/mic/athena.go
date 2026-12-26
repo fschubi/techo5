@@ -12,6 +12,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HuskerMinion/techo5/echod/internal/asp"
@@ -301,22 +302,30 @@ func athenaWrite(m *alsa.Mixer, name string, v uint32) bool {
 func athenaGain(m *alsa.Mixer, db int) {
 	k := athenaRunning()
 	for ch := 1; ch <= k.mics(); ch++ {
-		name := fmt.Sprintf(k.gainControl, ch)
-		c, err := m.Lookup(name)
-		if err != nil {
-			slog.Warn("athena: mixer control not on this unit", "control", name)
-			continue
-		}
-		v := int64(db)
-		if c.Max > c.Min {
-			v = min(max(v, c.Min), c.Max)
-		}
-		if err := m.Set(c, uint32(v)); err != nil {
-			slog.Error("setting the microphone gain failed", "control", name, "err", err)
+		if !athenaGainWrite(m, fmt.Sprintf(k.gainControl, ch), db) {
 			return
 		}
 	}
 	slog.Info("microphone gain", "db", db)
+}
+
+// athenaGainWrite sets one gain control to db, held to what the control allows. A control the unit does
+// not have is said and skipped (true); false is a write that failed, after which the caller stops.
+func athenaGainWrite(m *alsa.Mixer, name string, db int) bool {
+	c, err := m.Lookup(name)
+	if err != nil {
+		slog.Warn("athena: mixer control not on this unit", "control", name)
+		return true
+	}
+	v := int64(db)
+	if c.Max > c.Min {
+		v = min(max(v, c.Min), c.Max)
+	}
+	if err := m.Set(c, uint32(v)); err != nil {
+		slog.Error("setting the microphone gain failed", "control", name, "err", err)
+		return false
+	}
+	return true
 }
 
 // athenaInit writes the kernel's controls before the converter is opened, as the HAL does.
@@ -380,8 +389,18 @@ func athenaChannelValue(want uint32, cut, here bool) (v uint32, write bool) {
 
 // athenaChannelEnable is whether a control is one of the mainline converter's channel enables, which
 // the software mute switches off.
+//
+// A board with several converters (the Echo Pop's two) names them with a prefix, "ADC0 CH1_ASI_EN
+// Switch": the channel's own name, the last word before the suffix, is what has to start with CH.
 func athenaChannelEnable(name string) bool {
-	return strings.HasPrefix(name, "CH") && strings.HasSuffix(name, "_ASI_EN Switch")
+	head, ok := strings.CutSuffix(name, "_ASI_EN Switch")
+	if !ok {
+		return false
+	}
+	if i := strings.LastIndexByte(head, ' '); i >= 0 {
+		head = head[i+1:]
+	}
+	return strings.HasPrefix(head, "CH")
 }
 
 // athenaCodecCut switches the converter's microphone channels off (cut) or back on, under a running
@@ -474,6 +493,13 @@ type pairedCapture struct {
 	softOK       bool
 }
 
+// pairedHardRef is whether the paired capture last opened reads the card's own copy of what it plays: a
+// reference device (DL1_AWB_Record) or the playback routed into the microphones' stream (streamRef). Not
+// the software reference, and not a capture left with no reference at all. Where it holds, the
+// reference carries whatever the card is sent, so a silent one is a silent speaker
+// (boardReferenceFollows).
+var pairedHardRef atomic.Bool
+
 func openAthena() (capture, error) {
 	k := athenaRunning()
 	athenaInit(k)
@@ -487,6 +513,7 @@ func openAthena() (capture, error) {
 	}
 	rates := k.micRates
 	soft := ref == nil && !inStream && k.softRef
+	pairedHardRef.Store(ref != nil || inStream)
 	echoref.Use(soft)
 	echoref.Rejoin()
 

@@ -1,7 +1,10 @@
 # Screenshots
 
-Every picture here is taken straight from a device's own screen, in its demo mode, which puts
+Every picture on this page is taken straight from a device's own screen, in its demo mode. That puts
 placeholders in place of the owner's network, addresses and station names.
+
+The skins and themes in the [main README](../../README.md#screenshots) were taken without demo mode.
+The question, its answer and the radio stations in those are made up.
 
 - [Echo Show 5](#echo-show-5) (960×480)
 - [Echo Show 8](#echo-show-8) (1280×800)
@@ -26,7 +29,7 @@ The sunrise before an alarm is animated: [on a Show](sunrise-show.gif) and [on t
 | ![Choosing night hours](night-hours.png) | ![Choosing what the screen does at night: off, or a night light](night-light.png) |
 | **Night hours**, from a list | **At night**: the screen off, or a faint night light that the first touch brings up |
 | ![Settings: Sound and Voice](settings-sound.png) | ![Settings: Connections](settings-connections.png) |
-| **Sound & Voice**: volume, microphone, wake word and its sound | **Connections**: Wi-Fi, Bluetooth and the Home Assistant proxy |
+| **Sound & Voice**: volume, microphone, wake word and its sound | **Connections**: Wi-Fi, Bluetooth and the Bluetooth proxy |
 | ![The theme list](settings-theme.png) | ![Settings: Privacy and Security](settings-privacy.png) |
 | **Themes**: presets or your own colors | **Privacy**: every open door has a switch |
 | ![The radio drawer](drawer-radio.png) | ![The cameras drawer](drawer-cameras.png) |
@@ -53,7 +56,7 @@ The same software, laid out for the bigger screen.
 | ![Settings: Sound and Voice on the Show 8](show8/settings-sound.png) | ![Settings: Connections on the Show 8](show8/settings-connections.png) |
 | **Sound & Voice**, with quiet hours and bass | **Connections** |
 | ![The radio drawer on the Show 8](show8/drawer-radio.png) | ![Muted from Home Assistant on the Show 8](show8/mute-software.png) |
-| **Radio** | **Muted from Home Assistant** ([the microphone mute](../install-athena.md#the-microphone-mute)) |
+| **Radio** | **Muted from Home Assistant** ([the microphone mute](../athena-details.md#the-microphone-mute)) |
 | ![The card after the mute button lifted a mute from Home Assistant](show8/mute-lifted.png) | |
 | **The mute button lifted it** | |
 
@@ -67,5 +70,3 @@ The round screen gets its own layouts.
 | **Clock** | **Now playing**, with the cover | **Settings** |
 | ![Settings: Display on the Spot](spot/settings-display.png) | ![Settings: Sound and Voice on the Spot](spot/settings-sound.png) | ![Settings: Alarms and Timers on the Spot](spot/settings-alarms.png) |
 | **Display** | **Sound & Voice** | **Alarms & Timers** |
-| ![A dashboard drawn by the Spot in one column](spot/dashboard-drawn.png) | ![The same dashboard streamed to the Spot's round face](spot/dashboard-streamed.png) | |
-| **A dashboard, drawn** in one column | **The same dashboard, streamed** | |

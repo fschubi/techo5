@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/mdi"
 )
 
 // The screen's side of drawing: the layout in force as a View, and what a tap or a slide on a tile asks
@@ -173,7 +175,7 @@ func (s *Screen) Tap(i int, entity string, now time.Time) bool {
 	if !ok {
 		return false
 	}
-	if p := describe(t, tileOptions(t)); !p.Taps {
+	if p := describe(t, tileOptions(t), screenLang()); !p.Taps {
 		return false
 	} else if p.Detail {
 		return true
@@ -423,6 +425,42 @@ func Entity(id string) (string, map[string]any, bool) {
 	if artist := str(attrs(t.X), "artist"); artist != "" && str(a, "media_artist") == "" {
 		a["media_artist"] = artist
 	}
+	if domain(id) == "alarm_control_panel" {
+		// What the add-on sends a panel's tile beyond Home Assistant's attributes: the option that sends
+		// the code on its own, extras saying the code is saved on Home Assistant's side, and the latest
+		// refusal ([id, "code" or "open", what is open]).
+		n := 0 // "off", or "4" to "8", as text or as a number
+		switch v := attrs(t.O)["send_after"].(type) {
+		case string:
+			n, _ = strconv.Atoi(v)
+		case float64:
+			n = int(v)
+		}
+		if n >= 4 && n <= 8 {
+			a["techo5_send_after"] = float64(n)
+		}
+		x := attrs(t.X)
+		if n, ok := num(x, "dc"); ok && n == 1 {
+			a["techo5_code_saved"] = true
+		}
+		if af, ok := x["af"].([]any); ok {
+			a["techo5_failed"] = af
+		}
+		// The entry delay: when it ends (epoch seconds) and how long it is.
+		if n, ok := num(x, "ae"); ok && n > 0 {
+			a["techo5_ae"] = n
+		}
+		if n, ok := num(x, "ad"); ok && n > 0 {
+			a["techo5_ad"] = n
+		}
+		// A screen that stays quiet when the alarm goes off; its tile still opens the card.
+		if str(attrs(t.O), "alarm_wake") == "off" {
+			a["techo5_wake_off"] = true
+		}
+	}
+	if domain(id) == "vacuum" {
+		vacuumExtras(attrs(t.X), a)
+	}
 	if domain(id) == "light" && str(a, "color_mode") == "" {
 		// The add-on sends a light's white only while it is on one, and its hue whatever it is on.
 		if _, white := num(a, "color_temp_kelvin"); white {
@@ -434,11 +472,55 @@ func Entity(id string) (string, map[string]any, bool) {
 	return t.State, a, true
 }
 
+// Entities are the entities of the layout in force that are of a domain, every tile of them, with or
+// without a cell on a page (a tile the add-on sends only so that its card can open).
+func Entities(domain string) []string {
+	s := current.Load()
+	if s == nil {
+		return nil
+	}
+	var out []string
+	s.recv.with(func(l *Layout) {
+		if l == nil {
+			return
+		}
+		for _, x := range l.Tiles {
+			if strings.HasPrefix(x.Entity, domain+".") && !slices.Contains(out, x.Entity) {
+				out = append(out, x.Entity)
+			}
+		}
+	})
+	return out
+}
+
 // Call runs a Home Assistant action for a sheet, as a tap does: on entity, with data. Every field of a
 // device's call arrives as text, so what is not text - a number, a list, a yes or no - goes as a
 // template, which Home Assistant renders to the thing itself.
 func Call(entity, service string, data map[string]any) {
-	c := component.Call{Service: service, Data: map[string]string{}, Templates: map[string]string{}}
+	call(entity, service, data, false)
+}
+
+// CallSecret is Call for data that carries a code: the call is logged by entity and service alone, and
+// the data stays out of every log.
+func CallSecret(entity, service string, data map[string]any) {
+	call(entity, service, data, true)
+}
+
+// CallSecretReply is CallSecret that asks Home Assistant whether the action ran, going only to one at
+// least minVersion (one older runs an action and never says so): reply gets nil when it
+// did, an error when it failed, and component.ErrNoAnswer when Home Assistant never answered, which is
+// what it does when the device is not allowed to perform actions. Nothing but that is passed back: no
+// data reaches a log.
+func CallSecretReply(entity, service string, data map[string]any, minVersion string, reply func(error)) {
+	callWith(entity, service, data, true, minVersion, func(_ json.RawMessage, err error) { reply(err) })
+}
+
+func call(entity, service string, data map[string]any, secret bool) {
+	callWith(entity, service, data, secret, "", nil)
+}
+
+func callWith(entity, service string, data map[string]any, secret bool, minVersion string, reply func(json.RawMessage, error)) {
+	c := component.Call{Secret: secret, Reply: reply, MinVersion: minVersion, Service: service, Data: map[string]string{}, Templates: map[string]string{}}
 	for k, v := range data {
 		if text, ok := v.(string); ok {
 			c.Data[k] = text
@@ -521,4 +603,64 @@ func snap(v float64, l Level) float64 {
 		v = l.Min + math.Round((v-l.Min)/l.Step)*l.Step
 	}
 	return math.Round(v*100) / 100
+}
+
+// vacuumExtras puts what the add-on sends a vacuum's tile beyond its attributes into a, for its sheet:
+// the suction speeds it offers with their words (fan: o the speeds, l their words), and, to a screen
+// that says vacuum_card, the rooms linked to the robot's segments (vc: rooms [area id, name, icon, floor],
+// floors, unmapped). A room's icon comes as its place in the icon font, written as a number, and goes on
+// as an mdi name.
+func vacuumExtras(x, a map[string]any) {
+	if fan, ok := x["fan"].(map[string]any); ok {
+		if o, ok := fan["o"].([]any); ok && len(o) > 0 {
+			a["techo5_fan_speeds"] = o
+			if l, ok := fan["l"].([]any); ok {
+				a["techo5_fan_words"] = l
+			}
+		}
+	}
+	vc, ok := x["vc"].(map[string]any)
+	if !ok {
+		return
+	}
+	var rooms []any
+	list, _ := vc["rooms"].([]any)
+	for _, raw := range list {
+		row, ok := raw.([]any)
+		if !ok || len(row) < 2 {
+			continue
+		}
+		id, _ := row[0].(string)
+		name, _ := row[1].(string)
+		if id == "" {
+			continue
+		}
+		if name == "" {
+			name = id
+		}
+		icon := ""
+		if len(row) > 2 {
+			if s, ok := row[2].(string); ok {
+				if n, err := strconv.ParseInt(s, 10, 32); err == nil && n > 0 {
+					icon, _ = mdi.Name(rune(n))
+				}
+			}
+		}
+		floor := 0.0
+		if len(row) > 3 {
+			if f, ok := row[3].(float64); ok && f >= 0 {
+				floor = f
+			}
+		}
+		rooms = append(rooms, []any{id, name, icon, floor})
+	}
+	if len(rooms) > 0 {
+		a["techo5_rooms"] = rooms
+	}
+	if floors, ok := vc["floors"].([]any); ok && len(floors) > 1 {
+		a["techo5_floors"] = floors
+	}
+	if n, ok := num(vc, "unmapped"); ok && n == 1 {
+		a["techo5_unmapped"] = true
+	}
 }

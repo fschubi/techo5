@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"time"
 
+	"github.com/HuskerMinion/techo5/echod/internal/feature/announce"
 	"github.com/HuskerMinion/techo5/echod/internal/feature/phone"
 	"github.com/HuskerMinion/techo5/echod/pkg/addonapi"
 )
@@ -16,7 +17,8 @@ import (
 // drawer's Add-ons tab, or brought up by the add-on in answer to somebody (the server allows screen.open
 // only then), and is drawn full screen under a name bar that is the daemon's: the add-on's name and
 // mark, and the way out, which always leaves. It waits behind everything more pressing, as the deck
-// does: a turn, a ring, a call, the settings and their PIN pad, the setup page's and a video's questions,
+// does: a turn (unless the page was brought up during that turn, in which case the turn draws over
+// it), a ring, a call, the settings and their PIN pad, the setup page's and a video's questions,
 // Cast, a camera, the Wi-Fi and Bluetooth pages, first-run, and the pages Home Assistant or a turn put
 // up. While one of those is up the page is not drawn and gets no finger, and the add-on is told it is out
 // of view. The card shows on the clock and the night clock alone, at the foot, at most a third of the
@@ -238,11 +240,15 @@ func (d *Display) openAddon(id, name string) {
 			return
 		}
 	}
+	keeps := addonKeeps(id)
 	d.mu.Lock()
 	if d.addon.page != id {
 		d.addon.scrolls = [maxSceneLists]int{}
 	}
-	d.addon.page, d.addon.name, d.addon.touched = id, name, time.Now()
+	now := time.Now()
+	d.addon.page, d.addon.name, d.addon.opened, d.addon.touched, d.addon.voiced = id, name, now, now, false
+	d.addon.answer, d.addon.keeps = false, keeps
+	d.standinOpenedLocked(id, now)
 	d.drawer, d.drawerPick, d.appsPop = false, "", false
 	d.mu.Unlock()
 	slog.Info("add-on page up", "addon", id)
@@ -254,11 +260,14 @@ func (d *Display) openAddon(id, name string) {
 // only a call, a ring, the setup page's let-in, a network sign-in, a critical notification or a voice turn.
 func (d *Display) holdAddon(id, name string) {
 	closePIN()
+	keeps := addonKeeps(id)
 	d.mu.Lock()
 	if d.addon.page != id {
 		d.addon.scrolls = [maxSceneLists]int{}
 	}
-	d.addon.page, d.addon.name, d.addon.touched = id, name, time.Now()
+	now := time.Now()
+	d.addon.page, d.addon.name, d.addon.opened, d.addon.touched, d.addon.voiced = id, name, now, now, false
+	d.addon.answer, d.addon.keeps = false, keeps
 	d.sheet, d.wifiOpen, d.drawer, d.drawerPick, d.appsPop, d.dashNight = false, false, false, "", false, false
 	d.mu.Unlock()
 	slog.Info("add-on holding the screen", "addon", id)
@@ -469,8 +478,16 @@ func (d *Display) panelBusyNow(now time.Time) (string, bool) {
 	phase := d.view.Phase
 	upd := d.updateShown(now)
 	d.mu.Unlock()
-	inCall := phone.Get().State().Phase != phone.Idle
-	return phase, inCall || d.ringing(now).any() || coverClosed() || upd || d.firstRunActive()
+	return phase, d.panelBoardBusy(d.ringing(now).any(), upd)
+}
+
+// panelBoardBusy is what keeps an add-on off the panel, for the frame's check (display.go) and for a
+// take alike, so a panel taken while one is up is not given and then taken back a frame later: a call
+// or ring, the lens cover, an update, first run, an alarm going off (its keypad must be seen) and the
+// room's announcement being recorded (its banner and buttons).
+func (d *Display) panelBoardBusy(ringing, update bool) bool {
+	return phone.Get().State().Phase != phone.Idle || ringing || coverClosed() || update || d.firstRunActive() ||
+		d.alarmUrgent() || announce.Get().Recording()
 }
 
 // addonBackEdge is how near the left edge a swipe right starts to be the back gesture: where a swipe in

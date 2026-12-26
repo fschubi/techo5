@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"math"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 
 // Home Assistant's own wake word engine (config.OnHA), two ways:
@@ -98,6 +100,10 @@ const startFor = 5 * time.Second
 const (
 	confirmGapMin = 5 * time.Second
 	confirmGapMax = time.Minute
+	// confirmStronger is how much more a candidate must score than the one Home Assistant just turned down
+	// to be asked about without waiting out the gap: the same word said again more clearly, not the same
+	// noise again (#1032, a 0.884 seven seconds after a refused 0.772 went unasked).
+	confirmStronger = 0.05
 )
 
 // unheardWarn is how many wakes in a row Home Assistant can be asked about and hear none of before the
@@ -238,6 +244,26 @@ func SetPeerWake(f func(slot int, since time.Time) (active, confirmed bool)) {
 	peerWake.Store(&f)
 }
 
+// Whether another device claimed a faint wake heard at at better while Home Assistant was asked about it
+// (#944): by and theirs name it. A faint win is only provisional until Home Assistant hears the word too,
+// so a clearer device's claim that came late is still weighed then; when none beat it, the win becomes
+// this device's answer. feature/nearest sets it; without it the faint wake opens as before.
+var faintBeaten atomic.Pointer[func(at time.Time) (by string, theirs float64, beaten bool)]
+
+// SetFaintBeaten is feature/nearest looking again at the claims for a faint wake Home Assistant heard.
+func SetFaintBeaten(f func(at time.Time) (by string, theirs float64, beaten bool)) {
+	faintBeaten.Store(&f)
+}
+
+// A faint wake heard at at that opens without asking Home Assistant (#944): feature/nearest then holds it
+// as answered here, as it does any wake it won. feature/nearest sets it.
+var faintAnswered atomic.Pointer[func(at time.Time) (by string, theirs float64, beaten bool)]
+
+// SetFaintAnswered is feature/nearest told that a faint win opened without being asked about.
+func SetFaintAnswered(f func(at time.Time) (by string, theirs float64, beaten bool)) {
+	faintAnswered.Store(&f)
+}
+
 func (c *conversation) peerWakeState(slot int, since time.Time) (active, confirmed bool) {
 	if f := peerWake.Load(); f != nil {
 		return (*f)(slot, since)
@@ -338,7 +364,7 @@ func (c *conversation) watchEvent(e event) bool {
 		// Kept whether or not anything reads it yet: Home Assistant can ask for wake word audio a moment
 		// after a call ends, and the first wake after that must not reach back into the call.
 		if c.micBusy() {
-			c.busyAt = c.now()
+			c.setBusyAt(c.now())
 		}
 		return true
 
@@ -406,6 +432,7 @@ func (c *conversation) watchEvent(e event) bool {
 			if !w.faint {
 				c.confirmGap = min(2*c.confirmGap, confirmGapMax)
 				c.nextConfirm = c.now().Add(c.confirmGap)
+				c.refusedPeak = w.peak
 			}
 			slog.Info("Home Assistant's wake word check said no to the wake asked about", "slot", w.slot+1,
 				"peak", w.peak, "faint", w.faint)
@@ -424,6 +451,7 @@ func (c *conversation) watchEvent(e event) bool {
 		} else if w != nil && !w.closing && w.mode == watchConfirm {
 			c.confirmGap = min(2*c.confirmGap, confirmGapMax)
 			c.nextConfirm = c.now().Add(c.confirmGap)
+			c.refusedPeak = w.peak
 			slog.Info("home assistant did not hear the wake word", "slot", w.slot+1, "peak", w.peak,
 				"next_ask_after", c.confirmGap)
 			if c.unheard++; c.unheard == unheardWarn {
@@ -596,11 +624,25 @@ func (c *conversation) heardOnHA() {
 	}
 	slog.Info("home assistant heard the wake word", "slot", w.slot+1, "mode", w.mode, "local_peak", w.peak)
 	if w.mode == watchConfirm {
-		c.confirmGap, c.nextConfirm, c.unheard = 0, time.Time{}, 0
+		c.confirmGap, c.nextConfirm, c.unheard, c.refusedPeak = 0, time.Time{}, 0, 0
 	}
 
 	if w.mode == watchConfirm && !w.faint && c.contestConfirmed(w, settled, true) {
 		return
+	}
+	if w.mode == watchConfirm && w.faint {
+		// A faint win waited on Home Assistant, and a device that heard the word clearly better may
+		// have claimed it meanwhile (#944): that one answers, and this run gives way as a lost contest
+		// does.
+		if f := faintBeaten.Load(); f != nil {
+			if by, theirs, beaten := (*f)(w.from); beaten {
+				slog.Info("nearest device: another heard it better while home assistant was asked",
+					"by", by, "score", math.Round(theirs*10)/10, "slot", w.slot+1)
+				c.leds.Busy().Flash(led.WorkElsewhere, yieldFlash)
+				c.closeRun()
+				return
+			}
+		}
 	}
 	c.answerHeard(w, true)
 }
@@ -647,7 +689,7 @@ func (c *conversation) peerHeardOnHA(word string) {
 	settled := w.settled
 	w.settled = nil
 	c.closeWatch()
-	c.confirmGap, c.nextConfirm, c.unheard = 0, time.Time{}, 0
+	c.confirmGap, c.nextConfirm, c.unheard, c.refusedPeak = 0, time.Time{}, 0, 0
 	slog.Info("another device's wake was confirmed by home assistant, joining the decision",
 		"slot", w.slot+1, "local_peak", w.peak)
 	c.contestConfirmed(w, settled, false)
@@ -670,7 +712,7 @@ func (c *conversation) promoteCandidateOnDuplicate(w *watching) bool {
 	settled := w.settled
 	w.settled = nil
 	c.endWatch()
-	c.confirmGap, c.nextConfirm, c.unheard = 0, time.Time{}, 0
+	c.confirmGap, c.nextConfirm, c.unheard, c.refusedPeak = 0, time.Time{}, 0, 0
 	slog.Info("home assistant already heard this wake on another device, joining the decision",
 		"slot", w.slot+1, "local_peak", w.peak)
 	return c.contestConfirmed(w, settled, false)
@@ -738,12 +780,18 @@ func (c *conversation) closeRun() {
 	}
 }
 
+// isAddonSlot reports whether slot is currently running a wake1 add-on wake word, which Home
+// Assistant's wake word verifier does not have a model for.
+func (c *conversation) isAddonSlot(slot int) bool {
+	return strings.HasPrefix(c.wordID(slot), wake.AddonPrefix)
+}
+
 // confirm asks Home Assistant about a wake the device was not sure of. Only the first slot's: a run at
 // the wake word stage carries no phrase (openWatch), which reaches the first pipeline.
 func (c *conversation) confirm(slot int, peak float64) {
 	on := config.Get().Wake.OnHA
 	switch {
-	case !on.Confirm || slot != 0:
+	case !on.Confirm || slot != 0 || c.isAddonSlot(slot):
 		return
 	case c.phase != phaseIdle || c.watch != nil || c.deciding != nil || c.pending != nil || c.draining || c.grace != nil:
 		slog.Debug("wake candidate not asked about, busy", "slot", slot+1, "phase", c.phase)
@@ -757,9 +805,13 @@ func (c *conversation) confirm(slot int, peak float64) {
 		// What would go up starts two seconds back, and the microphones were a call's or a camera's then.
 		slog.Debug("wake candidate not asked about, the microphones were busy just now", "slot", slot+1)
 		return
-	case c.now().Before(c.nextConfirm):
+	case c.now().Before(c.nextConfirm) && !(c.refusedPeak > 0 && peak >= c.refusedPeak+confirmStronger):
 		slog.Debug("wake candidate not asked about, asked too recently", "slot", slot+1)
 		return
+	}
+	if c.now().Before(c.nextConfirm) {
+		slog.Info("wake candidate asked about before the wait: clearly stronger than the one turned down",
+			"slot", slot+1, "peak", peak, "refused_peak", c.refusedPeak)
 	}
 	if c.confirmGap == 0 {
 		c.confirmGap = confirmGapMin
@@ -772,7 +824,7 @@ func (c *conversation) confirm(slot int, peak float64) {
 				mode: watchConfirm, slot: slot, peak: peak, at: now, from: now,
 				clarity: e.clarity, mean: e.mean, heard: e.at,
 			}
-			c.confirmGap, c.nextConfirm, c.unheard = 0, time.Time{}, 0
+			c.confirmGap, c.nextConfirm, c.unheard, c.refusedPeak = 0, time.Time{}, 0, 0
 			slog.Info("another device's wake was already confirmed by home assistant, joining the decision",
 				"slot", slot+1, "local_peak", peak)
 			c.contestConfirmed(w, e.settled, false)
@@ -803,7 +855,7 @@ func (c *conversation) confirm(slot int, peak float64) {
 func (c *conversation) mayConfirm(slot int) bool {
 	on := config.Get().Wake.OnHA
 	switch {
-	case !on.Confirm || slot != 0:
+	case !on.Confirm || slot != 0 || c.isAddonSlot(slot):
 		return false
 	case c.phase != phaseIdle || c.watch != nil || c.deciding != nil || c.pending != nil || c.draining || c.grace != nil:
 		return false
@@ -823,7 +875,7 @@ func (c *conversation) mayConfirm(slot int) bool {
 // questions doesn't hold it back, since a wake over the threshold is not a steady sound near the word.
 func (c *conversation) confirmFaint(slot int, at time.Time, heard wakeClarity) bool {
 	switch {
-	case slot != 0 || config.Get().Wake.OnHA.FaintBelow() <= 0:
+	case slot != 0 || config.Get().Wake.OnHA.FaintBelow() <= 0 || c.isAddonSlot(slot):
 		return false
 	case c.phase != phaseIdle || c.watch != nil || c.deciding != nil || c.pending != nil || c.draining || c.grace != nil:
 		slog.Info("faint wake not asked about, busy; answering it", "phase", c.phase)
@@ -1094,6 +1146,12 @@ func (v *Voice) WokeFaintOver(slot int, at time.Time, dB float64) {
 
 func (v *Voice) wokeFaint(slot int, at time.Time, dB float64, overTurn bool) {
 	fallback := func() {
+		if f := faintAnswered.Load(); f != nil {
+			if by, theirs, beaten := (*f)(at); beaten {
+				slog.Info("nearest device: another heard it better before the faint wake opened", "by", by, "score", math.Round(theirs*10)/10)
+				return
+			}
+		}
 		if overTurn {
 			v.WokeOver(slot, at, dB, time.Time{})
 			return

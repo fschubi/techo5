@@ -13,20 +13,23 @@ import (
 
 	"github.com/HuskerMinion/techo5/echod/internal/component"
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/layout"
 )
 
 // The editor parses the Screen layout sensor as "<w>x<h> <c>x<r>", then an optional density and look.
 func TestScreenLayouts(t *testing.T) {
-	for _, c := range []struct {
-		show8, skylight bool
-		want            string
-	}{
-		{false, false, "960x480 4x2 standard"},
-		{true, false, "1280x800 4x3 standard"},
-		{false, true, "1920x1080 5x3 standard"},
+	was := layout.Board
+	defer func() { layout.Board = was }()
+	for _, c := range []struct{ board, want string }{
+		{"cronos", "960x480 4x2 195dpi standard"},
+		{"checkers", "960x480 4x2 195dpi standard"},
+		{"crown", "1280x800 4x3 189dpi standard"},
+		{"athena", "1280x800 4x3 189dpi standard"},
+		{"skylight", "1920x1080 5x3 standard"},
 	} {
-		if got := gridFor(c.show8, c.skylight).String(); got != c.want {
-			t.Errorf("show8 %v skylight %v: %q, want %q", c.show8, c.skylight, got, c.want)
+		layout.Board = c.board
+		if got := screenGrid().String(); got != c.want {
+			t.Errorf("%s: %q, want %q", c.board, got, c.want)
 		}
 	}
 }
@@ -151,5 +154,45 @@ func TestSizesFollowTheGrid(t *testing.T) {
 	// screen says it takes one (#387).
 	if !capabilities(gridFor(false, false)).TileRepeats {
 		t.Error("the screen does not say it takes an entity on more than one tile")
+	}
+}
+
+// Off a TECHO5 Panel, screenGrid follows the fixed board geometry, SetPanelSize is a no-op, and
+// landscape grid choices stay unchanged.
+func TestNonPanelLayoutUnchanged(t *testing.T) {
+	useTemp(t)
+	before := screenGrid()
+	beforeChoices := gridChoices(before)
+
+	SetPanelSize(800, 1280)
+	SetPanelSize(768, 1280)
+
+	if got := screenGrid(); got != before {
+		t.Errorf("SetPanelSize changed non-panel screenGrid from %v to %v", before, got)
+	}
+	if got := gridChoices(screenGrid()); !slices.Equal(got, beforeChoices) {
+		t.Errorf("SetPanelSize changed non-panel gridChoices from %v to %v", beforeChoices, got)
+	}
+	for _, tc := range []struct {
+		name            string
+		show8, skylight bool
+		want            grid
+		offer, reject   string
+	}{
+		{"Show 5", false, false, grid{960, 480, 4, 2}, "6x3", "3x6"},
+		{"Show 8", true, false, grid{1280, 800, 4, 3}, "6x3", "3x6"},
+		{"Skylight", false, true, grid{1920, 1080, 5, 3}, "8x4", "3x6"},
+	} {
+		g := gridFor(tc.show8, tc.skylight)
+		if g != tc.want {
+			t.Errorf("%s: gridFor = %v, want %v", tc.name, g, tc.want)
+		}
+		opts := gridChoices(g)
+		if !slices.Contains(opts, tc.offer) {
+			t.Errorf("%s: %s missing from %v", tc.name, tc.offer, opts)
+		}
+		if slices.Contains(opts, tc.reject) {
+			t.Errorf("%s: portrait choice %s unexpectedly offered in %v", tc.name, tc.reject, opts)
+		}
 	}
 }

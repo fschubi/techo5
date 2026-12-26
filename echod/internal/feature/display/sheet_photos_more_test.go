@@ -13,7 +13,7 @@ import (
 // The photos' rows offer pairs where the screen has halves, the date for every source (#502), and
 // Immich's own rows only for an Immich source.
 func TestImmichPhotoRows(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	ids := func() map[string]bool {
 		out := map[string]bool{}
 		for _, r := range slideshowRows(false) {
@@ -42,7 +42,7 @@ func TestImmichPhotoRows(t *testing.T) {
 
 // Photo countdown is a row with the photos' own, off at first, and a tap turns it on and off (#656).
 func TestThePhotoCountdownRow(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	if err := config.Set().Home().Slideshow(config.Slideshow{Mode: config.SlideshowScreensaver, Source: home.LocalPhotos}); err != nil {
 		t.Fatal(err)
 	}
@@ -66,5 +66,28 @@ func TestThePhotoCountdownRow(t *testing.T) {
 	d.rowTap("photocountdown", partMain, 0)
 	if r, _ := row(); r.on || config.Get().Home.Slideshow.Countdown {
 		t.Error("a second tap did not turn it off")
+	}
+}
+
+// The Time per photo row says the time in force, also one Home Assistant set that is not in its list
+// (#1212), and the list then marks none.
+func TestTimePerPhotoRowSaysTheRealTime(t *testing.T) {
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
+	for _, c := range []struct {
+		seconds int
+		want    string
+		cur     int
+	}{{15, "15 seconds", 0}, {20, "20 seconds", -1}, {60, "1 minute", 2}, {90, "90 seconds", -1}, {600, "10 minutes", -1}, {3600, "1 hour", 6}} {
+		s := config.Get().Home.Slideshow
+		s.EverySeconds = c.seconds
+		if err := config.Set().Home().Slideshow(s); err != nil {
+			t.Fatal(err)
+		}
+		if got := everyLabel(home.Get().SlideshowEvery()); got != c.want {
+			t.Errorf("%d s: %q, want %q", c.seconds, got, c.want)
+		}
+		if p, ok := pickerFor("photoevery", sheetView{}); !ok || p.cur != c.cur {
+			t.Errorf("%d s: the list marks %d, want %d", c.seconds, p.cur, c.cur)
+		}
 	}
 }

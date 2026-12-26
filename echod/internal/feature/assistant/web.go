@@ -21,6 +21,7 @@ import (
 	"golang.org/x/net/html"
 
 	"github.com/HuskerMinion/techo5/echod/internal/config"
+	"github.com/HuskerMinion/techo5/echod/internal/feature/activity"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/llm"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/radiobrowser"
 )
@@ -51,6 +52,8 @@ var pageAddrOK = func(a netip.AddrPort) bool { return radiobrowser.PublicAddr(a.
 // whatever address a name resolves to and wherever a redirect leads. A page the model is asked to read
 // may have been named by another page, and a GET on a router or a gadget at home can change something.
 // The search server, on the house's own network, is reached with webClient.
+// It stays outside "Skip certificate checks": that switch is for servers at home with certificates of
+// their own, and every page this reads is on the internet, where a bad certificate means a bad page.
 var pageClient = &http.Client{Timeout: 15 * time.Second, Transport: &http.Transport{
 	// No proxy: the check below is on the address connected to, which a proxy's would stand in for.
 	DialContext: (&net.Dialer{Timeout: 10 * time.Second, Control: func(_, address string, _ syscall.RawConn) error {
@@ -258,7 +261,7 @@ func readPage(addr, want string) (string, error) {
 	var answered *pageStatus
 	if r := config.Get().Brain.Reader; r != "" && ((err == nil && len(text) < thinPage) || errors.As(err, &answered)) {
 		if h, rerr := renderPage(r, u); rerr != nil {
-			slog.Info("assistant: the page reader could not read it", "host", u.Host, "err", rerr)
+			slog.Info("assistant: the page reader could not read it", "host", activity.Said(u.Host), "err", rerr)
 		} else if t, d := readable(h); len(t) > len(text) {
 			text, data, err = t, d, nil
 		}

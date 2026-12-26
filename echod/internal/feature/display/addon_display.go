@@ -23,8 +23,22 @@ import (
 
 // addonUI is the add-on screen between frames, under d.mu.
 type addonUI struct {
-	page    string    // the add-on whose page is up, "" for none
-	name    string    // its name, for its name bar
+	page   string    // the add-on whose page is up, "" for none
+	name   string    // its name, for its name bar
+	opened time.Time // when it was opened, to tell a page put up during a voice turn from one already up
+	// voiced is the page having been put up by its add-on (screen.open, screen.hold) while a turn was
+	// under way or its answer was still up: in answer to somebody, so the turns after it (a follow-up
+	// question about it, above all) draw over it too, until it is put away. A page opened by hand waits
+	// behind the next turn.
+	voiced bool
+	// keeps is the page being of an add-on somebody goes on talking to (listen.longer): every turn is laid
+	// over it, however it was opened and however long after the last, so that asking for the next step of
+	// a recipe never covers the recipe. An answer's page still gives way to a new request.
+	keeps bool
+	// answer is the page having been opened for an answer (screen.open after answer.entities): during a
+	// turn it has the screen to itself, with the turn's light but no picture and no words, and a new
+	// request takes the screen from it (changed).
+	answer  bool
 	touched time.Time // when it was opened or last touched
 	scrolls [maxSceneLists]int
 	// scrollSet is the scene (serve.Scene.Set) the scrolls are of: a new scene.set starts its lists at
@@ -55,6 +69,9 @@ type addonUI struct {
 	faceDueTimer  *time.Timer
 	frameFace     addonFaceFrame
 	shownFace     addonFaceFrame
+
+	// standin is the page.show last sent for a stand-in page (addon_standin.go).
+	standin standinUI
 }
 
 // addonChangedKey is one block of an add-on's page or card.
@@ -632,23 +649,31 @@ func (k addonSink) Open(id string) {
 	k.bringUp(id, false)
 }
 
+func (k addonSink) OpenAnswer(id string) {
+	k.bringUpFor(id, false, true)
+}
+
 func (k addonSink) Hold(id string) {
 	k.bringUp(id, true)
 }
 
 func (k addonSink) Release(id string) {
 	d := k.d
-	name := addonName(id)
+	name, keeps := addonName(id), addonKeeps(id)
 	d.mu.Lock()
 	if d.addon.page != id {
 		d.addon.scrolls = [maxSceneLists]int{}
+		d.addon.answer = false
 	}
-	d.addon.page, d.addon.name, d.addon.touched = id, name, time.Now()
+	d.addon.page, d.addon.name, d.addon.touched, d.addon.keeps = id, name, time.Now(), keeps
 	d.mu.Unlock()
 	d.wake()
 }
 
-func (k addonSink) bringUp(id string, hold bool) {
+func (k addonSink) bringUp(id string, hold bool) { k.bringUpFor(id, hold, false) }
+
+// bringUpFor is bringUp saying whether the page is an answer's (addonUI.answer).
+func (k addonSink) bringUpFor(id string, hold, answer bool) {
 	d := k.d
 	if hold {
 		d.holdAddon(id, addonName(id))
@@ -660,6 +685,22 @@ func (k addonSink) bringUp(id string, hold bool) {
 		}
 		d.openAddon(id, addonName(id))
 	}
+	d.mu.Lock()
+	if d.addon.page == id {
+		d.addon.answer = answer
+	}
+	// Put up by the add-on in answer to somebody: during a turn, or with its words still up, the turns
+	// after it draw over it (addonPageInTurnLocked). Only here, never on a tap in the drawer or on the card.
+	if d.addon.page == id && d.turnUnderwayLocked(time.Now()) {
+		d.addon.voiced = true
+	}
+	d.mu.Unlock()
+	d.addonAskedAtNight()
+}
+
+// addonAskedAtNight lights the screen at night for what somebody asked an add-on for, its page or a camera:
+// from the night light as a long press does, and from the dark as a tap does.
+func (d *Display) addonAskedAtNight() {
 	d.mu.Lock()
 	glow := d.nightGlow
 	dark := d.nightDark && !d.on
@@ -686,7 +727,7 @@ func (d *Display) addonLightNight() {
 	}
 	d.nightDark = false
 	d.mu.Unlock()
-	slog.Info("screen: lit at night for an add-on's page somebody asked for")
+	slog.Info("screen: lit at night for what somebody asked an add-on for")
 	d.apply(true, d.ceilingOrDefault(), false)
 }
 
@@ -695,7 +736,7 @@ func (k addonSink) Close(id string) {
 	d.mu.Lock()
 	up := d.addon.page == id
 	if up {
-		d.addon.page = ""
+		d.addon.page, d.addon.opened, d.addon.voiced, d.addon.answer, d.addon.keeps = "", time.Time{}, false, false, false
 	}
 	d.mu.Unlock()
 	if up {
@@ -707,13 +748,26 @@ func (k addonSink) Close(id string) {
 // on what an earlier tap allowed.
 func (d *Display) closeAddon() {
 	d.mu.Lock()
-	id := d.addon.page
-	d.addon.page = ""
+	id := d.closeAddonLocked()
 	d.mu.Unlock()
+	addonLeft(id)
+	d.wake()
+}
+
+// closeAddonLocked takes the add-on's page down, and returns whose it was for addonLeft once
+// Display.mu is let go. Under Display.mu.
+func (d *Display) closeAddonLocked() string {
+	id := d.addon.page
+	d.addon.page, d.addon.opened, d.addon.voiced, d.addon.answer, d.addon.keeps = "", time.Time{}, false, false, false
+	return id
+}
+
+// addonLeft tells add-on id its page was put away, so it does not bring it straight back on what an
+// earlier tap or ask allowed; nothing for "".
+func addonLeft(id string) {
 	if h := addonHost(); h != nil && id != "" {
 		h.Left(id)
 	}
-	d.wake()
 }
 
 // addonFrameBegin starts a frame's account of what of the add-ons is in view; addonSettle tells each
@@ -742,6 +796,7 @@ func (d *Display) addonSettle() {
 	wasPage, wasCard := d.addon.shownPage, d.addon.shownCard
 	d.addon.shownPage, d.addon.shownCard = page, card
 	d.mu.Unlock()
+	d.standinSettle(page.id, time.Now())
 	if wasPage.id != page.id {
 		if wasPage.id != "" {
 			h.Shown(wasPage.id, addonapi.OnPage, false)
@@ -874,10 +929,53 @@ func (d *Display) addonPageGone(id string, touched time.Time) bool {
 	}
 	d.mu.Lock()
 	if d.addon.page == id {
-		d.addon.page = ""
+		d.addon.page, d.addon.opened, d.addon.voiced, d.addon.answer, d.addon.keeps = "", time.Time{}, false, false, false
 	}
 	d.mu.Unlock()
 	return true
+}
+
+// addonPageInTurnLocked reports whether an add-on's page was opened during the current voice turn
+// (after turnBegan) or was put up in answer to an earlier one and is still up (voiced), so a
+// page-replacing turn screen draws over it rather than hiding it until the turn ends. Caller holds d.mu.
+func (d *Display) addonPageInTurnLocked() bool {
+	if d.addon.page == "" {
+		return false
+	}
+	// The forecast, the calendar or an alert over the page: the frame draws that, not the page, so the
+	// turn is not laid over a page nobody sees; it takes the screen as before (release review).
+	if now := time.Now(); now.Before(d.weatherUntil) || now.Before(d.calUntil) || now.Before(d.alertUntil) {
+		return false
+	}
+	return d.addon.voiced || (d.addon.keeps && !d.addon.answer) || (!d.turnBegan.IsZero() && d.addon.opened.After(d.turnBegan))
+}
+
+// voicedFollowUp is how soon after a turn ends the next one counts as following straight on from it
+// (a follow-up question opens as the answer finishes), for an add-on page put up in answer to it.
+const voicedFollowUp = 4 * time.Second
+
+// turnUnderwayLocked is a voice turn being under way, or its words still being up after it (not put
+// away), at now: a page an add-on puts up then was put up in answer to it. Caller holds d.mu.
+func (d *Display) turnUnderwayLocked(now time.Time) bool {
+	if p := d.view.Phase; p != "" && p != "idle" {
+		return true
+	}
+	return !d.quiet && (d.view.Heard != "" || d.view.Reply != "" || d.view.Failed != "") && now.Sub(d.viewAt) < linger()
+}
+
+// addonPageInTurn is addonPageInTurnLocked, also checking that the add-on host is up and the page
+// has not timed out or stopped.
+func (d *Display) addonPageInTurn() bool {
+	if addonHost() == nil {
+		return false
+	}
+	d.mu.Lock()
+	id, touched, inTurn := d.addon.page, d.addon.touched, d.addonPageInTurnLocked()
+	d.mu.Unlock()
+	if !inTurn {
+		return false
+	}
+	return !d.addonPageGone(id, touched)
 }
 
 // addonDrawn is what the renderer keeps of the add-on screen between frames: the layouts, made again

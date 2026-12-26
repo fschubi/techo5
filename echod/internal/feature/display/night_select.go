@@ -333,18 +333,17 @@ func nightOrDefault() (from, to int) {
 }
 
 // setNight saves the night hours, shows them in Home Assistant, and lets the screen take them up.
-// Choosing hours takes the night back from Home Assistant.
+// Choosing hours takes the night back from Home Assistant, and the switch it was run with starts over.
 func (d *Display) setNight(v string) {
 	if err := config.Set().Screen().Night(v); err != nil {
 		slog.Error("saving the night hours failed", "err", err)
 		return
 	}
-	if config.Get().Screen.NightByHA {
-		if err := config.Set().Screen().NightByHA(false); err != nil {
-			slog.Error("saving the night hours failed", "err", err)
-		}
-	}
 	slog.Info("screen: night hours", "hours", cmpOr(v, "never"))
+	if config.Get().Screen.NightByHA {
+		d.setNightByHA(false) // shows the hours too
+		return
+	}
 	d.nightHoursChanged()
 	d.wake()
 }
@@ -417,6 +416,43 @@ func (d *Display) setNightStyle(i int) {
 	}
 	if d.nightStyle != nil {
 		d.nightStyle.Set(nightStyleOptions[i])
+	}
+	d.wake()
+}
+
+func nightBrightnessSelect(d *Display) *esphome.Select {
+	s := &esphome.Select{
+		Base: esphome.Base{
+			ObjectID: "screen_night_clock_digits",
+			Name:     "Night clock digits",
+			Icon:     "mdi:brightness-6",
+			Category: esphome.CategoryConfig,
+		},
+		Options: nightBrightnessOptions,
+	}
+	s.OnCommand = func(v string) {
+		for i, o := range nightBrightnessOptions {
+			if o == v {
+				d.setNightBrightness(i + 1)
+				return
+			}
+		}
+	}
+	return s
+}
+
+// setNightBrightness saves the night clock's pixel brightness (1..5) and redraws at once without
+// changing the screen's backlight.
+func (d *Display) setNightBrightness(level int) {
+	if level < nightBrightnessMin || level > nightBrightnessMax {
+		return
+	}
+	if err := config.Set().Screen().NightClockBrightness(level); err != nil {
+		slog.Error("saving the night clock brightness failed", "err", err)
+		return
+	}
+	if d.nightBrightness != nil {
+		d.nightBrightness.Set(nightBrightnessOptions[level-1])
 	}
 	d.wake()
 }

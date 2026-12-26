@@ -77,6 +77,27 @@ func JarvisNamed(slot int, name string, wordDB float64) {
 	lastSpeaker.heard(slot, name, at)
 }
 
+// turnName is whose voice opened the turn now on (JarvisTurnName); empty for a voice not known.
+var turnName struct {
+	sync.Mutex
+	name string
+}
+
+// JarvisTurnName is whose voice opened the turn now on, for the screen to show over its picture;
+// empty while it is not known, and for a voice it does not know. A follow-up keeps the name of the turn
+// it follows.
+func JarvisTurnName() string {
+	turnName.Lock()
+	defer turnName.Unlock()
+	return turnName.name
+}
+
+func setTurnName(name string) {
+	turnName.Lock()
+	turnName.name = name
+	turnName.Unlock()
+}
+
 // jarvisGreeter is one turn's: it watches the frames after the wake sound and answers by name.
 type jarvisGreeter struct {
 	slot      int
@@ -98,7 +119,11 @@ type jarvisGreeter struct {
 // jarvisGreeter is the greeter for a turn whose wake sound is over at soundEnds; nil for a follow-up
 // or a turn without a sound to wait out, which are not greeted.
 func (c *conversation) jarvisGreeter(slot int, followUp bool, soundEnds time.Time) *jarvisGreeter {
-	if followUp || soundEnds.IsZero() {
+	if followUp {
+		return nil
+	}
+	setTurnName("") // a new turn: whose it is comes with the voice (decide)
+	if soundEnds.IsZero() {
 		return nil
 	}
 	return &jarvisGreeter{slot: slot, opened: greetClock(), soundEnds: soundEnds, loudest: math.Inf(-1)}
@@ -156,6 +181,7 @@ func (g *jarvisGreeter) decide(now time.Time, frame []int16) []int16 {
 	if name == "" {
 		return frame // a voice it does not know: the sound alone
 	}
+	setTurnName(name)
 	loud := math.Round(g.loudest*10) / 10
 	if g.talking {
 		slog.Info("jarvis greet: talking on, sound only", "slot", g.slot+1, "name", name,

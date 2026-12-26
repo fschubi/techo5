@@ -68,6 +68,27 @@ type ampGate struct {
 	mute    string
 	muted   string
 	unmuted string
+	// state, where set, is an amplifier the card has no control to sleep by: its own state, written
+	// behind the driver (the Echo Dot 4th gen's TAS5805M over I2C, amp_brownie.go), with false to
+	// sleep and true to wake. control and mute are empty there, and nothing is written to the mixer.
+	state interface{ set(play bool) error }
+	// rest keeps the amplifier off until something wants the speaker: at a start, a change of output
+	// and Reopen it is left asleep instead of woken (ampRest). The write loop wakes it as after any
+	// idle sleep. Set for the 1st gen Show 5 on 6.18.
+	rest bool
+}
+
+// set puts an amplifier with a state of its own (state) to sleep or back to playing, and says whether
+// it went; true where the gate has none.
+func (g *ampGate) set(play bool) bool {
+	if g.state == nil {
+		return true
+	}
+	if err := g.state.set(play); err != nil {
+		slog.Warn("speaker: the amplifier's state was not written", "play", play, "err", err)
+		return false
+	}
+	return true
 }
 
 // muteKctl is the gate's mute set to hold (true) or let go (false).
@@ -87,6 +108,9 @@ func (g *ampGate) muteKctl(hold bool) kctl {
 // sleep is the order that does not pop going down: the line-out muted first, so the amplifier is
 // switched off with nothing reaching it, then the amplifier.
 func (g *ampGate) sleep() []kctl {
+	if g.state != nil {
+		return nil
+	}
 	seq := []kctl{g.muteKctl(true)}
 	if g.control != "" {
 		seq = append(seq, kctl{name: g.control, value: g.off})
@@ -101,7 +125,7 @@ func (g *ampGate) wake(speaker bool) (on, unmute []kctl) {
 	if g.control != "" {
 		on = []kctl{{name: g.control, value: g.on}}
 	}
-	if speaker {
+	if speaker && g.state == nil {
 		unmute = []kctl{g.muteKctl(false)}
 	}
 	return on, unmute
@@ -193,8 +217,18 @@ func (a *idleAmp) settled(s ampState) {
 func (p *Player) Hold(held bool) { p.claimed.Store(held) }
 
 // wanted is whether anything wants the speaker this period: a claim, or audio in any lane, a ring in
-// progress, a Source attached. Audio going to a sink does not want the codec's amplifier at all.
+// progress, a Source attached, or presence detection's ultrasound tone (SetUltrasound). Audio going to
+// a sink does not want the codec's amplifier at all, but the tone does: it is mixed into what the
+// codec is sent whatever else goes to the sink, and the microphones have to hear it come back.
+//
+// Without the tone here the Echo Dot 4th gen's TAS5805M (amp_brownie.go) slept ampIdleAfter after the
+// last sound and the tone went on into an amplifier in Deep Sleep: every probe heard nothing (-12 to
+// 0 dB against the 25 needed) while the room was quiet, and the same tones were heard 65 to 89 dB
+// over the noise as soon as music had the amplifier awake (techo5-dot#129).
 func (p *Player) wanted() bool {
+	if p.usHz.Load() != 0 {
+		return true
+	}
 	if p.sink.Load() != nil {
 		return false
 	}
@@ -229,23 +263,49 @@ func (p *Player) idleStep() bool {
 // output, the line-out's mute is the headphone path's and is left alone, and the amplifier stays as
 // it is; and not while a switch to the jack drains, which writes the path itself after (setOutput).
 // Declining counts as awake, so it is tried again ampIdleAfter later. So does a sleep overtaken while it
-// waited for pathMu: by a wake (amp, from a path change) or by something wanting the speaker again,
-// which would otherwise go out through an amplifier switched off under it. A sleep whose writes fail
-// leaves the amplifier on, so it counts as awake too.
+// waited for pathMu by something wanting the speaker again, which would otherwise go out through an
+// amplifier switched off under it. Where the state moved on while it waited (a path change woke the
+// amplifier, ampRest or a failed wake left it off, a wake is on its way), it writes nothing and leaves
+// the state alone: awake over an amplifier that is off, the next sound would play silently.
 func (p *Player) ampSleep() {
 	p.pathMu.Lock()
 	defer p.pathMu.Unlock()
-	if p.out != OutputSpeaker || p.draining || !p.idle.is(ampSleeping) || p.wanted() {
+	if !p.idle.is(ampSleeping) {
+		return
+	}
+	if p.out != OutputSpeaker || p.draining || p.wanted() {
 		p.idle.settled(ampAwake)
 		return
 	}
 	// Asleep even when a write failed: half a sleep (the line-out muted, the amplifier left on, or the
 	// other way round) counted as awake would never be undone, and a ring would play into it unheard.
 	// Asleep, the next sound runs the whole wake, which puts both back.
-	if !gateWrite(p, p.gate.sleep()) {
+	if !gateWrite(p, p.gate.sleep()) || !p.gate.set(false) {
 		slog.Warn("speaker: putting the amplifier to sleep failed; the next sound wakes it in full")
 	}
 	p.idle.settled(ampAsleep)
+}
+
+// ampRest is amp(true) for a gate that rests (ampGate.rest) while nothing wants the speaker: the
+// amplifier is put, or left, off and counts as asleep, so the next sound runs the whole wake. It says
+// whether it did; false means something wants the speaker and the amplifier is to be woken now. With
+// the speaker not the output, the line-out's mute belongs to the headphone path and is left alone.
+func (p *Player) ampRest() bool {
+	p.pathMu.Lock()
+	defer p.pathMu.Unlock()
+	if p.wanted() {
+		return false
+	}
+	seq := p.gate.sleep()
+	if p.out != OutputSpeaker || p.draining {
+		seq = []kctl{{name: p.gate.control, value: p.gate.off}}
+	}
+	if !gateWrite(p, seq) {
+		slog.Warn("speaker: leaving the amplifier off failed")
+	}
+	p.wakeFails.Store(0)
+	p.idle.settled(ampAsleep)
+	return true
 }
 
 // ampWake switches the gated amplifier on and, where the speaker is the output and its path is in
@@ -255,7 +315,7 @@ func (p *Player) ampWake() {
 	p.pathMu.Lock()
 	defer p.pathMu.Unlock()
 	on, unmute := p.gate.wake(p.out == OutputSpeaker && !p.draining)
-	if !gateWrite(p, on) {
+	if !gateWrite(p, on) || !p.gate.set(true) {
 		// The amplifier may still be off: left awake, a ring or an alarm would play into it unheard.
 		// Asleep, the next period that wants the speaker tries the wake again, the audio held meanwhile;
 		// after wakeTries in a row the audio is let out anyway rather than held for good.

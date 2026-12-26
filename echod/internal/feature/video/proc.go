@@ -16,6 +16,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/HuskerMinion/techo5/echod/internal/lib/ownca"
 )
 
 // ffmpegPath is the decoder, when the tests set one; else TECHO5_FFMPEG names it (a test daemon run
@@ -100,8 +102,8 @@ var (
 	vp9Decoder = []byte("Invalid compressed header size")
 )
 
-// caFile is where the image keeps the certificate authorities, for https.
-const caFile = "/etc/ssl/certs/ca-certificates.crt"
+// caFile is where the image keeps the certificate authorities, for https. A variable for the tests.
+var caFile = "/etc/ssl/certs/ca-certificates.crt"
 
 // Installed is whether this image carries the decoder: an older image offers the switches but plays
 // nothing.
@@ -242,6 +244,57 @@ func start(ctx context.Context, args []string, decode, sound bool) (*decoder, er
 	return d, nil
 }
 
+// startPipe runs ffmpeg for a pipe-fed stream (videostream1): stdin is the container byte pipe
+// (pipe:0), fd 3 is the Matroska output pipe, and network access is stripped (no aidInet group, and
+// an empty network namespace when running as root).
+func startPipe(ctx context.Context, args []string, stdin *os.File) (*decoder, error) {
+	cred, err := decoderCred()
+	if err != nil {
+		return nil, err
+	}
+	var pipeCred *syscall.Credential
+	if cred != nil {
+		c := *cred
+		// No network needed for pipe:0; drop Android's inet group.
+		c.Groups = []uint32{}
+		pipeCred = &c
+	}
+	d := &decoder{stderr: &tail{}, done: make(chan struct{})}
+	name, argv := wrap(decoderPath(), args)
+	cmd := exec.CommandContext(ctx, name, argv...)
+	cmd.Dir = "/"
+	cmd.Env = decoderEnv
+	cmd.Stdin = stdin
+	cmd.Stderr = d.stderr
+	attr := &syscall.SysProcAttr{Credential: pipeCred, Setpgid: true, Pdeathsig: syscall.SIGKILL}
+	if pipeCred != nil && os.Geteuid() == 0 {
+		// Isolate in an empty network namespace on the device so ffmpeg cannot open any socket.
+		attr.Cloneflags = syscall.CLONE_NEWNET
+	}
+	cmd.SysProcAttr = attr
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = 2 * time.Second
+	vr, vw, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	growPipe(vr)
+	d.video = vr
+	cmd.ExtraFiles = []*os.File{vw}
+	if err := cmd.Start(); err != nil {
+		vw.Close()
+		vr.Close()
+		return nil, err
+	}
+	vw.Close() // the child's now
+	d.cmd = cmd
+	go func() {
+		d.err = cmd.Wait()
+		close(d.done)
+	}()
+	return d, nil
+}
+
 // growPipe gives the pipe a megabyte, the most an unprivileged reader could ask for: a second of a
 // video's frames does not fit, but several of its sound do, and every bit of slack is a stall the
 // decoder rides out.
@@ -306,9 +359,11 @@ func probe(ctx context.Context, url string, insecure bool, proxy string) (Info, 
 // probeTimeout is how long the address has to say what it is.
 const probeTimeout = 20 * time.Second
 
+// caFileIf is the bundle the decoder checks https against: the image's, with a certificate authority
+// of the owner's own after its roots when one is saved (lib/ownca), or none on an image without one.
 func caFileIf() string {
 	if _, err := os.Stat(caFile); err == nil {
-		return caFile
+		return ownca.Bundle(caFile)
 	}
 	return ""
 }

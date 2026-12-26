@@ -68,6 +68,7 @@ var clockStyles = []clockStyleChoice{
 	{"Stack", styleStack},
 	{"Overlap", styleOverlap},
 	{"Weather", styleWeather},
+	{"Jarvis Home", styleJarvisHome}, // echo-jarvis-os: jarvis_home.go
 }
 
 // clockStyleList is every Clock style choice now: the built-in styles, then installed add-ons
@@ -97,8 +98,15 @@ func clockStyleChosen() clockStyleChoice {
 }
 
 // clockStyle is the style in force; an unknown one, from a newer build or a removed add-on, is the
-// classic face.
-func clockStyle() string { return clockStyleChosen().value }
+// classic face. While auto-cycle is running it returns the transient cycled face without writing
+// flash on every interval tick.
+func clockStyle() string {
+	list := clockStyleList()
+	if v, ok := activeCycleStyle(list); ok {
+		return v
+	}
+	return list[clockStyleIndexIn(list)].value
+}
 
 // clockStyleOptions are the styles' names for Home Assistant and the setup page, which stay in English
 // whatever the screen's language: Home Assistant chooses one by its name.
@@ -190,6 +198,8 @@ func (d *Display) setClockStyleChoice(c clockStyleChoice) bool {
 		slog.Error("saving the clock style failed", "err", err)
 		return false
 	}
+	clearCycleStyle()
+	d.styleCycle.reset()
 	if d.clockStyleSel != nil {
 		d.clockStyleSel.Set(c.label)
 	}
@@ -232,13 +242,27 @@ func (d *Display) setClockStyleDrawn(drawn string) bool {
 // styleNameFor is how long a swipe's new style says its name.
 const styleNameFor = 1500 * time.Millisecond
 
-// stepClockStyle turns to the next style (+1) or the one before (-1), from a swipe across the clock,
-// and says its name for a moment.
+// stepClockStyle turns to the next style (+1) or the one before (-1), from a swipe across the
+// clock, following the owner's configured swipe faces and order, and says its name for a moment.
+// While auto-cycle is on the swipe only changes what is shown, like the cycle's own steps: the
+// saved face stays as it is, so a hand brushing past writes no flash and the cycle keeps stepping
+// from the face just swiped to (#1156).
 func (d *Display) stepClockStyle(step int) {
-	list := clockStyleList()
-	n := len(list)
-	i := ((clockStyleIndexIn(list)+step)%n + n) % n
-	c := list[i]
+	sc := config.Get().Screen
+	list := swipeClockStyles(clockStyleList(), sc.SwipeOrder, sc.SwipeExclude)
+	c, ok := stepSwipeStyle(list, clockStyle(), step)
+	if !ok {
+		return
+	}
+	if sc.StyleCycleActive() {
+		// A swipe while the carousel runs is a peek, not a pick: no name shown over it (the owner
+		// watching faces turn does not want each one announced), nothing saved, full dwell again.
+		setCycleStyle(c.value)
+		d.styleCycle.reset() // the face just swiped to gets its full dwell before the next step
+		slog.Info("screen: clock face by a swipe while auto-cycle is on", "style", c.label)
+		d.wake()
+		return
+	}
 	d.mu.Lock()
 	d.styleNamed, d.styleNamedUntil = clockStyleNameFor(c), time.Now().Add(styleNameFor)
 	d.mu.Unlock()

@@ -67,6 +67,10 @@ type CommandReply struct {
 	// Text is what the command says back, which Home Assistant may speak; or, with OK false, why it
 	// did not work.
 	Text string `json:"text,omitempty"`
+	// ListenSeconds asks the device to go on listening for this long, at most MaxListenSeconds, once this
+	// answer has been said (CapListenLonger). It counts only in the answer to a command the assistant
+	// called; anywhere else nothing is made of it.
+	ListenSeconds int `json:"listen_seconds,omitempty"`
 }
 
 // Fire is event.fire: esphome.techo5_addon on Home Assistant's bus, with the add-on's id, name and
@@ -91,10 +95,12 @@ type Dropped struct {
 	Dropped int `json:"dropped"`
 }
 
-// Sound is sound.play: one of Sounds by Name, or a WAV among the add-on's extra files by File.
+// Sound is sound.play: one of Sounds by Name, a WAV among the add-on's extra files by File, or, with
+// sound.upload (upload1), a sound the owner uploaded for it by Upload. Exactly one of the three.
 type Sound struct {
-	Name string `json:"name,omitempty"`
-	File string `json:"file,omitempty"`
+	Name   string `json:"name,omitempty"`
+	File   string `json:"file,omitempty"`
+	Upload string `json:"upload,omitempty"`
 }
 
 // TimerStart is timer.start.
@@ -206,6 +212,16 @@ const (
 	MediaStoppedByAddon = "addon"
 )
 
+// AudioState is an audio.state event's data. Held is true while the device holds the audio.play
+// add-on's stream (a call, other music, a turn with Music during a turn set to Pause): what is sent to
+// audio.sock meanwhile is thrown away.
+type AudioState struct {
+	Held bool `json:"held"`
+	// DelayMs is how long what the device has taken off audio.sock takes to be heard, the socket's own
+	// contents not counted; 0 where the device does not say.
+	DelayMs int `json:"delay_ms,omitempty"`
+}
+
 // MediaState is what media an add-on started is doing: a media.state event's data, and media.status's
 // answer. It is only ever about media the add-on started itself.
 type MediaState struct {
@@ -245,12 +261,13 @@ func Ms(d time.Duration) *int64 {
 type None struct{}
 
 // CommandEvent is a command called from Home Assistant: by the addon_command action, which waits for
-// a CommandReply when Call is not 0, or by the command's button.
+// a CommandReply when Call is not 0, or by the command's button; or by the device's voice assistant,
+// which waits for one too.
 type CommandEvent struct {
 	Call    uint64         `json:"call,omitempty"`
 	Command string         `json:"command"`
 	Args    map[string]any `json:"args,omitempty"`
-	// From is "action" or "button".
+	// From is "action", "button" or "assistant" (FromAssistant).
 	From string `json:"from"`
 }
 
@@ -277,7 +294,7 @@ type SettingsTest struct {
 }
 
 // EntityCommand is Home Assistant setting one of the add-on's entities: a switch turned, an option
-// picked, a number set (State), or a button pressed (Press).
+// picked, a number set, a text written (State), or a button pressed (Press).
 type EntityCommand struct {
 	ID    string `json:"id"`
 	State any    `json:"state,omitempty"`
@@ -389,10 +406,15 @@ const MaxVoiceText = 1000
 // Heard and Reply are only ever given to an add-on granted voice.transcripts, and only while the device
 // sends Home Assistant the words too (its Send voice text switch); voice.status never has them. They are
 // the turn's words so far: Heard once the words are known, Reply once the answer has come.
+//
+// In VoiceReplying, Audio is false (omitted on the wire) when Home Assistant hands over the answer and
+// becomes true on a second VoiceReplying event the moment the first reply audio reaches the speaker,
+// once per reply; if no audio ever arrives, the turn ends without Audio ever becoming true.
 type VoiceEvent struct {
 	State string `json:"state"`
 	Heard string `json:"heard,omitempty"`
 	Reply string `json:"reply,omitempty"`
+	Audio bool   `json:"audio,omitempty"`
 }
 
 // Panel kinds, reasons, touch phases, and key names for direct panel handoff (panel.take).
@@ -435,6 +457,7 @@ type PanelLease struct {
 	AudioSocket string       `json:"audio_socket,omitempty"`
 	AudioRate   int          `json:"audio_rate,omitempty"`
 	AudioCh     int          `json:"audio_channels,omitempty"`
+	SeatSocket  string       `json:"seat_socket,omitempty"`
 	Inputs      []PanelInput `json:"inputs,omitempty"`
 }
 

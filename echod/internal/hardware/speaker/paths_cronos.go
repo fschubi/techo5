@@ -45,7 +45,7 @@ const (
 // athena on TECHO5's mainline kernels has no such fault, and its pcmC0D1c is the microphones' capture
 // (an older tools/linux/athena kernel) or the echo reference (DL1_AWB_Record), so nothing is held
 // there. Nor on the Skylight, which has no MediaTek AFE.
-var DRAMHold = onThinkSmart("", onSkylight("", onMainline("", "/dev/snd/pcmC0D1c")))
+var DRAMHold = onSparrow("", onThinkSmart("", onSkylight("", onMainline("", cronosDRAMHold(layout.ShowMainline())))))
 
 // startFull starts the stream only once the whole ring is written, at open and after every underrun.
 //
@@ -59,13 +59,15 @@ var DRAMHold = onThinkSmart("", onSkylight("", onMainline("", "/dev/snd/pcmC0D1c
 // seen to end the storm on a unit yet.
 const startFull = true
 
-// On cronos the AIC3101 codec is left as the kernel brings it up, the playback stream is driven
+// On cronos with Amazon's 4.9 kernel the AIC3101 codec is left as the kernel brings it up, the playback stream is driven
 // at unity and the volume curve is applied in software; there is nothing to route, and the
 // amplifier switch is never touched (see AmpSwitch below). One write matters: the MAX98396 comes
 // up in "Speaker Safe Mode", a power cap that takes about 30 dB off the output (measured
 // 2026-09-15: a 0.3 FS tone at the mic went from -47 to -15 dBFS when it was cleared). Amazon's
 // HAL cleared it at boot; with Android on the null HAL nobody does, so the daemon does. Codec
 // writes are cached until the stream powers up, which is why this goes before the first write.
+// On TECHO5's 6.18 kernel none of this runs (cronosBoardInit returns nil there): the daemon sets the
+// amplifier to these same 4.9 levels, safe mode off included, and watches them (amp_cronos618.go).
 //
 // The 1st gen (checkers) has neither chip: a Realtek RT5616 codec and an amplifier on a GPIO, and
 // the kernel leaves the codec connected to nothing, which Amazon's audio layer wired once at boot.
@@ -109,6 +111,9 @@ const startFull = true
 var initSequence = boardInit()
 
 func boardInit() []kctl {
+	if layout.Sparrow() {
+		return sparrowOpen
+	}
 	if layout.ThinkSmart() {
 		return thinkSmartInit
 	}
@@ -121,7 +126,26 @@ func boardInit() []kctl {
 	if layout.Athena() {
 		return nil
 	}
-	return showInit(rt5616())
+	// cronos alone by name: on 6.18 its amplifier is set up by amp_cronos618.go, so it writes nothing
+	// here. checkers has its RT5616 to set up on either kernel.
+	return checkersRest(cronosBoardInit(layout.CronosMainline()), layout.CheckersMainline())
+}
+
+// checkersRest is the init sequence of the 1st gen Show 5 on 6.18 (mainline): the same writes, with
+// the amplifier written off ("On", the switch is active low) where 4.9 has it written on. The 6.18
+// card comes up with the amplifier off, and it stays off until something plays (ampGate.rest). Any
+// other board, and checkers on 4.9, gets seq as it is.
+func checkersRest(seq []kctl, mainline bool) []kctl {
+	if !mainline {
+		return seq
+	}
+	out := slices.Clone(seq)
+	for i := range out {
+		if out[i].name == "Ext_Speaker_Amp_Switch" {
+			out[i].value = "On"
+		}
+	}
+	return out
 }
 
 var athenaMainlineInit = append(athenaMainlineRoutes, kctl{name: athenaMaster, level: athenaMasterUnity})
@@ -180,13 +204,13 @@ var athenaMainlineRoutes = []kctl{
 
 // openSequence is written before the playback device is opened: athena's mainline routes, and nothing
 // on any other Show.
-var openSequence = onThinkSmart(thinkSmartRoutes, onMainline(athenaMainlineRoutes, nil))
+var openSequence = onSparrow(sparrowOpen, onThinkSmart(thinkSmartRoutes, onMainline(athenaMainlineRoutes, nil)))
 
 // PlaybackDevice is the playback PCM: the AFE's DL1 into the codec on the Show 5s and crown, and on
 // athena "I2S0DL1_PLayback", the AFE's DL1 into the TAS5805M (hw:0,7). On athena's mainline kernel
 // DL1 is the card's first front end, Playback_1 (hw:0,0). The Skylight's simple-audio-card has one
 // playback device, hw:0,0.
-var PlaybackDevice = onThinkSmart(0, onSkylight(0, onMainline(0, onAthena(7, 23))))
+var PlaybackDevice = onSparrow(4, onThinkSmart(0, onSkylight(0, onMainline(0, cronosPlaybackDevice(layout.ShowMainline())))))
 
 // hwRate is the rate the card runs at. Everything up to the card works at Rate; athena's amplifier
 // runs at 96 kHz, as Fire OS runs it (AFE.cfg: "Speakers SamplingRate" 48000, "SpeakerHw
@@ -208,18 +232,18 @@ const athenaRingMax = 24576
 // was barely audible, so athena now plays at crown's level: the same volume curves in front of the
 // same Crown tuning set, nothing trimmed. The amplifier's own protection (its -9.5 dB analog gain and
 // the DSP limiter Amazon's driver loads) is untouched, and athenaTrimDB stays a cut, never a boost.
-var hwTrimDB = onAthena(athenaTrimDB, 0)
+var hwTrimDB = onSparrow(sparrowTrimDB, onAthena(athenaTrimDB, 0))
 
 const athenaTrimDB = 0.0
 
 // hwBits is the sample width the card is sent: Bits, as everything up to it works.
-const hwBits = Bits
+var hwBits = onSparrow(32, Bits)
 
 // softRef is whether the speaker may feed the software echo reference (lib/echoref), which it does
 // only while the microphones use it (echoref.InUse): athena on the mainline kernel, when the card's
 // own DL1_AWB_Record did not open (mic/athena.go), and both Echo Show 5s and the 1st gen Show 8, whose
 // loopback the canceller cannot use above the bass (mic/softref_cronos.go).
-var softRef = layout.AthenaMainline() || layout.Show5() || layout.Crown() || layout.ThinkSmart()
+var softRef = layout.AthenaMainline() || layout.Show5() || layout.Crown() || layout.ThinkSmart() || layout.Sparrow()
 
 // onMainline picks the value for athena on TECHO5's mainline kernel over any other.
 func onMainline[T any](mainline, other T) T {
@@ -227,6 +251,30 @@ func onMainline[T any](mainline, other T) T {
 		return mainline
 	}
 	return other
+}
+
+// cronosDRAMHold, cronosPlaybackDevice and cronosBoardInit are the 2nd gen Show 5's values as a function
+// of whether its kernel is mainline, so both are testable on any host. On 6.18 there is no pcmC0D1c to
+// hold, the card has no playback yet, and the 4.9 codec's controls are not there to write.
+func cronosDRAMHold(mainline bool) string {
+	if mainline {
+		return ""
+	}
+	return "/dev/snd/pcmC0D1c"
+}
+
+func cronosPlaybackDevice(mainline bool) int {
+	if mainline {
+		return 0
+	}
+	return onAthena(7, 23)
+}
+
+func cronosBoardInit(mainline bool) []kctl {
+	if mainline {
+		return nil
+	}
+	return showInit(rt5616())
 }
 
 // onSkylight picks the Skylight's value over any other.
@@ -390,6 +438,10 @@ var firstCurves = map[string][VolumeSteps + 1]float64{
 	},
 }
 
+// builtinMusicRows is empty: no tuning set here chooses its filters by a built-in VolumeCurves.xml row
+// (vendor_volume.go).
+var builtinMusicRows = map[string][VolumeSteps + 1]int{}
+
 // mute is the attenuation the curves use for step 0.
 const mute = -90
 
@@ -430,13 +482,22 @@ const MuteSwitch = ""
 //
 // crown has the same codec and the same active-low switch (showInit), and very likely the same hum,
 // but nobody has listened to this on one yet, so it keeps its amplifier on.
-var idleGate = showIdleGate(layout.Checkers())
+var idleGate = restingGate(showIdleGate(layout.Checkers()), layout.CheckersMainline())
 
 func showIdleGate(checkers bool) *ampGate {
 	if !checkers {
 		return nil
 	}
 	return &ampGate{control: "Ext_Speaker_Amp_Switch", on: "Off", off: "On", mute: "OUT Playback Switch"}
+}
+
+// restingGate is g with the amplifier left off until something plays, where rest says so: the 1st
+// gen Show 5 on 6.18. On 4.9 it is on from the start and sleeps once idle, as before.
+func restingGate(g *ampGate, rest bool) *ampGate {
+	if g != nil {
+		g.rest = rest
+	}
+	return g
 }
 
 // mayHaveTAS5805M is whether a board of this build can carry the TAS5805M amplifier (GainAvailable):

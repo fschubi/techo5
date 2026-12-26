@@ -31,6 +31,9 @@
 // A device that has already answered keeps the turn. A claim that arrives after that, however much better,
 // is told so, and the device that sent it stands down: taking the turn away would leave nobody answering,
 // since Home Assistant refuses the same wake word from a second device for a moment after the first.
+// A faint win, still waiting on Home Assistant's answer, has not answered yet (#944): a claim that arrives
+// meanwhile is kept and accepted, and once Home Assistant hears the word the faint device steps aside if
+// one of them heard it better.
 //
 // It fails open: with no house word, no other devices, a claim that does not arrive or anything else
 // going wrong, a device answers exactly as it would without this. The most it can cost is the moment it
@@ -66,6 +69,8 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/layout"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/safe"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/tlsskip"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/wake"
 )
 
 func init() {
@@ -102,8 +107,11 @@ const (
 	// bodyWithin is how long a signed-looking claim has to arrive whole: one is a few hundred bytes.
 	bodyWithin = 2 * time.Second
 
-	// maxPeers bounds the devices one wake word is told to, which mDNS alone decides.
-	maxPeers = 16
+	// maxPeers bounds the devices one wake word is told to, which mDNS alone decides. Well above a real
+	// home: at 16, a house of 19 (peers are in name order) never told its last three about a wake word, so
+	// a device named early and one named late both answered whenever the late one heard it worse
+	// (2026-12-20, two Shows of the owner's 19 devices; #1090).
+	maxPeers = 64
 
 	// unsurePrefix makes an unsure claim's word: the wake word asked about, behind it.
 	unsurePrefix = "unsure:"
@@ -174,19 +182,35 @@ type pending struct {
 	at     time.Time // when the word was heard
 	window time.Duration
 	wake   bool // a wake word rather than a command word (Answer, #102)
+	addon  bool // an add-on wake word (wake1), never sent to Home Assistant's faint verifier
 
 	// peers is how many devices were told of it, for the log.
 	peers int
+	told  int // the peers a claim goes to: peers, up to maxPeers
 
 	// clarity is how clearly this device heard it, before the offset and any lead: what Confirm
 	// below nearest-device score is measured against (#503), so an offset set to lean the decision
 	// doesn't make every wake faint, or none.
 	clarity float64
 
+	// slot is the wake word's slot, -1 for a word that is not one (Answer).
+	slot int
+
 	// answered is set once the turn opened here; answeredAt when it did; elsewhere when a device that
 	// already answered said so.
 	answered, elsewhere bool
-	answeredAt          time.Time
+	// elsewhereBy names the device that said it had already answered (answeredElsewhere).
+	elsewhereBy string
+	answeredAt  time.Time
+
+	// provisional is a faint win waiting on Home Assistant's answer (#503, #944): not answered yet, so a
+	// claim that comes in meanwhile is kept and accepted rather than turned away, and one that beat it
+	// is weighed again once Home Assistant hears the word (BeatenSince). Home Assistant's yes, or the
+	// wake opening without being asked, makes it answered; anything else leaves it unanswered.
+	provisional bool
+
+	// posted is how many of the claim's sends to the others had finished, for the log.
+	posted int
 
 	// held is when this claim began waiting on an unsure one that beat it, zero while it has not.
 	held time.Time
@@ -220,16 +244,19 @@ type Nearest struct {
 	wokeClear func(slot int, at time.Time, clarity float64, chimed time.Time, overTurn bool)
 	// chime plays the wake sound for a wake word as it is heard, ahead of the decision, and says when,
 	// zero when it did not (voice's ChimeNow, #727).
-	chime     func(slot int) time.Time
-	wokeNow   func(slot int)
-	faint     func(slot int, at time.Time, clarity float64, overTurn bool) // a faint win (won): asked about first, else wokeClear's (#503)
-	busy      func() bool
-	cancel    func() // ends the turn running here (cutOff)
-	canAnswer func(slot int) bool
-	wakeWord  func(slot int) string
-	score     func() float64
-	mean      func() float64
-	hears     func() bool
+	chime          func(slot int) time.Time
+	wokeNow        func(slot int)
+	wokeAddon      func(slot int, at time.Time, token uint64)
+	wokeAddonClear func(slot int, at time.Time, clarity float64, chimed time.Time, overTurn bool, token uint64)
+	dropCrossing   func(slot int, token uint64)
+	faint          func(slot int, at time.Time, clarity float64, overTurn bool) // a faint win (won): asked about first, else wokeClear's (#503)
+	busy           func() bool
+	cancel         func() // ends the turn running here (cutOff)
+	canAnswer      func(slot int) bool
+	wakeWord       func(slot int) string
+	score          func() float64
+	mean           func() float64
+	hears          func() bool
 	// onCall is whether a call is up here and lets the wake word through (phone.WakeAllowed): a wake word
 	// heard during one is most likely for this device, the one somebody wants to hang up, so its claim
 	// leads by onCallLead. Only then: a device on a call that does not take wake words claims as any other.
@@ -318,6 +345,15 @@ func build() *Nearest {
 			}
 			voice.Get().WokeChimed(slot, at, clarity, chimed)
 		},
+		wokeAddon: func(slot int, at time.Time, token uint64) {
+			voice.Get().WokeAddon(slot, at, token)
+		},
+		wokeAddonClear: func(slot int, at time.Time, clarity float64, chimed time.Time, overTurn bool, token uint64) {
+			voice.Get().WokeAddonClear(slot, at, clarity, chimed, overTurn, token)
+		},
+		dropCrossing: func(slot int, token uint64) {
+			voice.Get().DropWakeCrossing(slot, token)
+		},
 		chime: func(slot int) time.Time { return voice.Get().ChimeNow(slot) },
 		faint: func(slot int, at time.Time, clarity float64, overTurn bool) {
 			if overTurn {
@@ -352,12 +388,14 @@ func build() *Nearest {
 		},
 	}
 	n.fanout = func(peers []announce.Peer, mine *pending) {
-		if len(peers) > maxPeers {
-			peers = peers[:maxPeers]
-		}
+		peers = capPeers(peers)
 		for _, p := range peers {
 			safe.Go("nearest claim", func() {
-				if post(p, mine.claim) {
+				there := post(p, mine.claim)
+				n.mu.Lock()
+				mine.posted++
+				n.mu.Unlock()
+				if there {
 					n.answeredElsewhere(mine, p.Name)
 				}
 			})
@@ -382,17 +420,13 @@ func build() *Nearest {
 		}
 	}
 	n.tell = func(peers []announce.Peer, c claim) {
-		if len(peers) > maxPeers {
-			peers = peers[:maxPeers]
-		}
+		peers = capPeers(peers)
 		for _, p := range peers {
 			safe.Go("nearest unsure claim", func() { post(p, c) })
 		}
 	}
 	n.tellTurn = func(peers []announce.Peer, ts turnState) {
-		if len(peers) > maxPeers {
-			peers = peers[:maxPeers]
-		}
+		peers = capPeers(peers)
 		for _, p := range peers {
 			safe.Go("nearest turn state", func() { postTurn(p, ts) })
 		}
@@ -403,6 +437,8 @@ func build() *Nearest {
 	voice.SetConfirmedContest(n.Confirmed)
 	voice.SetAskingClaim(n.Asking)
 	voice.SetPeerWake(n.PeerWake)
+	voice.SetFaintBeaten(n.BeatenSince)
+	voice.SetFaintAnswered(n.FaintAnswered)
 	return n
 }
 
@@ -476,7 +512,7 @@ func (n *Nearest) Woke(slot int) {
 	if !over {
 		early = func(clarity float64) time.Time { return n.chimeAtOnce(slot, clarity) }
 	}
-	n.contend(n.wakeWord(slot), n.now(), true, over,
+	n.contend(slot, n.wakeWord(slot), n.now(), true, over,
 		func() bool { return n.canAnswer(slot) },
 		func(at time.Time, score float64, chimed time.Time, overTurn bool) {
 			n.wonOver(over, overTurn, slot, at, score, chimed)
@@ -529,12 +565,74 @@ func (n *Nearest) WokeGated(slot int, at time.Time, gate func(open func())) {
 	}
 	// No sound before the gate: the command word may yet be what was said, and then nothing opens. The
 	// turn chimes as it opens, as it always has.
-	n.contend(n.wakeWord(slot), at, true, over,
+	n.contend(slot, n.wakeWord(slot), at, true, over,
 		func() bool { return n.canAnswer(slot) },
 		func(at time.Time, score float64, _ time.Time, overTurn bool) {
 			gate(func() { n.wonOver(over, overTurn, slot, at, score, time.Time{}) })
 		},
 		func() { gate(func() { n.woke(slot, at) }) }, lost, nil)
+}
+
+// WokeAddon is Woke / WokeGated for a wake1 add-on detection carrying its crossing token. When
+// another device wins the claim, dropCrossing clears the unconsumed crossing immediately.
+func (n *Nearest) WokeAddon(slot int, at time.Time, token uint64, hold bool, gate func(open func())) {
+	over := n.busy()
+	lost := func() {
+		if n.dropCrossing != nil {
+			n.dropCrossing(slot, token)
+		}
+		if over {
+			if hold && gate != nil {
+				gate(n.cutOff)
+				return
+			}
+			n.cutOff()
+		}
+	}
+	openNow := func() {
+		if n.wokeAddon != nil {
+			n.wokeAddon(slot, at, token)
+			return
+		}
+		n.woke(slot, at)
+	}
+	openWon := func(heardAt time.Time, score float64, chimed time.Time, overTurn bool) {
+		n.wonAddon(over, overTurn, slot, heardAt, score, chimed, token)
+	}
+	if hold && gate != nil {
+		n.contendAddon(slot, n.wakeWord(slot), n.now(), over,
+			func() bool { return n.canAnswer(slot) },
+			func(heardAt time.Time, score float64, _ time.Time, overTurn bool) {
+				gate(func() { openWon(heardAt, score, time.Time{}, overTurn) })
+			},
+			func() { gate(openNow) }, lost, nil)
+		return
+	}
+	var early func(clarity float64) time.Time
+	if !over && n.chime != nil {
+		// Add-on wake words are never sent to Home Assistant's faint verifier, so they chime at
+		// once regardless of ConfirmBelowScore.
+		early = func(float64) time.Time { return n.chime(slot) }
+	}
+	n.contendAddon(slot, n.wakeWord(slot), n.now(), over,
+		func() bool { return n.canAnswer(slot) },
+		openWon, openNow, lost, early)
+}
+
+func (n *Nearest) wonAddon(over, overTurn bool, slot int, at time.Time, score float64, chimed time.Time, token uint64) {
+	if over {
+		if n.wokeAddonClear != nil {
+			n.wokeAddonClear(slot, at, score, time.Time{}, true, token)
+			return
+		}
+		n.wokeClear(slot, at, score, time.Time{}, true)
+		return
+	}
+	if n.wokeAddonClear != nil {
+		n.wokeAddonClear(slot, at, score, chimed, overTurn, token)
+		return
+	}
+	n.wokeClear(slot, at, score, chimed, overTurn)
 }
 
 // won is a wake word this device won, having heard it with score (pending.clarity). One under Confirm below
@@ -549,6 +647,12 @@ func (n *Nearest) won(slot int, at time.Time, score float64, chimed time.Time, o
 		slog.Info("nearest device: heard it faintly, asking home assistant", "score", round(score),
 			"below", config.Get().Wake.OnHA.FaintBelow())
 		n.faint(slot, at, score, overTurn)
+		return
+	}
+	// Faint when decided, the setting changed since: it opens now, so it is answered here, unless a
+	// better claim came in meanwhile.
+	if by, theirs, beaten := n.FaintAnswered(at); beaten {
+		slog.Info("nearest device: another heard it better before the wake opened", "by", by, "score", round(theirs))
 		return
 	}
 	n.wokeClear(slot, at, score, chimed, overTurn)
@@ -576,7 +680,7 @@ func (n *Nearest) wonOver(over, overTurn bool, slot int, at time.Time, score flo
 // not asked about again (#503).
 func (n *Nearest) Confirmed(slot int, at time.Time, clarity, mean float64, settled func(confirmed bool), decide func(answer, claimed, overTurn bool)) {
 	over := n.busy()
-	n.contendHeard(n.wakeWord(slot), at, clarity, finite(mean), true, true, over,
+	n.contendHeard(slot, n.wakeWord(slot), at, clarity, finite(mean), true, true, over, false,
 		func() bool { return n.canAnswer(slot) },
 		func(_ time.Time, _ float64, _ time.Time, overTurn bool) { decide(true, true, overTurn) },
 		func() {
@@ -665,7 +769,7 @@ func (n *Nearest) Asking(slot int, clarity, mean float64) (settled func(confirme
 // after the window, and the others hear nothing of it. Word names what was said, so it is not taken for
 // a wake word or for another word.
 func (n *Nearest) Answer(word string, can func() bool, act func()) {
-	n.contend(word, n.now(), false, false, can, func(time.Time, float64, time.Time, bool) { act() }, act, nil, nil)
+	n.contend(-1, word, n.now(), false, false, can, func(time.Time, float64, time.Time, bool) { act() }, act, nil, nil)
 }
 
 // contend is the claim every word goes through; wake is whether it is a wake word, and over whether a
@@ -677,12 +781,20 @@ func (n *Nearest) Answer(word string, can func() bool, act func()) {
 // lost, if not nil, runs when another device has the word instead. early, if not nil, plays the wake
 // sound once the word is claimed and says when (#727), which open is then given; open's third argument
 // is zero otherwise.
-func (n *Nearest) contend(word string, at time.Time, wake, over bool, can func() bool, open func(time.Time, float64, time.Time, bool), now, lost func(), early func(clarity float64) time.Time) {
+func (n *Nearest) contend(slot int, word string, at time.Time, wake, over bool, can func() bool, open func(time.Time, float64, time.Time, bool), now, lost func(), early func(clarity float64) time.Time) {
 	if n.passes(wake, can) {
 		now()
 		return
 	}
-	n.contendHeard(word, at, n.score(), n.measured(wake), wake, false, over, can, open, now, lost, early)
+	n.contendHeard(slot, word, at, n.score(), n.measured(wake), wake, false, over, false, can, open, now, lost, early)
+}
+
+func (n *Nearest) contendAddon(slot int, word string, at time.Time, over bool, can func() bool, open func(time.Time, float64, time.Time, bool), now, lost func(), early func(clarity float64) time.Time) {
+	if n.passes(true, can) {
+		now()
+		return
+	}
+	n.contendHeard(slot, word, at, n.score(), n.measured(true), true, false, over, true, can, open, now, lost, early)
 }
 
 // measured is this device's mean standout for a wake word's claim, or nil for any other word or when it is
@@ -767,8 +879,8 @@ func (n *Nearest) lastPeerHeard() time.Time {
 // standout, nil when it was not measured; confirmed marks a wake Home Assistant confirmed (#832), over
 // marks a turn running here as the word was heard (#102), lost, if not nil, runs when another device has
 // it instead, and early, if not nil, chimes as the word is claimed.
-func (n *Nearest) contendHeard(word string, at time.Time, clarity float64, mean *float64, wake, confirmed, over bool, can func() bool, open func(time.Time, float64, time.Time, bool), now, lost func(), early func(clarity float64) time.Time) {
-	if n.passes(wake, can) {
+func (n *Nearest) contendHeard(slot int, word string, at time.Time, clarity float64, mean *float64, isWake, confirmed, over, addon bool, can func() bool, open func(time.Time, float64, time.Time, bool), now, lost func(), early func(clarity float64) time.Time) {
+	if n.passes(isWake, can) {
 		now()
 		return
 	}
@@ -781,7 +893,7 @@ func (n *Nearest) contendHeard(word string, at time.Time, clarity float64, mean 
 		if t := n.lastPeerHeard(); !t.IsZero() {
 			last = n.now().Sub(t).Round(time.Second).String()
 		}
-		n.skip(wake, "no other devices known", "devices", len(all), "last_heard_ago", last)
+		n.skip(isWake, "no other devices known", "devices", len(all), "last_heard_ago", last)
 		now()
 		return
 	}
@@ -790,12 +902,15 @@ func (n *Nearest) contendHeard(word string, at time.Time, clarity float64, mean 
 	window := c.Nearest.Window()
 	mine := &pending{
 		claim: claim{From: c.Device.Name, Turn: newTurn(), Word: word, Confirmed: confirmed, Over: over,
-			Score: clarity + float64(c.Nearest.Offset) + n.lead(wake), Mean: mean},
+			Score: clarity + float64(c.Nearest.Offset) + n.lead(isWake), Mean: mean},
 		at:      at,
 		window:  window,
-		wake:    wake,
+		wake:    isWake,
+		addon:   addon || strings.HasPrefix(word, wake.AddonPrefix),
+		slot:    slot,
 		clarity: clarity,
 		peers:   len(peers),
+		told:    min(len(peers), maxPeers),
 		lost:    lost,
 	}
 	n.mu.Lock()
@@ -848,8 +963,13 @@ func (n *Nearest) decide(word string, mine *pending, can func() bool, open func(
 	}()
 
 	able := can()
+	// A faint win is asked about before it opens (won), and is only provisional until Home Assistant
+	// hears it too (#944). Not one said over a turn of this device's own (wonOver), not an add-on
+	// wake word (Home Assistant lacks the add-on's model), nor one Home Assistant already confirmed.
+	faint := mine.wake && !mine.addon && mine.slot >= 0 && !mine.Confirmed && !mine.Over && isFaint(mine.slot, mine.clarity)
 	now := n.now()
 	var best, unsure arrived
+	var inWindow, posted int
 	var overBy string
 	var beaten, elsewhere, current, hold, first bool
 	func() {
@@ -882,10 +1002,14 @@ func (n *Nearest) decide(word string, mine *pending, can func() bool, open func(
 				}
 			}
 		}
-		mine.answered = !beaten && !elsewhere && able && !hold
+		answer := !beaten && !elsewhere && able && !hold
+		mine.provisional = answer && faint
+		mine.answered = answer && !faint
 		if mine.answered && mine.answeredAt.IsZero() {
 			mine.answeredAt = now
 		}
+		inWindow = n.claimsSince(from, mine.claim)
+		posted = mine.posted
 	}()
 	if current && hold {
 		if first {
@@ -926,6 +1050,10 @@ func (n *Nearest) decide(word string, mine *pending, can func() bool, open func(
 			"word", word, "score", round(mine.Score), "clarity", round(mine.clarity),
 			"waited", now.Sub(mine.at).Round(time.Millisecond), "held", !mine.held.IsZero(), "peers", mine.peers,
 			"chimed_early", !chimed.IsZero(), "over_turn", overTurn,
+			"claims_in_window", inWindow, "sent", fmt.Sprintf("%d/%d", posted, mine.told),
+		}
+		if mine.provisional {
+			args = append(args, "provisional", true)
 		}
 		if overBy != "" {
 			args = append(args, "over_by", overBy)
@@ -987,6 +1115,68 @@ func (n *Nearest) bestSince(from time.Time, mine claim) (arrived, bool) {
 		}
 	}
 	return best, found && better(best.claim, mine, measured)
+}
+
+// claimsSince is how many claims from other devices for mine's word, unsure ones included, came since
+// from, for the log. Called with the lock held.
+func (n *Nearest) claimsSince(from time.Time, mine claim) int {
+	unsure := unsurePrefix + mine.Word
+	count := 0
+	for _, a := range n.others {
+		if !a.at.Before(from) && (a.Word == mine.Word || a.Word == unsure) {
+			count++
+		}
+	}
+	return count
+}
+
+// BeatenSince is a faint win heard at at that Home Assistant has now heard too (#944), weighed again
+// against every claim kept since a window before it: one from a device that heard it better, which may
+// have come after this device decided, while Home Assistant was asked, means that device answers, and by
+// and theirs name it. Otherwise the win is this device's answer from now on, and a later claim for the
+// word is told so, as for any wake answered here. A wake this device no longer holds as a faint win is
+// never beaten: it opens as it did before.
+func (n *Nearest) BeatenSince(at time.Time) (by string, theirs float64, beaten bool) {
+	return n.settleFaint(at)
+}
+
+// settleFaint turns the provisional faint win heard at at into an answer here, unless meanwhile a
+// better claim came in or a device said it had already answered (a 409 to this device's own claim):
+// then it is beaten, and the caller stands down. A win that is no longer this device's provisional
+// one answers as before.
+func (n *Nearest) settleFaint(at time.Time) (by string, theirs float64, beaten bool) {
+	now := n.now()
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	mine := n.mine
+	if mine == nil || !mine.provisional || !mine.at.Equal(at) {
+		return "", 0, false
+	}
+	mine.provisional = false
+	if mine.elsewhere {
+		return mine.elsewhereBy, 0, true
+	}
+	from := mine.at.Add(-mine.window)
+	fresh := n.others[:0]
+	for _, a := range n.others {
+		if now.Sub(a.at) < kept {
+			fresh = append(fresh, a)
+		}
+	}
+	n.others = fresh
+	best, beaten := n.bestSince(from, mine.claim)
+	if beaten {
+		return best.From, best.Score, true
+	}
+	mine.answered, mine.answeredAt = true, now
+	return "", 0, false
+}
+
+// FaintAnswered is a faint win heard at at that opens without Home Assistant being asked (#944): it
+// is answered here, as any wake this device won, unless it was beaten while it waited to open
+// (settleFaint), which it reports so the turn does not open.
+func (n *Nearest) FaintAnswered(at time.Time) (by string, theirs float64, beaten bool) {
+	return n.settleFaint(at)
 }
 
 // overSince reports whether any claim weighed in this contest since from — this device's own or a
@@ -1265,7 +1455,7 @@ func better(a, b claim, measured bool) bool {
 // answeredElsewhere is a device that had already answered telling this one so, for the claim mine.
 func (n *Nearest) answeredElsewhere(mine *pending, by string) {
 	n.mu.Lock()
-	mine.elsewhere = true
+	mine.elsewhere, mine.elsewhereBy = true, by
 	n.mu.Unlock()
 	slog.Debug("nearest device: told the word was already answered", "by", by)
 }
@@ -1279,13 +1469,23 @@ func (n *Nearest) answeredElsewhere(mine *pending, by string) {
 // repeat found nobody to tell it the word was taken, and opened a second turn. When a new wake word is
 // heard here during a running turn, n.mine is replaced by that new claim with answered false (#102), so
 // claims for the new word are contended instead of turned away, and if this device loses it, this device
-// does not report "already answered" for it. A claim that is turned away as already answered is not kept
+// does not report "already answered" for it. A faint win waiting on Home Assistant has not answered
+// (pending.provisional, #944): a claim then is kept, for BeatenSince to weigh. A claim that is turned away as already answered is not kept
 // in others: the peer that sent it is standing down, so it must not beat a newer claim of this device's
 // own and leave neither device answering.
 func (n *Nearest) took(c claim) (answeredHere bool) {
 	busy := n.busy()
 	now := n.now()
 	var notify func(string)
+	var lateBy time.Duration
+	var provisional bool
+	defer func() {
+		if lateBy > 0 {
+			slog.Info("nearest device: a claim came after this device decided", "from", c.From,
+				"score", round(c.Score), "late_by", lateBy.Round(time.Millisecond), "answered_here", answeredHere,
+				"provisional", provisional)
+		}
+	}()
 	func() {
 		n.mu.Lock()
 		defer n.mu.Unlock()
@@ -1297,6 +1497,14 @@ func (n *Nearest) took(c claim) (answeredHere bool) {
 		}
 		n.others = fresh
 		mine := n.mine
+		if mine != nil && mine.Word == c.Word && !c.Confirmed {
+			// A claim for the same word made as the word was said, that came once this device's window
+			// had closed (#944): sent late, slow on the network, or a clock apart. A confirmed one comes
+			// late by its nature, once Home Assistant has heard the word.
+			if late := now.Sub(mine.at.Add(mine.window)); late > 0 && now.Sub(mine.at) < kept {
+				lateBy, provisional = late, mine.provisional
+			}
+		}
 		if mine != nil && mine.answered && mine.Word == c.Word {
 			at := mine.answeredAt
 			if at.IsZero() {
@@ -1423,6 +1631,36 @@ func warn(now time.Time, msg string, args ...any) {
 	}
 }
 
+// noted is when a line about sending a claim to each other device was last written, for note.
+var noted struct {
+	sync.Mutex
+	at map[string]time.Time
+}
+
+// note logs at Info, at most once every warnEvery for each other device and line (#944): a claim not delivered,
+// refused or slow is per wake word, and a device that stays away or slow says so once a minute, not at
+// every wake. They were written only for debugging, so a device that answered alongside another could
+// not say whether its claim had gone.
+func note(now time.Time, to, msg string, args ...any) {
+	key := to + "\x00" + msg
+	noted.Lock()
+	last, seen := noted.at[key]
+	quiet := seen && now.Sub(last) < warnEvery
+	if !quiet {
+		if noted.at == nil {
+			noted.at = map[string]time.Time{}
+		}
+		if len(noted.at) > 4*maxPeers {
+			clear(noted.at)
+		}
+		noted.at[key] = now
+	}
+	noted.Unlock()
+	if !quiet {
+		slog.Info(msg, args...)
+	}
+}
+
 // claimControl keeps claims in the house: announce's IsGlobalUnicast lets 100.64.0.0/10 and
 // fd7a:115c:a1e0::/48 through (including from a bridge record), and a claim signed with the house word
 // must not go out over a tailnet or to an upstream CGNAT peer. A home network numbered in 100.64.0.0/10
@@ -1449,15 +1687,26 @@ func claimControl(_, address string, _ syscall.RawConn) error {
 	return fmt.Errorf("nearest device: %s is a tailnet or CGNAT address, not on this network", host)
 }
 
+// capPeers keeps the first maxPeers of peers, and says so in the log (at most once every warnEvery)
+// when it leaves any out: those devices are not told, and may answer the same wake word.
+func capPeers(peers []announce.Peer) []announce.Peer {
+	if len(peers) <= maxPeers {
+		return peers
+	}
+	warn(time.Now(), "nearest device: more devices than are told about a wake word; the rest are left out",
+		"devices", len(peers), "told", maxPeers, "first_left_out", peers[maxPeers].Name)
+	return peers[:maxPeers]
+}
+
 // client sends claims. Connections are kept between wakes, so the next claim does not wait on a new
 // one; the timeout is the longest window, after which a claim is of no use to anybody.
 var client = &http.Client{
 	Timeout: time.Duration(config.MaxNearestWindowMs) * time.Millisecond,
-	Transport: &http.Transport{
+	Transport: tlsskip.Wrap(&http.Transport{
 		DialContext:         (&net.Dialer{Timeout: time.Duration(config.MaxNearestWindowMs) * time.Millisecond, Control: claimControl}).DialContext,
 		MaxIdleConnsPerHost: 1,
 		IdleConnTimeout:     10 * time.Minute,
-	},
+	}),
 }
 
 // post sends a claim to one other device, and answers whether that device said, with proof, that it had
@@ -1477,15 +1726,23 @@ func post(p announce.Peer, c claim) (answeredThere bool) {
 	if err != nil {
 		return false
 	}
-	header := sign(word, p.Name, body, time.Now())
+	start := time.Now()
+	header := sign(word, p.Name, body, start)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(authHeader, header)
 	resp, err := client.Do(req)
+	took := time.Since(start)
 	if err != nil {
-		slog.Debug("nearest device: claim not delivered", "to", p.Name, "err", err)
+		note(time.Now(), p.Name, "nearest device: claim not delivered", "to", p.Name, "word", c.Word,
+			"ms", took.Milliseconds(), "err", err)
 		return false
 	}
 	_ = resp.Body.Close()
+	// Over half the window, the claim most likely reached that device after it had decided (#944).
+	if took > config.Get().Nearest.Window()/2 {
+		note(time.Now(), p.Name, "nearest device: claim slow to deliver", "to", p.Name, "word", c.Word,
+			"ms", took.Milliseconds(), "status", resp.StatusCode)
+	}
 	if resp.StatusCode == http.StatusConflict {
 		if answeredBy(word, header, resp.Header.Get(answeredHeader), c.From, p.Name) {
 			return true
@@ -1494,7 +1751,7 @@ func post(p announce.Peer, c claim) (answeredThere bool) {
 		return false
 	}
 	if resp.StatusCode >= 300 {
-		slog.Debug("nearest device: claim refused", "to", p.Name, "status", resp.Status)
+		note(time.Now(), p.Name, "nearest device: claim refused", "to", p.Name, "word", c.Word, "status", resp.Status)
 	}
 	return false
 }

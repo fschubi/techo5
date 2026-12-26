@@ -1,6 +1,6 @@
 # Home Assistant dashboards on the screen
 
-The Echo Show and the Echo Spot can show a Home Assistant dashboard, as a page you open or in place
+The Echo Show, the Echo Spot, the Skylight and the TECHO5 Panel app can show a Home Assistant dashboard, as a page you open or in place
 of the clock. There are two ways to do it, and they are for different things. Pick the one that
 matches what you want before you set anything up.
 
@@ -58,6 +58,15 @@ returns to the clock after** sets how long one you opened stays up.
 
 The rest of this page has the details.
 
+## Timers over the dashboard
+
+On a Show, the Skylight and the Panel, a running timer shows at the bottom right of the dashboard, with
+its name and the time left. With more than one, you see the next to finish and how many more there are.
+Tap it to open **Alarms & Timers**. It goes away when no timer is running. This works the same for drawn,
+streamed and Tessera dashboards.
+
+On a Spot, the ring around the edge of the screen shows the time left, as it does on the clock.
+
 ## Drawn: the Home Assistant token
 
 A drawn dashboard needs no server, but the device reads your dashboards from Home Assistant itself,
@@ -67,7 +76,7 @@ done and there's nothing to do.
 
 The easy way: on the device's setup page, **Network** tab, choose **Connect to Home Assistant** and
 sign in with Home Assistant's own login. The device gets its own sign-in, listed in your Home
-Assistant profile under the device's name, where you can take it back. A Home Assistant user without
+Assistant profile (**Security**, **Refresh tokens**) by the device's address, where you can take it back. A Home Assistant user without
 administrator rights is fine for this.
 
 Or give it a long-lived access token, once, with the device's `home_assistant` action:
@@ -85,8 +94,8 @@ Or give it a long-lived access token, once, with the device's `home_assistant` a
      token: "paste the token here"
    ```
 
-The device keeps both from then on. The setup page's **Screen** tab says whether the device has a
-token, and with none, shows the action with this device's own name in it. More on the address (a
+The device keeps both from then on. The setup page's **Screen** tab says whether the device has access
+to Home Assistant, and with none, points to **Connect to Home Assistant** on the **Network** tab. More on the address (a
 `.local` name, `https://`) is in [setup step 1](setup.md#1-give-the-device-access-to-home-assistant)
 and under [the action itself](actions.md#connect-the-device-to-home-assistant).
 
@@ -94,7 +103,7 @@ and under [the action itself](actions.md#connect-the-device-to-home-assistant).
 
 Everything is on the device's page in Home Assistant: **Settings → Devices & services → Devices →**
 your device. In the **Configuration** card (expand it if it ends in "+ N entities not shown"). The
-setup page's **Screen** tab has the same settings, except which dashboard to show:
+setup page's **Screen** tab has the same settings, except which dashboard to show and **Dashboard without its header**:
 
 - **Dashboard**: *Off*, *Drawn on the device* or *Streamed*, and on the Show, the Skylight and the Panel app *Tessera*
   ([Tessera screens](#tessera-screens-preview)).
@@ -172,16 +181,23 @@ Each device has its own settings, so the kitchen and a bedroom can show differen
 **Drawn dashboards**
 
 - **Tap** a tile or a row to do what it says: lights, switches and fans toggle, covers open or close,
-  players play or pause, scenes and scripts run, a card's own tap action does what it is set to.
+  players play or pause, scenes and scripts run, a card's own tap action does what it is set to (a
+  *Toggle* on a scene turns it on, and on a button presses it, as in Home Assistant).
 - **Slide** a finger along a light, cover, thermostat, fan or media player to set its brightness,
   position, temperature, speed or volume. A fan slides only when it can set its speed, and it moves in
   the steps the fan takes. The tile fills as you slide, and it is set when you let go. A tile
   you can slide has a track along its foot, with a bar on it up to the level; a light that is off keeps
   the empty track.
 - **Tap a thermostat** whose card sets no tap of its own:
-  - on the Show (a long press too), for a sheet over the page: the temperature where it is, the one
-    it is set to with a step down and up (the low and the high of a range in heat/cool), its modes,
-    and **Done**.
+  - on the Show (a long press too), for a sheet over the page, headed with the tile's name (the
+    card's own where it sets one, as Wiser names every room's thermostat the same): the temperature
+    where it is, the one it is set to with a step down and up (the low and the high of a range in
+    heat/cool), its modes, its presets when it has any (eco or away, or a Wiser room's boosts for 30
+    minutes to 3 hours, its cancel and its next scheduled step; more than the screen holds go a page
+    at a time, the last chip **More**), and **Done**. A preset is named in Home Assistant's words,
+    and the one it is on is lit, or said after its mode on the line under its name when it is none
+    of them, as a Wiser room's "Boost 42m" is. The tile says it too, in the mode's place: "21° ·
+    Boost 42m to 23°".
   - on the Spot, which has no room for a sheet, a tap on the left third of its tile sets it a step
     cooler, and on the right third a step warmer; the middle does nothing. A thermostat that is off
     or keeps a range has no one temperature to step.
@@ -205,7 +221,7 @@ Skylight and Panel builds), tapping a text field on the page (a search box, a te
 device's keyboard, starting from what's already in the field. Each key goes to the page as you type,
 so a card's search follows along. **Done** presses Enter and puts the keyboard away; **Cancel** puts
 it away. A password shows as stars, and in a text area Done doesn't add a new line. This needs a dashcast
-server from this release or newer; an older one shows no keyboard. The keyboard has English letters
+server from TECHO5 v1.6.37 or newer; an older one shows no keyboard. The keyboard has English letters
 and symbols only, and a field in a frame from another site on the page doesn't bring it up.
 
 ## Alarms
@@ -258,6 +274,8 @@ have it.
 - Or give any card a tap action that navigates to `#techo5-library`. With an `entity` (a media
   player), the library plays on Music Assistant's player for it, found the way the media sheet finds
   it. Without one, it plays on this device.
+- Or from Home Assistant, with the [`library_show` action](actions.md#show-the-music-library), on a
+  tab of your choosing: an automation, or a spoken "show my playlists" with a sentence trigger.
 
 ```yaml
 type: button
@@ -304,6 +322,11 @@ grayed out, and a line at the top says so.
   an episode for the same, its details, Play next and Add to queue.
 - While an audiobook or a podcast episode plays, Now Playing and the music strip have back and
   forward 30 seconds in place of previous and next, and a speed button (0.75× to 2×).
+- While Music Assistant music plays on the device, the star on Now Playing and the music strip (and
+  on the Echo Spot's music face) shows whether the track is one of Music Assistant's favorites, for
+  the user the device's token belongs to, and is filled when it is. Tap an empty star to add the track
+  to the favorites, and a filled one to take it out. For other music, and for a player followed from
+  another room, the star saves what plays as before and fills in once saved.
 
 **What it needs**
 
@@ -324,10 +347,10 @@ else. The music plays through Home Assistant, as the media sheet's favorites do.
 | Sensor, history graph, statistics graph, mini-graph-card, apexcharts-card | A graph of the recent history |
 | Gauge | A gauge, with its severity colors |
 | Picture entity (a camera), picture glance, picture | The picture; a camera updates every few seconds. A tap does what its `tap_action` says, such as opening a room's view. The only card of a view fills the screen, the whole picture shown, kept as sharp as the screen. A picture that won't load says so on its card and is tried again in 30 seconds, then less often; an image picked in Home Assistant's media browser (`media-source://`) is fetched through Home Assistant. An image follows its server's caching headers: `Cache-Control: no-store` or `no-cache` has it fetched again when the page next changes (every 2 seconds at most), `max-age` keeps it that long (up to 10 minutes), an `ETag` or `Last-Modified` is checked rather than fetched whole, and with none it is fetched every 10 minutes |
-| Picture elements | Its picture (`image` or `camera_image`) drawn whole, at its own shape; as the only card of a view it fills the screen. Each element is a tap where its `style` puts it, with `left` and `top` in % as the element's center, the way Home Assistant places it, and `width` and `height` in % when given. A `transform` replaces that centering, as in Home Assistant: `translate(x, y)`, `translateX(x)` and `translateY(y)` in % move it on their own axes, and a move in pixels counts as none. A tap does what the element's `tap_action` says; a service button runs its own `action` (or `service`) with its `data` and `target`. An icon shows its icon, in the style's `color` when it gives one; a state icon and a state label show their entity, the label's words on a see-through pill so they read on any picture; a service button shows its title. An image and a state badge are only their tap, the picture being what shows them. An element whose style makes it invisible (`opacity: 0`, a transparent `color` such as `transparent`, `#00000000` or `rgba(0, 0, 0, 0)`) is drawn as nothing and is still a tap; one with `display: none` or `visibility: hidden` is neither drawn nor a tap, as in Home Assistant. Conditional elements follow their conditions; custom elements, and ones placed in pixels or with `right` or `bottom` rather than `left` and `top`, are left out. A picture up to 4096 by 4096 is shown (a 16-bit PNG up to about 2900 by 2900); one larger, or one that won't load, says so, and its elements are still placed and tapped |
+| Picture elements | Its picture (`image` or `camera_image`) drawn whole, at its own shape; as the only card of a view it fills the screen. Each element is a tap where its `style` puts it, with `left` and `top` in % as the element's center, the way Home Assistant places it, and `width` and `height` in % when given. A `transform` replaces that centering, as in Home Assistant: `translate(x, y)`, `translateX(x)` and `translateY(y)` in % move it on their own axes, and a move in pixels counts as none. A tap does what the element's `tap_action` says; a service button runs its own `action` (or `service`) with its `data` and `target`. An icon shows its icon, in the style's `color` when it gives one; a state icon and a state label show their entity, the label's words on a see-through pill so they read on any picture; a service button shows its title. An image and a state badge are only their tap, the picture being what shows them. An element whose style makes it invisible (`opacity: 0`, a transparent `color` such as `transparent`, `#00000000` or `rgba(0, 0, 0, 0)`) is drawn as nothing and is still a tap; one with `display: none` or `visibility: hidden` is neither drawn nor a tap, as in Home Assistant. Conditional elements follow their conditions; custom elements, and ones placed in pixels or with `right` or `bottom` rather than `left` and `top`, are left out. A picture up to 4096 by 4096 is shown (a 16-bit PNG up to about 2900 by 2900); one larger, or one that won't load, says so, and its elements are still placed and tapped. It can have the [weather over its picture](#weather-over-a-picture) |
 | Any card whose `tap_action` has a `confirmation` | Shown, but a tap does nothing: there is no way to ask first on the device, so it is not done on one tap |
 | Grid, vertical and horizontal stack, layout-card | Their cards, in place. A grid of pictures with `columns` set is a gallery, up to three across, one per row in a narrow column; a grid without `columns` stays one under another here, where Home Assistant would put three across |
-| Conditional, and any card's or section's *visibility* | Hidden when its conditions are not met, as Home Assistant would, including screen-width rules. A state or number condition names its entity as `entity` or `entity_id`; one that names no entity is about the card's own entity, as in Home Assistant. One that names no entity where the card has none of its own (a section, a conditional card), or a state condition with neither `state` nor `state_not`, is never met, so the card stays hidden |
+| Conditional, and any card's or section's *visibility* | Hidden when its conditions are not met, as Home Assistant would, including screen-width rules and time rules (`after`, `before` and `weekdays`, at the device's time and looked at again each minute). A state or number condition names its entity as `entity` or `entity_id`; one that names no entity is about the card's own entity, as in Home Assistant. One that names no entity where the card has none of its own (a section, a conditional card), or a state condition with neither `state` nor `state_not`, is never met, so the card stays hidden |
 | Anything else | A tile naming the card, saying it is shown when streamed |
 
 Sections are laid out in columns, as Home Assistant lays out a sections view: two on an Echo Show,
@@ -356,6 +379,23 @@ A change you save in Home Assistant's dashboard editor shows on the device withi
 A tap that opens another view keeps the page you tapped on up until the new view and its
 full-screen pictures are ready, for a second and a half at most. The last few pictures are kept, so
 going back to a view you just left draws it at once.
+
+### Weather over a picture
+
+A Picture elements card can have the weather over its picture: rain, snow, sleet, hail, fog or wind, as on
+the weather page. The buttons and labels stay on top and work as before. Add `techo5_weather: true` to the
+card in its YAML:
+
+```yaml
+type: picture-elements
+image: /local/my-house.png
+techo5_weather: true
+elements: []
+```
+
+It shows the weather the device shows, from the same source. **Weather animation** turns it off with the
+rest. A storm is rain without lightning, and a clear or cloudy sky leaves the picture as it is. The weather
+stands still while something is over the picture, such as a light's card or the volume.
 
 ### Card colors
 
@@ -404,6 +444,59 @@ The simplest way to get a good drawn dashboard is to make one for it: in Home As
 from the table above. Then pick it in **Dashboard to show**. A card's visibility can hide it on
 narrow screens, so one dashboard can show more on a phone than on the Show.
 
+### A room at a time (Spot)
+
+With **On-device dashboard layout** set to **Rooms** (the device's **Configuration** card, or the setup
+page's **Screen** tab; **Cards** is the page of cards above), the Spot draws a drawn dashboard one
+room at a time, on a page that never scrolls. Each section of a sections view that has a **heading**
+card is a room. What goes where comes from the kind
+of card, not its order:
+
+| In the section | On the Spot |
+|---|---|
+| The heading card | The room's name, at the top. A tap lists the rooms, with how many lights each has on; a tap on one opens it. |
+| The heading's badges with no action | The line under the name: each badge's icon and what it shows (its state, its name, or both, as its content says). |
+| The heading's badges with an action (a tap, a hold or a double tap that is not *Nothing*) | Round buttons, up to four, lit while their entity is on. A tap does the badge's tap action; a hold or a double tap does nothing yet. |
+| Tiles directly in the section | The big tile in the middle, one at a time: ‹ › or a swipe across it goes to the next. A tap does its tap. The dial along the rim sets its level (a light's brightness, a cover's position, a thermostat's temperature, a fan's speed or a player's volume): slide a finger along the rim and let go to set it. A light follows while you turn (about every half second), so you can watch the room change; everything else gets its level once, when you let go. |
+| The first grid (or horizontal stack) | A row of small tiles, three at a time; a swipe across them goes to the next three. |
+| The section's background (*Background* in the section's settings) | The room's ground: its color over the page at its opacity, as Home Assistant draws it, whatever skin is worn. Without a color, the page's card color. |
+| A card's visibility | Kept: a card Home Assistant hides, by an entity's state, a number, the time of day or the weekday, is not there on the device either. A condition about the person signed in (user, location) does not hide anything, as the device signs in as nobody in particular. |
+| Anything else | Left out here, so a graph or a markdown card can stay on the dashboard for the browser. |
+
+Badge and section visibility work as in Home Assistant. A badge for a CO₂ level that is shown only
+while it is high appears on the Spot only then. A badge or a tile whose tap is *Toggle* on a scene
+turns the scene on, as in Home Assistant.
+
+The page opens on the room whose heading is the name of the device's own area in Home Assistant
+(ignoring case, spaces and punctuation), or on the first room. When the dashboard is put away, it
+opens there again next time. The pill at the foot opens the ring menu, as a long press does. A
+dashboard without any section with a heading is drawn as cards.
+
+```yaml
+type: sections
+sections:
+  - cards:
+      - type: heading
+        heading: Office
+        badges:
+          - entity: sensor.office_temperature
+          - entity: binary_sensor.office_occupied
+          - entity: scene.office_focus
+            icon: mdi:target
+            tap_action:
+              action: toggle
+      - type: tile
+        entity: light.office_overhead
+      - type: tile
+        entity: light.office_desk
+      - type: grid
+        cards:
+          - type: tile
+            entity: scene.office_evening
+          - type: tile
+            entity: switch.office_fan
+```
+
 ## Setting up Streamed
 
 Streamed needs **dashcast**, a small server that runs a headless Chrome next to Home Assistant. It
@@ -413,6 +506,8 @@ It sends where the screen was touched back, and replays it on the page. The conn
 with the key you give both ends, and dashcast only ever shows dashboards: Settings and the other
 admin pages are refused. See
 [`dashcast/README.md`](../dashcast/README.md) to run it with Docker.
+For devices that must be shown as different Home Assistant users, see
+[More than one Home Assistant user](../dashcast/README.md#more-than-one-home-assistant-user).
 
 Then tell the device where it is, either:
 
@@ -482,16 +577,32 @@ Home Assistant actions** turned on in its ESPHome integration options.
 
 On the page:
 
-- The top bar has the page's title, its items from Tessera, and the time.
+- The top bar has the page's title, its items from Tessera, and the time. The items take the room beside
+  the title; on a page without a title they start at the left, and the time stays at the right.
 - Tap the arrows beside the page dots along the foot, tap a dot, or swipe left or right to go to
   another page. A detail page has a back arrow at the top left.
 - Tap a tile to do what it's for: lights, switches, fans, input booleans, automations and remotes turn on or
   off; a cover opens, closes or stops; a scene or script runs; a button is pressed; a media player
   plays or pauses (on Music Assistant's player when it is the one playing, as its play/pause key does).
   Sensors show their value and unit, large.
+- A sensor's tile set in Tessera to show a graph (its **Display** *Graph*) also draws the sensor's last
+  hours as a line, as the drawn dashboard's graph cards do: beside the value on a tile two cells wide and
+  one row high, above it on a taller tile, beside the icon on a single cell. A tile too small for a line
+  shows just the value.
 - A remote's tile turns it on or off. Tessera's remote card, with its activities and keypad, isn't drawn
   here, and a remote's key set to *Perform action* does nothing on a tap.
-- Tap a thermostat to open its controls: the temperature with − and +, and its modes.
+- Tap a thermostat to open its controls: the temperature with − and +, its modes, and its presets
+  when it has any.
+- Tap or long-press a vacuum to open its keys: *Start* (*Pause* while it cleans, or *Stop* if it
+  can't pause) and *Dock*, which sends it back to its dock, with what it is doing above them. A vacuum
+  whose integration doesn't report `supported_features` gets *Start* and *Dock* only; an unavailable
+  one opens no sheet. Where the vacuum offers them, the sheet also has *Spot*, *Locate* and its
+  suction levels, a page at a time when they don't all fit (*More* shows the next). A vacuum that cleans by area (Home
+  Assistant 2026.3 or later) shows its rooms: tap them in the order they should be cleaned, each shows
+  its place, and *Clean N rooms* sends them to `vacuum.clean_area`. The rooms are the areas linked to
+  the robot's segments in its entity settings in Home Assistant (*Map vacuum segments to areas*), on
+  the map it is on now; rooms on more than one floor show one floor at a time. Until any are linked,
+  the sheet says where to link them. A key is there only when the vacuum's integration offers it.
 - Locks: a tap on an unlocked lock locks it. A tap on a locked lock asks first: the tile turns red
   and says *Tap again to unlock*. Tap again within 4 seconds to unlock. If the lock's tile in
   Tessera is set to lock only, a tap never unlocks it.
@@ -516,6 +627,11 @@ On the page:
   a screen that fetches its cameras' pictures itself. Tessera doesn't take that word yet: it offers
   cameras only to its own boards that draw pictures, and turns a layout with a camera down
   ([#356](https://github.com/HuskerMinion/techo5/issues/356)).
+- A media player's tile two cells wide or two rows high shows the cover of what it plays, or has paused
+  or stopped on, filling the tile behind its words, as Tessera's own screens draw a large media card. The cover is
+  fetched through Home Assistant's proxy for the player with the device's Home Assistant token, as a
+  camera's snapshot is, so it needs the `home_assistant` action too. Until it comes, and for a player
+  with no picture, the tile is drawn as before.
 - A weather tile two cells wide or two rows high shows the forecast: days side by side, or one a line
   on a tile one cell wide.
 - Bigger tiles show the controls Tessera gives them (the tile's **Controls** in the editor): a
@@ -527,6 +643,9 @@ On the page:
   one playing, as on the drawn dashboard, so every grouped speaker follows.
 - A tile shows what you asked for at once, then whatever Home Assistant says. Tile backgrounds from
   Tessera are drawn as tints, in the device's own colors.
+- A reading on a tinted background draws its icon, graph and bar in that background's color. A light
+  that is on is drawn in its own color, its `rgb_color` or the warmth of its white, and a binary sensor
+  that is on has an outline.
 - A tile too low for its icon above its words, on a grid of many rows, has its words beside the icon.
 - A tap beside the tiles, where there is none, starts a voice turn while **Tap on the clock** is
   *Assist*, as a tap on the clock does.
@@ -542,8 +661,7 @@ What the device tells Tessera it takes: every tile size its grid has room for (s
 square, the whole page, and spans like 3x2), and up to eight pages. Tessera leaves out everything
 else. A tile Tessera sets to open its card on a tap opens the sheet, where there is one.
 
-Not drawn yet: graphs, album art, meters, the vacuum and alarm cards, Tessera's
-alerts and screensaver. The sheets' changes go to Home Assistant as the device's own actions, the
+Not drawn yet: meters, the alarm card, Tessera's alerts and screensaver. The sheets' changes go to Home Assistant as the device's own actions, the
 same way taps do. The layout is kept on the device, so a restart doesn't lose it.
 
 Turn **Tessera screen** off to stop. The device restarts and no longer offers the tessera device.

@@ -1,9 +1,11 @@
 package catalog
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
+	"reflect"
 	"slices"
 	"strings"
 
@@ -53,10 +55,20 @@ type Manifest struct {
 	// whether the device draws a small time over the face. Only with the screen.face capability.
 	Face *addonapi.FaceOptions `json:"face,omitempty"`
 
+	// StandsIn ("standin1") names the device's pages the add-on's page can stand in for, when the
+	// owner chooses it: for now only "weather" (addonapi.StandInPages). Only with the screen.standin
+	// capability, which needs it; its catalog entry says the same (Version.StandsIn).
+	StandsIn []string `json:"stands_in,omitempty"`
+
 	// Looks ("look1") declares that the add-on sends picture-layout canvas blocks on its home face
 	// (screen.face) or full-screen page (screen.full). Only with screen.face or screen.full, and its
 	// catalog entry says the same (Version.Looks), which infers "look1" in requires.
 	Looks bool `json:"looks,omitempty"`
+
+	// Place ("place1") is the page of the device in Home Assistant its entities and command buttons go
+	// on (addonapi.Pages); without it they are on the device's own page. Only a catalog entry that says
+	// the same (Version.Place) gives it.
+	Place string `json:"place,omitempty"`
 
 	// API is the add-on API level it speaks (pkg/addonapi), 0 for none: with one, the daemon makes it a
 	// socket and names it in TECHO5_ADDON_API. Capabilities are what it uses of the API, each a line on
@@ -79,6 +91,11 @@ type Manifest struct {
 	// folder of a network library for; listed in its catalog entry too, and named on the consent
 	// screen.
 	Libraries []addonapi.LibraryUse `json:"libraries,omitempty"`
+
+	// Assistant is the commands the device's voice assistant may call (assistant1), each with what it
+	// does for the model, and what they send out of the house; the same in its catalog entry, and on the
+	// consent screen.
+	Assistant *addonapi.Assistant `json:"assistant,omitempty"`
 }
 
 // maxManifest is a sanity bound on addon.json: a few hundred bytes for most, a few kilobytes for one
@@ -97,8 +114,28 @@ func ParseManifest(b []byte) (Manifest, error) {
 	if err := decodeStrict(b, &m); err != nil {
 		return m, fmt.Errorf("addon.json: %w", err)
 	}
+	// "" and null read as no category here, but older firmware refuses the key whatever it holds,
+	// and Matches would not ask for category1.
+	var raw struct {
+		Place    json.RawMessage              `json:"place"`
+		Entities []map[string]json.RawMessage `json:"entities"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return m, fmt.Errorf("addon.json: %w", err)
+	}
+	if emptyValue(raw.Place) {
+		return m, errors.New(`addon.json: "place" is empty; leave the key out`)
+	}
+	for i, e := range raw.Entities {
+		if v, ok := e["category"]; ok && emptyValue(v) {
+			return m, fmt.Errorf("addon.json: the entity %s has an empty category; leave the key out", m.Entities[i].Ref())
+		}
+	}
 	return m, m.Valid()
 }
+
+// emptyValue is a key that is there and says nothing: "" or null.
+func emptyValue(v json.RawMessage) bool { return string(v) == `""` || string(v) == "null" }
 
 // Valid checks a manifest on its own terms.
 func (m Manifest) Valid() error {
@@ -123,6 +160,17 @@ func (m Manifest) Valid() error {
 		return errors.New(`addon.json: "face" is for an add-on with the screen.face capability`)
 	case m.Looks && !slices.Contains(m.Capabilities, addonapi.CapScreenFace) && !slices.Contains(m.Capabilities, addonapi.CapScreenFull):
 		return fmt.Errorf(`addon.json: "looks" is for an add-on with %s or %s`, addonapi.CapScreenFace, addonapi.CapScreenFull)
+	case m.Place != "" && !slices.Contains(addonapi.Pages, m.Place):
+		return fmt.Errorf("addon.json: the place %q is not one of %s", m.Place, strings.Join(addonapi.Pages, ", "))
+	case m.Place != "" && len(m.Entities) == 0 && len(m.Commands) == 0:
+		return errors.New(`addon.json: "place" is for an add-on with entities or commands`)
+	case len(m.StandsIn) > 0 && !slices.Contains(m.Capabilities, addonapi.CapScreenStandIn):
+		return fmt.Errorf(`addon.json: "stands_in" is for an add-on with the %s capability`, addonapi.CapScreenStandIn)
+	case slices.Contains(m.Capabilities, addonapi.CapScreenStandIn) && len(m.StandsIn) == 0:
+		return fmt.Errorf(`addon.json: the %s capability needs "stands_in", the pages it stands in for`, addonapi.CapScreenStandIn)
+	}
+	if err := addonapi.ValidStandsIn(m.StandsIn); err != nil {
+		return fmt.Errorf("addon.json: %w", err)
 	}
 	for _, a := range append(append([]string(nil), m.Command[1:]...), m.Args...) {
 		if strings.ContainsRune(a, 0) {
@@ -183,6 +231,13 @@ func (m Manifest) Matches(id string, v Version, arch string) error {
 		return errors.New("addon.json and the catalog differ on whether its tile is in the drawer")
 	case m.Looks != v.Looks:
 		return errors.New("addon.json and the catalog differ on whether it uses picture layouts (looks)")
+	case m.Place != v.Place:
+		return fmt.Errorf("addon.json places the add-on on %q, and the catalog on %q", m.Place, v.Place)
+	case !slices.Contains(v.Requires, addonapi.LevelCategory1) && slices.ContainsFunc(m.Entities, func(e addonapi.Entity) bool { return e.Category != "" }):
+		return fmt.Errorf("addon.json gives entities a category, and the catalog does not require %s", addonapi.LevelCategory1)
+	case !sameSet(m.StandsIn, v.StandsIn):
+		return fmt.Errorf("addon.json stands in for other pages (%s) than the catalog lists (%s)",
+			listOrNone(m.StandsIn), listOrNone(v.StandsIn))
 	case !Same(m.Ports, v.Ports):
 		return errors.New("addon.json asks for other ports than the catalog lists")
 	case m.API != v.API:
@@ -204,6 +259,8 @@ func (m Manifest) Matches(id string, v Version, arch string) error {
 			listOrNone(m.HACall), listOrNone(v.HACall))
 	case !slices.Equal(m.Libraries, v.Libraries):
 		return errors.New("addon.json asks for other library folders than the catalog lists")
+	case !reflect.DeepEqual(m.Assistant, v.Assistant):
+		return errors.New("addon.json and the catalog differ on what it gives the assistant")
 	}
 	names := slices.Sorted(slices.Values(m.Files))
 	if pinned := FileNames(v.FilesFor(arch)); !slices.Equal(names, pinned) {
@@ -244,7 +301,7 @@ func (m Manifest) PageFor(host string) string {
 // it is refused; a capability without its declaration would be a consent line for nothing.
 func (m Manifest) validAPI() error {
 	declares := len(m.Capabilities) > 0 || len(m.Commands) > 0 || m.Settings != nil || len(m.Entities) > 0 ||
-		len(m.HARead) > 0 || len(m.HACall) > 0 || len(m.Libraries) > 0
+		len(m.HARead) > 0 || len(m.HACall) > 0 || len(m.Libraries) > 0 || m.Assistant != nil
 	switch {
 	case m.API == 0 && declares:
 		return errors.New("addon.json: it declares capabilities, commands, settings or entities without \"api\"")
@@ -273,6 +330,14 @@ func (m Manifest) validAPI() error {
 		return errors.New("addon.json: ha_call is listed with the ha.call capability, and only with it")
 	case has(addonapi.CapLibraryRead) != (len(m.Libraries) > 0):
 		return errors.New("addon.json: libraries are listed with the library.read capability, and only with it")
+	case has(addonapi.CapAssistant) != (m.Assistant != nil):
+		return errors.New("addon.json: assistant is declared with the assistant capability, and only with it")
+	}
+	if err := m.Assistant.Valid(addonapi.CommandNames(m.Commands)); err != nil {
+		return fmt.Errorf("addon.json: %w", err)
+	}
+	if err := m.Assistant.ValidAssistantTools(m.ID); err != nil {
+		return fmt.Errorf("addon.json: %w", err)
 	}
 	if err := addonapi.ValidLibraryUses(m.Libraries); err != nil {
 		return fmt.Errorf("addon.json: %w", err)
@@ -327,6 +392,31 @@ func ValidCapabilities(caps []string) error {
 	if slices.Contains(caps, addonapi.CapVoiceTranscripts) && !slices.Contains(caps, addonapi.CapVoiceEvents) {
 		return fmt.Errorf("the capability %s needs %s", addonapi.CapVoiceTranscripts, addonapi.CapVoiceEvents)
 	}
+	// What the assistant may call is some of the add-on's commands.
+	if slices.Contains(caps, addonapi.CapAssistant) && !slices.Contains(caps, addonapi.CapCommands) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapAssistant, addonapi.CapCommands)
+	}
+	// Listening on follows an answer to the assistant.
+	if slices.Contains(caps, addonapi.CapListenLonger) && !slices.Contains(caps, addonapi.CapAssistant) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapListenLonger, addonapi.CapAssistant)
+	}
+	// Sounds the owner uploads are played with sound.play, so they come with the sound capability.
+	if slices.Contains(caps, addonapi.CapSoundUpload) && !slices.Contains(caps, addonapi.CapSound) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapSoundUpload, addonapi.CapSound)
+	}
+	// An answer is part of a turn, so whoever is told of it is told of turns.
+	if slices.Contains(caps, addonapi.CapAnswerEntities) && !slices.Contains(caps, addonapi.CapVoiceEvents) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapAnswerEntities, addonapi.CapVoiceEvents)
+	}
+	// What is done with an answer's entities is done from the add-on's page, with those it was told of.
+	if slices.Contains(caps, addonapi.CapAnswerControl) && (!slices.Contains(caps, addonapi.CapAnswerEntities) || !slices.Contains(caps, addonapi.CapScreen)) {
+		return fmt.Errorf("the capability %s needs %s and %s", addonapi.CapAnswerControl, addonapi.CapAnswerEntities, addonapi.CapScreen)
+	}
+	// Add-on wake word detection runs over the mic1 audio stream, so wake.detect requires mic.listen
+	// and never stands on its own.
+	if slices.Contains(caps, addonapi.CapWakeDetect) && !slices.Contains(caps, addonapi.CapMicListen) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapWakeDetect, addonapi.CapMicListen)
+	}
 	// Holding the screen holds the add-on's page, in answer to Home Assistant.
 	if slices.Contains(caps, addonapi.CapScreenHold) {
 		if !slices.Contains(caps, addonapi.CapScreen) {
@@ -338,6 +428,17 @@ func ValidCapabilities(caps []string) error {
 	}
 	if slices.Contains(caps, addonapi.CapPanel) && !slices.Contains(caps, addonapi.CapScreen) {
 		return fmt.Errorf("the capability %s needs %s", addonapi.CapPanel, addonapi.CapScreen)
+	}
+	// Hardware video stream offload runs by suspending an add-on's DRM panel lease via its seat socket.
+	if slices.Contains(caps, addonapi.CapVideoStream) && !slices.Contains(caps, addonapi.CapPanel) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapVideoStream, addonapi.CapPanel)
+	}
+	// Both own audio.sock: the panel's while it holds the screen, audio.play's for as long as the add-on runs.
+	if slices.Contains(caps, addonapi.CapPanel) && slices.Contains(caps, addonapi.CapAudioPlay) {
+		return fmt.Errorf("the capability %s cannot go with %s, which plays audio already", addonapi.CapAudioPlay, addonapi.CapPanel)
+	}
+	if slices.Contains(caps, addonapi.CapNowPlaying) && !slices.Contains(caps, addonapi.CapAudioPlay) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapNowPlaying, addonapi.CapAudioPlay)
 	}
 	if slices.Contains(caps, addonapi.CapScreenFull) && !slices.Contains(caps, addonapi.CapScreen) {
 		return fmt.Errorf("the capability %s needs %s", addonapi.CapScreenFull, addonapi.CapScreen)
@@ -359,6 +460,11 @@ func ValidCapabilities(caps []string) error {
 		if slices.Contains(caps, addonapi.CapPanel) {
 			return fmt.Errorf("the capability %s cannot go with %s", addonapi.CapScreenFace, addonapi.CapPanel)
 		}
+	}
+	// A stand-in page is the add-on's page brought up where the device would put up its own, so it
+	// needs a page (screen).
+	if slices.Contains(caps, addonapi.CapScreenStandIn) && !slices.Contains(caps, addonapi.CapScreen) {
+		return fmt.Errorf("the capability %s needs %s", addonapi.CapScreenStandIn, addonapi.CapScreen)
 	}
 	return nil
 }

@@ -24,14 +24,14 @@ import (
 // calendar shown none is, as there are no chips to show it again. The calendar page, the clock's card
 // and the pop-ups all go by that.
 func TestHiddenCalendarsKeepToThoseShown(t *testing.T) {
-	if got := hiddenAmong([]string{calWork, "calendar.gone", calWork}, lookOrder); !slices.Equal(got, []string{calWork}) {
+	if got := home.HiddenAmong([]string{calWork, "calendar.gone", calWork}, lookOrder); !slices.Equal(got, []string{calWork}) {
 		t.Errorf("hidden among three: %v", got)
 	}
-	if got := hiddenAmong([]string{calWork}, []string{calWork}); got != nil {
+	if got := home.HiddenAmong([]string{calWork}, []string{calWork}); got != nil {
 		t.Errorf("hidden with one calendar shown: %v", got)
 	}
 
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	_ = config.Set().Calendar().Sources([]string{calFamily})
 	_ = config.Set().Calendar().Hidden([]string{calFamily})
 	c := config.Get().Calendar
@@ -169,7 +169,7 @@ func TestTimelineLateInTheDay(t *testing.T) {
 // The card is worked out once a minute and again when the events or its settings change, not on every
 // frame.
 func TestNextUpIsKept(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	_ = config.Set().Calendar().Sources(lookOrder)
 	var k nextUpKept
 	k.card(styleClassic, lookNow)
@@ -228,7 +228,7 @@ func TestClipTextByHalves(t *testing.T) {
 
 // The glance strip's own chips keep the strip: the card only takes its place when it has none.
 func TestNextUpLeavesTheGlanceStrip(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	r := newRenderer(image.NewRGBA(image.Rect(0, 0, showWide, showHigh)))
 	r.draw(scene{now: lookNow, phase: "idle", nextUp: lookCard(), glance: []home.Chip{{Icon: "door", Text: "Back door open"}}})
 	if day, ok := r.nextCardTapped(image.Pt(r.w/2, r.h-r.s(60))); ok {
@@ -268,7 +268,7 @@ func TestNextUpPrefersToday(t *testing.T) {
 // well; the hours stay within an hour of 7 AM to 9 PM, with what is further out a marker that opens
 // the day; and a short event is still there to see and tap.
 func TestWeekOvernightAndShortEvents(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	night := hass.Event{Summary: "Night shift", Calendar: calWork, Start: oct(20, 20, 0), End: oct(21, 4, 0)}
 	quick := hass.Event{Summary: "Call", Calendar: calWork, Start: oct(22, 12, 0), End: oct(22, 12, 5)}
 	late := hass.Event{Summary: "Meteor shower", Calendar: calFamily, Start: oct(23, 23, 30), End: oct(23, 23, 59)}
@@ -343,7 +343,7 @@ func TestFallBackEventHasHeight(t *testing.T) {
 
 // On the night light the card's countdown is not in the filled accent; the red night clock has no card.
 func TestNextUpOnTheNightLight(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	accentIn := func(r *renderer) int {
 		box, _ := r.nextUpRect(scene{nextUp: lookCard()})
 		n := 0
@@ -374,7 +374,7 @@ func TestNextUpOnTheNightLight(t *testing.T) {
 // The week's markers are in bands of their own, above and under the hours, and cover no event's box:
 // a 4:30 AM flight's marker is not over a 6:00 AM workout.
 func TestWeekMarkersCoverNothing(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	_ = config.Set().Calendar().Week(true)
 	events := []hass.Event{
 		{Summary: "Flight to Denver", Calendar: calWork, Start: oct(20, 4, 30), End: oct(20, 5, 0)},
@@ -412,7 +412,7 @@ func TestWeekMarkersCoverNothing(t *testing.T) {
 // Short events one after the other, drawn taller than they last, stand side by side in the week rather
 // than one over the other, each with a tap area of its own.
 func TestWeekShortEventsDoNotOverlap(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	_ = config.Set().Calendar().Week(true)
 	var events []hass.Event
 	for i, name := range []string{"Standup", "Sync", "Review"} {
@@ -514,7 +514,7 @@ func TestTheMonthsEventsAreJoinedOnce(t *testing.T) {
 	oct = append(oct, trip)
 	nov = append(nov, trip, hass.Event{Calendar: calSchool, Summary: "Trip", Start: trip.Start})
 	start := time.Now()
-	got := joinMonths([][]hass.Event{oct, nov})
+	got := home.JoinMonths([][]hass.Event{oct, nov})
 	if len(got) != 3002 {
 		t.Errorf("%d events; want 3,002: the trip once, and the school's own", len(got))
 	}
@@ -535,13 +535,13 @@ func TestTheMonthsJoinTellApartWhatAMonthDoes(t *testing.T) {
 	allDay.AllDay = true
 	oct := []hass.Event{short, long, allDay, short}
 	nov := []hass.Event{short, long, allDay}
-	if got := joinMonths([][]hass.Event{oct, nov}); len(got) != 4 {
+	if got := home.JoinMonths([][]hass.Event{oct, nov}); len(got) != 4 {
 		t.Errorf("%d events; want 4: the three kept apart, and the month's own two alike", len(got))
 	}
 	far := hass.Event{Calendar: calFamily, Summary: "Far", Start: at(2400, 1, 9), End: at(2400, 1, 10)}
 	later := far
 	later.Start, later.End = at(2400, 1, 11), at(2400, 1, 12)
-	if got := joinMonths([][]hass.Event{{far}, {far, later}}); len(got) != 2 {
+	if got := home.JoinMonths([][]hass.Event{{far}, {far, later}}); len(got) != 2 {
 		t.Errorf("%d events past 2262; want 2", len(got))
 	}
 }
@@ -552,7 +552,7 @@ func TestTheMonthsJoinTellApartWhatAMonthDoes(t *testing.T) {
 // corners. A white photo and a gradient, on the usual theme and on Paper, which a photo turns dark
 // (onPhoto). With SHOW_PREVIEW set, each is written there to look at.
 func TestTheNextUpCardOverAPhotoIsTheCard(t *testing.T) {
-	config.Use(filepath.Join(t.TempDir(), "state.json"))
+	useConfig(t, filepath.Join(t.TempDir(), "state.json"))
 	keepPalette(t)
 	dir := os.Getenv("SHOW_PREVIEW")
 	white := image.NewRGBA(image.Rect(0, 0, showWide, showHigh))

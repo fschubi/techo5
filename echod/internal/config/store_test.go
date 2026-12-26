@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -151,5 +152,116 @@ func TestACheckedChangeOnDiskIsNotTakenBack(t *testing.T) {
 	}
 	if got := again.Get().Alarms.Skipped; len(got) != 1 || got[0].ID != "a" {
 		t.Fatalf("the change was not on disk: %+v", got)
+	}
+}
+
+// UseWithRestore swaps the process-wide store for a test path and puts the previous store back when
+// its restore function runs, even if restore is called more than once.
+func TestUseWithRestorePutsPreviousStoreBack(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(UseWithRestore(filepath.Join(dir, "outer.json")))
+
+	if err := Set().Screen().Theme("Ocean"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set().Screen().Language("de"); err != nil {
+		t.Fatal(err)
+	}
+
+	restoreInner := UseWithRestore(filepath.Join(dir, "inner.json"))
+	if got := Get().Screen; got.Theme != DefaultTheme || got.Language != "" {
+		t.Fatalf("inner store started as theme %q language %q", got.Theme, got.Language)
+	}
+	if err := Set().Screen().Theme("Forest"); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set().Screen().Language("es"); err != nil {
+		t.Fatal(err)
+	}
+
+	restoreInner()
+	if got := Get().Screen; got.Theme != "Ocean" || got.Language != "de" {
+		t.Fatalf("after restore, got theme %q language %q, want Ocean / de", got.Theme, got.Language)
+	}
+
+	// Calling restore a second time must not clobber a later store.
+	restoreThird := UseWithRestore(filepath.Join(dir, "third.json"))
+	t.Cleanup(restoreThird)
+	if err := Set().Screen().Theme("Mint"); err != nil {
+		t.Fatal(err)
+	}
+	restoreInner()
+	if got := Get().Screen.Theme; got != "Mint" {
+		t.Fatalf("second restore call changed theme to %q, want Mint", got)
+	}
+}
+
+func TestOnBrainLanguageNotifiesOnChangeAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(UseWithRestore(filepath.Join(dir, "state.json")))
+
+	brainLangMu.Lock()
+	prevFns := slices.Clone(brainLangFn)
+	brainLangMu.Unlock()
+	t.Cleanup(func() {
+		brainLangMu.Lock()
+		brainLangFn = prevFns
+		brainLangMu.Unlock()
+	})
+
+	var seen []string
+	OnBrainLanguage(func(lang string) { seen = append(seen, lang) })
+
+	if err := Set().Brain().Set(Brain{Language: "fr"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set().Brain().Set(Brain{Language: "fr"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set().Brain().Set(Brain{Language: "en-GB"}); err != nil {
+		t.Fatal(err)
+	}
+
+	restoreInner := UseWithRestore(filepath.Join(dir, "inner.json"))
+	restoreInner()
+
+	want := []string{"", "fr", "en-GB", "", "en-GB"}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("seen = %v, want %v", seen, want)
+	}
+}
+
+func TestOnPlaceCountryNotifiesOnChangeAndRestore(t *testing.T) {
+	dir := t.TempDir()
+	t.Cleanup(UseWithRestore(filepath.Join(dir, "state.json")))
+
+	placeCountryMu.Lock()
+	prevFns := slices.Clone(placeCountryFn)
+	placeCountryMu.Unlock()
+	t.Cleanup(func() {
+		placeCountryMu.Lock()
+		placeCountryFn = prevFns
+		placeCountryMu.Unlock()
+	})
+
+	var seen []string
+	OnPlaceCountry(func(country string) { seen = append(seen, country) })
+
+	if err := Set().Home().Place(Place{Name: "Mexico City", Country: "MX"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set().Home().Place(Place{Name: "Monterrey", Country: "MX"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := Set().Home().Place(Place{Name: "London", Country: "GB"}); err != nil {
+		t.Fatal(err)
+	}
+
+	restoreInner := UseWithRestore(filepath.Join(dir, "inner.json"))
+	restoreInner()
+
+	want := []string{"", "MX", "GB", "", "GB"}
+	if !slices.Equal(seen, want) {
+		t.Fatalf("seen = %v, want %v", seen, want)
 	}
 }

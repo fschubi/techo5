@@ -14,7 +14,7 @@ func TestTheNameIsSaidOnlyWhenAskedFor(t *testing.T) {
 }
 
 // Without the name: nothing is said or held back for it, however long the pause after the sound, the
-// request goes up whole, and the turn ends on the quiet after it.
+// request goes up whole, the turn ends on the quiet after it, and the voice is known all the same.
 func TestWithoutTheNameARequestIsSentWhole(t *testing.T) {
 	was := gateLevel
 	gateLevel = 500
@@ -56,6 +56,9 @@ func TestWithoutTheNameARequestIsSentWhole(t *testing.T) {
 		}
 		if loud < want {
 			t.Errorf("pause %d: %d of %d loud samples were sent", pause, loud, want)
+		}
+		if name := JarvisTurnName(); name != "one" {
+			t.Errorf("pause %d: the turn is %q's", pause, name)
 		}
 		add(10, 20)
 		if _, ended := greetTurnAs(t, &countingBackend{}, frames...); !ended {

@@ -29,8 +29,8 @@ import (
 // Both files come from a browser, so neither is trusted. The id they are kept under is made here from
 // the phrase, never from a file name; the manifest is read for the few fields the engine uses and
 // written again rather than kept as sent; and the model has to load and run in the engine before it is
-// put where the engine will find it. Only a model sent this way can be removed from the page: the
-// image's own and Home Assistant's are not the page's to delete.
+// put where the engine will find it. Models sent this way and stock words the image carried can be
+// removed from the page; Home Assistant's are cache that Purge looks after.
 
 const (
 	// MaxOwnModel is the most a model sent from the page may be. The published microWakeWord models
@@ -130,12 +130,17 @@ func CheckOwn(manifestJSON, model []byte) (Model, error) {
 		return Model{}, fmt.Errorf("sliding_window_size %d is out of range: 1 to 100", window)
 	}
 
+	id := OwnID(phrase)
+	if reservedID(id) {
+		return Model{}, fmt.Errorf("the wake word id %q starts with %q or %q, which are reserved for add-ons and the vendor engine", id, AddonPrefix, VendorPrefix)
+	}
+
 	if _, err := microInput(model); err != nil {
 		return Model{}, err
 	}
 
 	return Model{
-		ID:        OwnID(phrase),
+		ID:        id,
 		Phrase:    phrase,
 		Languages: slices.Clone(langs),
 		Kind:      KindMicroWakeWord,
@@ -415,57 +420,155 @@ var folds = map[rune]string{
 	'ß': "ss", 'æ': "ae", 'œ': "oe", 'ø': "o", 'đ': "d", 'ð': "d", 'þ': "th", 'ł': "l", 'ı': "i",
 }
 
-// AddOwn keeps a model sent from the page and its manifest, and reports the model as the device now
-// has it. The same phrase sent again replaces the one sent before, unless a slot is listening for it
-// (RemoveOwn says how that is known): the engine has the old one loaded and would go on running it. A
-// phrase whose id is already taken by a model the page did not send is refused, so the image's own
-// models and Home Assistant's are never overwritten from here.
-func (l *Library) AddOwn(manifestJSON, model []byte, listening func(id string) bool) (Model, error) {
+// AddOwn keeps a model sent from the page (or the remote API) and its manifest, and reports the model
+// as the device now has it and what was done (Outcome). The same phrase sent again replaces the one sent
+// before, and a phrase matching a stock word the image carried replaces that stock word under the same
+// id (leaving a <id>.removed marker so boot.sh's copy-back skips it). A phrase whose id is already taken
+// by a model from Home Assistant is refused.
+//
+// A model a wake word slot is listening for is replaced too, through the library's Swap (SetSwap): the
+// files are written with no selection loading at the same time, the slots running the id load the new
+// model, and if they will not, the old files are put back and loaded again, so the device goes on
+// listening for the word it had; what Swap reports is what AddOwn fails with when that is not so. The
+// same files sent again write nothing and load nothing. Somebody who trains their own word again every day would otherwise
+// have to choose another word in Home Assistant, send the new model and choose theirs back, on every
+// device. With no Swap (a test, a tool) a model a slot is listening for is refused, as the engine would
+// go on running the old one.
+//
+// listening is whether any slot is listening for the id (RemoveOwn says how that is known); fixed is
+// whether the stop word, the hang-up word or a command word is. Those load in slots of their own that
+// keep the model they have, so a model one of them uses is still refused: it is a word somebody chose
+// for that, rarely retrained, and choosing another for it a moment is no daily chore.
+func (l *Library) AddOwn(manifestJSON, model []byte, listening, fixed func(id string) bool) (Model, Outcome, error) {
+	return l.AddOwnIf(manifestJSON, model, listening, fixed, nil)
+}
+
+// ErrNotNow is what AddOwnIf fails with when write said no: nothing was written.
+var ErrNotNow = errors.New("the wake word was not written: too many changed wake words were sent lately")
+
+// AddOwnIf is AddOwn, but asks write, under the same lock, once it knows the files differ from what is
+// kept and before anything is written: when write answers false, nothing is written and it fails with
+// ErrNotNow. The same files sent again never ask it. A nil write always writes.
+func (l *Library) AddOwnIf(manifestJSON, model []byte, listening, fixed func(id string) bool, write func() bool) (Model, Outcome, error) {
 	m, err := CheckOwn(manifestJSON, model)
 	if err != nil {
-		return Model{}, err
+		return Model{}, Unchanged, err
 	}
 	frames, _ := microInput(model) // checked above
 	if !safename.OK(m.ID) {
-		return Model{}, fmt.Errorf("%q is not a name a model can be kept under", m.ID) // cannot happen: OwnID makes plain names
+		return Model{}, Unchanged, fmt.Errorf("%q is not a name a model can be kept under", m.ID) // cannot happen: OwnID makes plain names
 	}
 
+	swap := l.swapper()
+	if swap == nil {
+		got, did, _, err := l.keepOwn(m, model, frames, listening, fixed, false, write)
+		return got, did, err
+	}
+	var (
+		got Model
+		did Outcome
+	)
+	serr := swap(func() (string, func() error) {
+		var undo func() error
+		got, did, undo, err = l.keepOwn(m, model, frames, listening, fixed, true, write)
+		if err != nil || did != Replaced {
+			return "", nil
+		}
+		return m.ID, undo
+	})
+	if err != nil {
+		return Model{}, Unchanged, err
+	}
+	if serr != nil {
+		return Model{}, Unchanged, serr
+	}
+	return got, did, nil
+}
+
+// What a swap that did not take the new model fails with (Swapper), each saying what the device is
+// listening for now: the reply goes to somebody who cannot see the slot.
+var (
+	// ErrKeptOld is the new model refused, and the one sent before back and listening.
+	ErrKeptOld = errors.New("the device could not load the new model, so it goes on listening for the one sent before")
+
+	// ErrNeitherLoads is the new model refused, and the one sent before put back on disk but refused
+	// too: that word's slot is off.
+	ErrNeitherLoads = errors.New("the device could not load the new model, nor the one sent before when it was put back; that wake word is off until a wake word is chosen again in Home Assistant")
+)
+
+// UndoFailed is the new model refused, and putting the one sent before back failed with err: that
+// word's slot is off, and what is on disk is said in err.
+func UndoFailed(err error) error {
+	return fmt.Errorf("the device could not load the new model, and putting back the one sent before failed (%v); that wake word is off until a wake word is chosen again in Home Assistant", err)
+}
+
+// Outcome is what AddOwn did with a model sent, as that one call saw it under muOwn: another call
+// changing the library at the same moment does not make this one's look like a change.
+type Outcome int
+
+const (
+	// Unchanged is the same model and manifest already kept under the id: nothing was written, and
+	// nothing needs loading or telling.
+	Unchanged Outcome = iota
+	// Added is a model kept under an id the device did not have.
+	Added
+	// Replaced is a model kept in the place of one under the same id.
+	Replaced
+)
+
+// ErrFixedWord is what replacing a model the stop word, the hang-up word or a command word uses fails
+// with (AddOwn).
+var ErrFixedWord = errors.New("the device uses the wake word this replaces as its stop word, hang-up word or a command word; choose another for that first, then send it again")
+
+// Swapper runs replace with no load of the wake words at the same time. replace writes a model sent
+// from the page and names the id it replaced, with a function that puts the old one back, or no id
+// when it replaced nothing; the slots running that id then load it again. It reports nil when they
+// took the new model (or none runs it), and otherwise ErrKeptOld, ErrNeitherLoads or UndoFailed,
+// whichever is true once it has tried undo and loading the old one again.
+type Swapper func(replace func() (id string, undo func() error)) error
+
+// SetSwap is detection saying how a model a slot runs is swapped (Swapper). Set once, as detection
+// starts.
+func (l *Library) SetSwap(s Swapper) { l.swap.Store(&s) }
+
+func (l *Library) swapper() Swapper {
+	if s := l.swap.Load(); s != nil {
+		return *s
+	}
+	return nil
+}
+
+// keepOwn is AddOwn's work under muOwn: m is the checked model. swapping is whether a model a wake word
+// slot is listening for may be replaced (the caller loads it again); undo, when it replaced something,
+// puts back the model and manifest it replaced, and reports what kept it from doing so. write, when not
+// nil, is asked before anything is written (AddOwnIf).
+func (l *Library) keepOwn(m Model, model []byte, frames int, listening, fixed func(id string) bool, swapping bool, write func() bool) (Model, Outcome, func() error, error) {
 	l.muOwn.Lock()
 	defer l.muOwn.Unlock()
 
 	var own int
 	var replacing bool
+	var replacingStock bool
 	for _, have := range l.Ours() {
-		if have.ID == m.ID && !have.Uploaded {
-			return Model{}, fmt.Errorf("the device already has a wake word called %s that did not come from this page; change the phrase in the .json", m.ID)
-		}
 		if have.ID == m.ID {
+			if !have.Uploaded && !have.FromImage {
+				return Model{}, Unchanged, nil, fmt.Errorf("the device already has a wake word called %s that did not come from this page; change the phrase in the .json", m.ID)
+			}
 			replacing = true
+			replacingStock = have.FromImage
 		}
 		if have.Uploaded && have.ID != m.ID {
 			own++
 		}
 	}
-	if replacing && l.inUse(m.ID, listening) {
-		return Model{}, errors.New("the device is listening for the wake word this replaces; choose another first, then send it again")
+	if replacing && fixed != nil && fixed(m.ID) {
+		return Model{}, Unchanged, nil, ErrFixedWord
+	}
+	if replacing && !swapping && l.inUse(m.ID, listening) {
+		return Model{}, Unchanged, nil, errors.New("the device is listening for the wake word this replaces; choose another first, then send it again")
 	}
 	if own >= MaxOwnModels {
-		return Model{}, fmt.Errorf("the device already keeps %d wake words sent from this page; remove one first", own)
-	}
-
-	if err := os.MkdirAll(l.dir, 0o755); err != nil {
-		return Model{}, err
-	}
-
-	// The model is written under a name the directory listing does not take for a model, and tried in
-	// the engine there, before anything is put in place.
-	tmp, err := writeTemp(l.dir, model)
-	if err != nil {
-		return Model{}, err
-	}
-	defer os.Remove(tmp) // gone already once it has been moved into place
-	if err := runs(tmp, m.Config, frames); err != nil {
-		return Model{}, err
+		return Model{}, Unchanged, nil, fmt.Errorf("the device already keeps %d wake words sent from this page; remove one first", own)
 	}
 
 	man := manifest{
@@ -479,40 +582,123 @@ func (l *Library) AddOwn(manifestJSON, model []byte, listening func(id string) b
 	man.Micro.FeatureStepSize = m.Config.FeaturesStepMs
 	config, err := json.MarshalIndent(man, "", "  ")
 	if err != nil {
-		return Model{}, err
+		return Model{}, Unchanged, nil, err
+	}
+
+	// The same files sent again (a script run twice, a retrain that changed nothing) write nothing:
+	// each upload is a couple of megabytes of flash, and the slot already runs this model. That holds
+	// for a stock word's place too, once its removal marker is there: the manifest written here is
+	// never a stock word's own, so files that match are ones this page wrote before.
+	needMarker := replacingStock || hasImageModel(m.ID)
+	_, statErr := os.Stat(removedPath(l.dir, m.ID))
+	hadMarker := statErr == nil
+	if replacing && (!needMarker || hadMarker) {
+		have, herr := os.ReadFile(modelPath(l.dir, m.ID))
+		haveMan, merr := os.ReadFile(filepath.Join(l.dir, m.ID+".json"))
+		if herr == nil && merr == nil && bytes.Equal(have, model) && bytes.Equal(haveMan, config) {
+			got, _ := Find(l.Ours(), m.ID)
+			slog.Info("wake word sent from the setup page is the one already kept", "id", m.ID)
+			return got, Unchanged, nil, nil
+		}
+	}
+	if write != nil && !write() {
+		return Model{}, Unchanged, nil, ErrNotNow
+	}
+
+	if err := os.MkdirAll(l.dir, 0o755); err != nil {
+		return Model{}, Unchanged, nil, err
+	}
+
+	// The model is written under a name the directory listing does not take for a model, and tried in
+	// the engine there, before anything is put in place.
+	tmp, err := writeTemp(l.dir, model)
+	if err != nil {
+		return Model{}, Unchanged, nil, err
+	}
+	defer os.Remove(tmp) // gone already once it has been moved into place
+	if err := runs(tmp, m.Config, frames); err != nil {
+		return Model{}, Unchanged, nil, err
 	}
 
 	ctmp, err := writeTemp(l.dir, config)
 	if err != nil {
-		return Model{}, err
+		return Model{}, Unchanged, nil, err
 	}
 	defer os.Remove(ctmp)
 
 	// The model goes first and the manifest after it, the reverse of a removal (remove): a manifest is
 	// what says the page sent a model, and one put in place for a model that then failed to follow would
 	// say it of whatever is under that id. The model being replaced is kept until the manifest is in, and
-	// put back if it does not go in, so a failure leaves the one sent before as it was.
+	// put back if it does not go in, so a failure leaves the one sent before as it was. Its manifest is
+	// kept too, for undo: a slot that will not load the new model gets the old one back whole.
 	path := modelPath(l.dir, m.ID)
-	var old []byte
+	manPath := filepath.Join(l.dir, m.ID+".json")
+	var old, oldMan []byte
 	if replacing {
 		if old, err = os.ReadFile(path); err != nil {
-			return Model{}, err
+			return Model{}, Unchanged, nil, err
+		}
+		if oldMan, err = os.ReadFile(manPath); err != nil && !os.IsNotExist(err) {
+			return Model{}, Unchanged, nil, err
+		}
+	}
+	if needMarker && !hadMarker {
+		if err := markRemoved(l.dir, m.ID); err != nil {
+			return Model{}, Unchanged, nil, err
 		}
 	}
 	if err := rename(tmp, path); err != nil {
-		return Model{}, err
+		if needMarker && !hadMarker {
+			os.Remove(removedPath(l.dir, m.ID))
+		}
+		return Model{}, Unchanged, nil, err
 	}
-	if err := rename(ctmp, filepath.Join(l.dir, m.ID+".json")); err != nil {
+	if err := rename(ctmp, manPath); err != nil {
 		if restore := putBack(l.dir, path, old); restore != nil {
 			slog.Error("putting back the wake word a failed upload replaced failed", "id", m.ID, "err", restore)
 		}
-		return Model{}, err
+		if needMarker && !hadMarker {
+			os.Remove(removedPath(l.dir, m.ID))
+		}
+		return Model{}, Unchanged, nil, err
 	}
 
 	l.Reload()
-	slog.Info("wake word sent from the setup page kept", "id", m.ID, "phrase", m.Phrase, "bytes", len(model))
+	slog.Info("wake word sent from the setup page kept", "id", m.ID, "phrase", m.Phrase, "bytes", len(model), "replaced", replacing, "replaced_stock", replacingStock)
 	got, _ := Find(l.Ours(), m.ID)
-	return got, nil
+
+	var undo func() error
+	if replacing {
+		undo = func() error {
+			l.muOwn.Lock()
+			defer l.muOwn.Unlock()
+			defer l.Reload()
+			// The model goes back first: if it cannot, the new model and its manifest are still in place
+			// together, and the caller says so. The removal marker a replaced stock word needed is taken
+			// away only once both files are back, so boot.sh never copies a stock word over a model the
+			// device could not put back.
+			if err := putBack(l.dir, path, old); err != nil {
+				slog.Error("putting back the wake word a replacement replaced failed", "id", m.ID, "file", "tflite", "err", err)
+				return fmt.Errorf("the .tflite: %v", err)
+			}
+			if err := putBack(l.dir, manPath, oldMan); err != nil {
+				slog.Error("putting back the wake word a replacement replaced failed", "id", m.ID, "file", "json", "err", err)
+				return fmt.Errorf("the .json: %v", err)
+			}
+			if needMarker && !hadMarker {
+				if err := os.Remove(removedPath(l.dir, m.ID)); err != nil && !os.IsNotExist(err) {
+					return fmt.Errorf("the stock word's removal marker: %v", err)
+				}
+			}
+			slog.Warn("wake word sent from the setup page put back to the one before", "id", m.ID)
+			return nil
+		}
+	}
+	did := Added
+	if replacing {
+		did = Replaced
+	}
+	return got, did, undo, nil
 }
 
 // ErrListening is what changing a model a slot is listening for fails with.
@@ -534,11 +720,12 @@ func putBack(dir, path string, old []byte) error {
 	return os.Rename(tmp, path)
 }
 
-// RemoveOwn deletes a model the page sent. Anything else is refused: the image's own come back at the
-// next start anyway, and Home Assistant's are cache that Purge already looks after. So is one a slot is
-// listening for, by listening (the saved selection) or by a selection under way (Ensure): the engine
-// has it loaded, and the device would go on listening for a word it no longer lists. The check is made
-// under muOwn, which a selection takes too, so one cannot slip in between the check and the delete.
+// RemoveOwn deletes a model the page sent. If it replaced a stock word the image carries, the removal
+// marker is cleared and the stock word is copied back from ImageDir so the device returns to it. A
+// model a slot is listening for is refused, by listening (the saved selection) or by a selection under
+// way (Ensure): the engine has it loaded, and the device would go on listening for a word it no longer
+// lists. The check is made under muOwn, which a selection takes too, so one cannot slip in between the
+// check and the delete.
 func (l *Library) RemoveOwn(id string, listening func(id string) bool) error {
 	if !safename.OK(id) {
 		return errors.New("that is not one of the wake words sent from this page")
@@ -556,8 +743,249 @@ func (l *Library) RemoveOwn(id string, listening func(id string) bool) error {
 	if err := remove(l.dir, m); err != nil {
 		return err
 	}
+	if err := os.Remove(removedPath(l.dir, id)); err != nil && !os.IsNotExist(err) {
+		l.Reload()
+		return err
+	}
+	restored := false
+	if hasImageModel(id) {
+		if err := copyStock(ImageDir, l.dir, id); err != nil {
+			l.Reload()
+			return err
+		}
+		restored = true
+	}
 	l.Reload()
-	slog.Info("wake word sent from the setup page removed", "id", m.ID, "phrase", m.Phrase)
+	if restored {
+		slog.Info("wake word sent from the setup page removed; stock word put back", "id", m.ID, "phrase", m.Phrase)
+	} else {
+		slog.Info("wake word sent from the setup page removed", "id", m.ID, "phrase", m.Phrase)
+	}
+	return nil
+}
+
+// RemoveStock deletes a stock wake word the image carried and writes a <id>.removed marker beside the
+// models so boot.sh's copy-back skips it across reboots. Held to the same in-use guard as RemoveOwn.
+func (l *Library) RemoveStock(id string, listening func(id string) bool) error {
+	if !safename.OK(id) {
+		return errors.New("that is not one of the device's stock wake words")
+	}
+	l.muOwn.Lock()
+	defer l.muOwn.Unlock()
+
+	m, ok := Find(l.Ours(), id)
+	if !ok || !m.FromImage || !StockRestorable(id) {
+		return errors.New("that is not one of the device's stock wake words")
+	}
+	if l.inUse(id, listening) {
+		return ErrListening
+	}
+	_, statErr := os.Stat(removedPath(l.dir, id))
+	hadMarker := statErr == nil
+	if !hadMarker {
+		if err := markRemoved(l.dir, id); err != nil {
+			return err
+		}
+	}
+	if err := remove(l.dir, m); err != nil {
+		if !hadMarker {
+			os.Remove(removedPath(l.dir, id))
+		}
+		return err
+	}
+	l.Reload()
+	slog.Info("stock wake word removed", "id", m.ID, "phrase", m.Phrase)
+	return nil
+}
+
+// RestoreStock clears every <id>.removed marker in the model directory and copies any missing stock
+// wake words back from ImageDir now. Words already present in the directory (such as a stock word
+// replaced by an upload) are left alone. Returns how many stock words were copied back.
+func (l *Library) RestoreStock() (int, error) {
+	l.muOwn.Lock()
+	defer l.muOwn.Unlock()
+
+	var firstErr error
+	var cleared bool
+	entries, err := os.ReadDir(l.dir)
+	if err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), removedSuffix) {
+			continue
+		}
+		if err := os.Remove(filepath.Join(l.dir, e.Name())); err != nil && !os.IsNotExist(err) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		cleared = true
+	}
+
+	copied := 0
+	if src := ImageDir; src != "" {
+		stock, err := os.ReadDir(src)
+		if err != nil && !os.IsNotExist(err) {
+			if firstErr == nil {
+				firstErr = err
+			}
+		} else if len(stock) > 0 {
+			if err := os.MkdirAll(l.dir, 0o755); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+			} else {
+				for _, e := range stock {
+					if e.IsDir() || filepath.Ext(e.Name()) != ".tflite" {
+						continue
+					}
+					id := strings.TrimSuffix(e.Name(), ".tflite")
+					if !safename.OK(id) {
+						continue
+					}
+					if _, err := os.Stat(modelPath(l.dir, id)); err == nil {
+						continue
+					}
+					if err := copyStock(src, l.dir, id); err != nil {
+						slog.Error("putting back a stock wake word failed", "id", id, "err", err)
+						if firstErr == nil {
+							firstErr = err
+						}
+						continue
+					}
+					copied++
+				}
+			}
+		}
+	}
+
+	if copied > 0 {
+		l.Reload()
+		slog.Info("stock wake words put back from the image", "models", copied)
+	} else if cleared {
+		slog.Info("removed stock wake word markers cleared")
+	}
+	return copied, firstErr
+}
+
+// HasMissingStock reports whether any stock wake word was removed (a <id>.removed marker with no
+// model installed under that id) or is present in ImageDir and missing from the device's model
+// directory.
+func (l *Library) HasMissingStock() bool {
+	installed := map[string]bool{}
+	entries, err := os.ReadDir(l.dir)
+	if err != nil && !os.IsNotExist(err) {
+		return false
+	}
+	var markers []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		switch {
+		case strings.HasSuffix(name, ".tflite"):
+			installed[strings.TrimSuffix(name, ".tflite")] = true
+		case strings.HasSuffix(name, removedSuffix):
+			markers = append(markers, strings.TrimSuffix(name, removedSuffix))
+		}
+	}
+	for _, id := range markers {
+		if !installed[id] && StockRestorable(id) {
+			return true
+		}
+	}
+	if src := ImageDir; src != "" {
+		stock, err := os.ReadDir(src)
+		if err == nil {
+			for _, e := range stock {
+				if !e.IsDir() && strings.HasSuffix(e.Name(), ".tflite") {
+					id := strings.TrimSuffix(e.Name(), ".tflite")
+					if safename.OK(id) && !installed[id] {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// removedSuffix marks a stock wake word the owner removed or replaced on the setup page, so boot.sh
+// does not copy it back from ImageDir on the next start.
+const removedSuffix = ".removed"
+
+func removedPath(dir, id string) string { return filepath.Join(dir, id+removedSuffix) }
+
+func markRemoved(dir, id string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := writeTemp(dir, nil)
+	if err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, removedPath(dir, id)); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
+}
+
+// StockRestorable is whether a stock word removed from the setup page can be put back here: the image
+// still carries it (ImageDir), or the Panel app copies it back. A Fire OS daemon has neither, so it is
+// offered no Remove for stock words.
+func StockRestorable(id string) bool { return appRestoresStock || hasImageModel(id) }
+
+func hasImageModel(id string) bool {
+	if ImageDir == "" || !safename.OK(id) {
+		return false
+	}
+	_, err := os.Stat(modelPath(ImageDir, id))
+	return err == nil
+}
+
+// copyStock copies a stock wake word's .tflite and optional .json from srcDir into dstDir through
+// temporary files, model first and manifest second.
+func copyStock(srcDir, dstDir, id string) error {
+	model, err := os.ReadFile(modelPath(srcDir, id))
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	mtmp, err := writeTemp(dstDir, model)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(mtmp)
+
+	var ctmp string
+	man, err := os.ReadFile(filepath.Join(srcDir, id+".json"))
+	switch {
+	case err == nil:
+		ctmp, err = writeTemp(dstDir, man)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(ctmp)
+	case !os.IsNotExist(err):
+		return err
+	}
+
+	dstModel := modelPath(dstDir, id)
+	if err := os.Rename(mtmp, dstModel); err != nil {
+		return err
+	}
+	if ctmp != "" {
+		if err := os.Rename(ctmp, filepath.Join(dstDir, id+".json")); err != nil {
+			os.Remove(dstModel)
+			return err
+		}
+	}
 	return nil
 }
 

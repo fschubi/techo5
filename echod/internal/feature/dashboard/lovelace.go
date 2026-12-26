@@ -10,13 +10,15 @@ import (
 	"image/color"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/HuskerMinion/techo5/echod/internal/feature/home"
+	"github.com/HuskerMinion/techo5/echod/internal/config"
 	"github.com/HuskerMinion/techo5/echod/internal/lib/hass"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/locale"
 )
 
 // A dashboard of Home Assistant's own, drawn card by card. A sections view's sections, and a masonry
@@ -37,6 +39,10 @@ type lovelaceSource struct {
 	mu       sync.Mutex
 	sects    [][]node
 	fallback *roomsSource
+	// roomNodes are its sections as rooms, compiled only while the drawn layout is Rooms (config's
+	// Dashboard.AsRooms); choosing it reads the dashboard again.
+	roomNodes []roomNode
+	here      string // the area this device is in, for the room the page starts on
 }
 
 func newLovelace(path string) *lovelaceSource {
@@ -64,7 +70,7 @@ func (l *lovelaceSource) load(ctx context.Context, live *hass.Live) (needs, erro
 		fb := &roomsSource{}
 		need, err := fb.load(ctx, live)
 		l.mu.Lock()
-		l.sects, l.fallback = nil, fb
+		l.sects, l.fallback, l.roomNodes = nil, fb, nil
 		l.mu.Unlock()
 		return need, err
 	}
@@ -77,20 +83,21 @@ func (l *lovelaceSource) load(ctx context.Context, live *hass.Live) (needs, erro
 
 	c := &compiler{seen: map[string]bool{}, need: needs{graphs: map[string]int{}}}
 	var sects [][]node
+	var rooms []roomNode
+	asRooms := hasRooms && config.Get().Dashboard.AsRooms()
 	if b := c.badges(view["badges"]); b != nil {
 		sects = append(sects, []node{b})
 	}
 	if sections, ok := view["sections"].([]any); ok {
 		for _, s := range sections {
 			if sm, ok := s.(raw); ok {
-				nodes := c.cards(sm["cards"])
-				if len(nodes) == 0 {
-					continue
+				nodes, r := c.section(sm, asRooms)
+				if r != nil {
+					rooms = append(rooms, *r)
 				}
-				if vis := c.conditions(sm["visibility"], ""); len(vis) > 0 {
-					nodes = []node{condNode{conds: vis, child: group(nodes)}}
+				if len(nodes) > 0 {
+					sects = append(sects, nodes)
 				}
-				sects = append(sects, nodes)
 			}
 		}
 	}
@@ -110,8 +117,13 @@ func (l *lovelaceSource) load(ctx context.Context, live *hass.Live) (needs, erro
 			sects[0][0], c.need.pictures = n, []wanted{w}
 		}
 	}
+	// Which room is this device's: asked before the lock, as Home Assistant may take a moment.
+	here := ""
+	if len(rooms) > 0 {
+		here = hereArea(ctx, live)
+	}
 	l.mu.Lock()
-	l.sects, l.fallback = sects, nil
+	l.sects, l.fallback, l.roomNodes, l.here = sects, nil, rooms, here
 	l.mu.Unlock()
 	return c.need, nil
 }
@@ -217,6 +229,42 @@ func (t textRef) get(rendered map[int]string) string {
 		return strings.TrimSpace(rendered[t.template])
 	}
 	return t.plain
+}
+
+// section compiles a section of a sections view: its cards, nil when it draws none, and with asRooms
+// the room it is, nil for none. Each card is compiled once, for the cards and the room alike:
+// compiling a card asks for its templates, forecasts and pictures, and a second time would ask for
+// them all twice.
+func (c *compiler) section(sm raw, asRooms bool) ([]node, *roomNode) {
+	compiled := c.cardsEach(sm["cards"])
+	vis := c.conditions(sm["visibility"], "")
+	var r *roomNode
+	if asRooms {
+		r = c.roomOf(sm, compiled, vis)
+	}
+	var nodes []node
+	for _, n := range compiled {
+		if n != nil {
+			nodes = append(nodes, n)
+		}
+	}
+	if len(nodes) > 0 && len(vis) > 0 {
+		nodes = []node{condNode{conds: vis, child: group(nodes)}}
+	}
+	return nodes, r
+}
+
+// cardsEach compiles each of a list of cards, in order: one node for each item, nil for one that draws
+// nothing or is not a card.
+func (c *compiler) cardsEach(v any) []node {
+	list, _ := v.([]any)
+	out := make([]node, len(list))
+	for i, item := range list {
+		if card, ok := item.(raw); ok {
+			out[i] = c.card(card)
+		}
+	}
+	return out
 }
 
 func (c *compiler) cards(v any) []node {
@@ -391,7 +439,8 @@ func (c *compiler) cardItself(card raw) node {
 			w.wide = true
 			// No band with its title across the foot, either: that is where its buttons may be.
 			c.need.pictures = append(c.need.pictures, w)
-			return pictureNode{want: w, tap: pictureTap(card, e), elements: c.elements(card["elements"], nil)}
+			weather, _ := card["techo5_weather"].(bool) // TECHO5's own option: Home Assistant leaves it alone
+			return pictureNode{want: w, tap: pictureTap(card, e), elements: c.elements(card["elements"], nil), weather: weather}
 		}
 		c.need.pictures = append(c.need.pictures, w)
 		name := str(card, "title")
@@ -517,7 +566,7 @@ func over(d hass.Day, hourly bool, now time.Time) bool {
 // weatherNow is a weather entity's condition in words and its temperature, as its tile says them: the
 // words the clock says it in, which are the device's own, not Home Assistant's.
 func weatherNow(e hass.LiveEntity) (cond, temp string) {
-	cond = home.ConditionWords(e.State)
+	cond = locale.Sky(e.State, screenLang())
 	if v, ok := e.Attrs["temperature"].(float64); ok {
 		unit, _ := e.Attrs["temperature_unit"].(string)
 		temp = trimNumber(v) + "°"
@@ -638,7 +687,7 @@ func actionOf(m raw, entity string) *Action {
 		if entity == "" {
 			return &Action{}
 		}
-		return &Action{Entity: entity, Service: "homeassistant.toggle"}
+		return &Action{Entity: entity, Service: toggleService(entity)}
 	case "call-service", "perform-action":
 		service := str(tap, "perform_action")
 		if service == "" {
@@ -667,6 +716,20 @@ func actionOf(m raw, entity string) *Action {
 		return a
 	}
 	return nil
+}
+
+// toggleService is what a card's toggle calls for entity. homeassistant.toggle calls the entity's own
+// domain's toggle, and a scene or a button has none, so a toggle on one did nothing; Home Assistant's
+// frontend turns a scene on and presses a button instead (turnOnOffEntity), and so does the device.
+func toggleService(entity string) string {
+	domain, _, _ := strings.Cut(entity, ".")
+	switch domain {
+	case "scene":
+		return "scene.turn_on"
+	case "button", "input_button":
+		return domain + ".press"
+	}
+	return "homeassistant.toggle"
 }
 
 func listOf(v any) []string {
@@ -796,7 +859,10 @@ func (n rowsNode) blocks(l look) []Block {
 			continue
 		}
 		t := it.tile(l, room)
-		t.Switch = t.Tap != nil && strings.HasSuffix(t.Tap.Service, "toggle") && (t.Value == "On" || t.Value == "Off" || strings.HasPrefix(t.Value, "On ·"))
+		if t.Tap != nil && strings.HasSuffix(t.Tap.Service, "toggle") {
+			on, off := onOffWords(t.Tap.Entity, l.states, l.ha)
+			t.Switch = t.Value == on || t.Value == off || strings.HasPrefix(t.Value, on+" ·")
+		}
 		cur.Rows = append(cur.Rows, t)
 	}
 	if len(cur.Rows) > 0 {
@@ -936,7 +1002,13 @@ func (g gaugeNode) blocks(l look) []Block {
 	}
 	v, err := strconv.ParseFloat(e.State, 64)
 	if err != nil {
-		return []Block{{Gauge: &Gauge{Name: name, Value: title(e.State)}}}
+		// No number to show: the state in words, in the screen's language as a tile says it.
+		domain, _, _ := strings.Cut(g.entity, ".")
+		word := stateWord(e, domain, "", l.ha)
+		if e.State == "unavailable" || e.State == "unknown" {
+			word = gone(e.State)
+		}
+		return []Block{{Gauge: &Gauge{Name: name, Value: word}}}
 	}
 	unit := g.unit
 	if unit == "" {
@@ -962,11 +1034,12 @@ type pictureNode struct {
 	name     string
 	tap      *Action
 	elements []element // a picture-elements card's
+	weather  bool      // and its asking for the weather over the picture
 }
 
 func (p pictureNode) picture(l look) Picture {
 	sh := l.pictures[p.want.key()]
-	pic := Picture{Name: p.name, Image: sh.img, TooLarge: sh.tooLarge, Failed: sh.failed, Tap: p.tap}
+	pic := Picture{Name: p.name, Image: sh.img, TooLarge: sh.tooLarge, Failed: sh.failed, Tap: p.tap, Weather: p.weather}
 	if sh.img == nil {
 		pic.Shape = sh.size
 	}
@@ -1033,13 +1106,17 @@ func (g galleryNode) blocks(l look) []Block {
 // entity is about the card's own entity, as in Home Assistant; where the card has none (a section, a
 // conditional card) it is never met, so what it hides stays hidden rather than showing by mistake.
 type cond struct {
-	kind       string // state, numeric_state, screen, and, or, not, always, never
+	kind       string // state, numeric_state, screen, time, and, or, not, always, never
 	entity     string
 	state, not []string
 	above      *float64
 	below      *float64
 	minW, maxW int // a screen condition's widths; 0 for no limit
 	subs       []cond
+	// A time condition's: after and before as seconds into the day, -1 for none; the weekdays it
+	// holds on, none for every day.
+	after, before int
+	weekdays      []time.Weekday
 }
 
 // conditions reads a list of conditions, in either of the forms Home Assistant writes them: a
@@ -1081,6 +1158,18 @@ func (c *compiler) conditions(v any, host string) []cond {
 			}
 		case "screen":
 			cd.minW, cd.maxW = widths(str(m, "media_query"))
+		case "time":
+			var ok bool
+			if cd, ok = timeCond(m); !ok {
+				cd = cond{kind: "never"} // one the frontend's own check would refuse
+			}
+			c.need.clock = true
+			// after turns at its second; before holds through its own, and turns at the next.
+			for _, at := range []int{cd.after, cd.before + 1} {
+				if at%60 > 0 && cd.kind == "time" {
+					c.need.turns = append(c.need.turns, at)
+				}
+			}
 		case "and", "or", "not":
 			cd.subs = c.conditions(m["conditions"], host)
 		default:
@@ -1118,6 +1207,86 @@ func number64(v any) (float64, bool) {
 		return f, err == nil
 	}
 	return 0, false
+}
+
+// weekdayNames are a time condition's weekdays, as Home Assistant writes them.
+var weekdayNames = map[string]time.Weekday{"sun": time.Sunday, "mon": time.Monday, "tue": time.Tuesday,
+	"wed": time.Wednesday, "thu": time.Thursday, "fri": time.Friday, "sat": time.Saturday}
+
+// timeCond reads a time condition: after and before as HH:MM or HH:MM:SS, and weekdays (mon, tue, ...).
+// It is false for one the frontend's validator refuses: a time it cannot read, a weekday it does not
+// know, or after and before the same.
+func timeCond(m raw) (cond, bool) {
+	cd := cond{kind: "time", after: -1, before: -1}
+	for _, f := range []struct {
+		key string
+		to  *int
+	}{{"after", &cd.after}, {"before", &cd.before}} {
+		v := str(m, f.key)
+		if v == "" {
+			continue
+		}
+		secs, ok := secondsOfDay(v)
+		if !ok {
+			return cond{}, false
+		}
+		*f.to = secs
+	}
+	if cd.after >= 0 && cd.after == cd.before {
+		return cond{}, false
+	}
+	for _, w := range listOf(m["weekdays"]) {
+		d, ok := weekdayNames[w]
+		if !ok {
+			return cond{}, false
+		}
+		cd.weekdays = append(cd.weekdays, d)
+	}
+	return cd, true
+}
+
+// secondsOfDay reads HH:MM or HH:MM:SS, digits only, as the frontend's isValidTimeString does.
+func secondsOfDay(v string) (int, bool) {
+	parts := strings.Split(v, ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0, false
+	}
+	limits := []int{23, 59, 59}
+	secs := 0
+	for i, mult := range []int{3600, 60, 1} {
+		n := 0
+		if i < len(parts) {
+			if parts[i] == "" || strings.Trim(parts[i], "0123456789") != "" {
+				return 0, false
+			}
+			var err error
+			if n, err = strconv.Atoi(parts[i]); err != nil || n > limits[i] {
+				return 0, false
+			}
+		}
+		secs += n * mult
+	}
+	return secs, true
+}
+
+// inTime is whether now is in a time condition's days and hours, as the frontend's checkTimeInRange
+// has it: after and before both inclusive, and a before earlier than after running past midnight.
+func (cd cond) inTime(now time.Time) bool {
+	if len(cd.weekdays) > 0 && !slices.Contains(cd.weekdays, now.Weekday()) {
+		return false
+	}
+	at := now.Hour()*3600 + now.Minute()*60 + now.Second()
+	switch {
+	case cd.after >= 0 && cd.before >= 0 && cd.before < cd.after:
+		return at >= cd.after || at <= cd.before
+	case cd.after >= 0 && cd.before >= 0:
+		return at >= cd.after && at <= cd.before
+	case cd.after >= 0:
+		return at >= cd.after
+	case cd.before >= 0:
+		return at <= cd.before
+	}
+	return true
 }
 
 var mediaWidth = regexp.MustCompile(`\((min|max)-width:\s*(\d+)px\)`)
@@ -1158,6 +1327,12 @@ func (cd cond) met(l look) bool {
 			return true
 		}
 		return (cd.minW == 0 || l.width >= cd.minW) && (cd.maxW == 0 || l.width <= cd.maxW)
+	case "time":
+		now := l.now
+		if now.IsZero() {
+			now = time.Now()
+		}
+		return cd.inTime(now)
 	case "and":
 		return all(cd.subs, l)
 	case "or":

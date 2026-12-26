@@ -124,6 +124,46 @@ func (d *Display) showsNowPlaying() bool {
 	return time.Since(d.radioCue) < radioCueFor
 }
 
+// noteModes keeps the Shuffle and Repeat the frame's Now Playing face draws, for the taps on them.
+func (d *Display) noteModes(nowPlaying bool, m home.PlayModes) {
+	if !nowPlaying {
+		m = home.PlayModes{}
+	}
+	d.mu.Lock()
+	d.showingModes = m
+	d.mu.Unlock()
+}
+
+// musicTap is what a tap on the Now Playing face does.
+type musicTap int
+
+const (
+	tapPlay musicTap = iota // anywhere else: play or pause
+	tapRepeat
+	tapSpeaker
+	tapDone
+	tapStar
+	tapShuffle
+)
+
+// musicTapAt is what a tap at x, y on the Now Playing face does, with the Shuffle and Repeat buttons m
+// drawn. Repeat is asked before the speaker, whose slack it shares.
+func musicTapAt(m home.PlayModes, x, y int) musicTap {
+	switch {
+	case m.RepeatShown() && onRepeat(x, y):
+		return tapRepeat
+	case onSpeaker(x, y):
+		return tapSpeaker
+	case onDone(x, y):
+		return tapDone
+	case onStar(x, y):
+		return tapStar
+	case m.ShuffleShown() && onShuffle(x, y):
+		return tapShuffle
+	}
+	return tapPlay
+}
+
 // musicFaceUp is whether the face a tap lands on is now playing: music wanting it, and not quiet so
 // long that the clock has taken the face back (musicAway), where a tap is the clock's again. Nor while
 // the light before an alarm has the face (the frame gives it the light then, techo5-spot#17): a tap
@@ -144,7 +184,7 @@ func (d *Display) nowPlayingUp() bool {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	return pageIdle(d.view.Phase) && !d.menuOpen && !d.sheetOpen
+	return d.viewIdleLocked() && !d.menuOpen && !d.sheetOpen
 }
 
 // pickStation is a tap on the station list: stop, or play the row.
@@ -218,13 +258,14 @@ func (r *roundRenderer) nowPlayingFace(s roundScene) {
 	// The star on the right saves what is playing to favorites, and fills in once it has.
 	r.discAt(starX, starY, starR, r.pressTinted(r.press.on && onStar(at.X, at.Y), button, colText))
 	starColor := color.RGBA{150, 158, 170, 255}
-	if spotStarFilled(rd) {
+	if s.faved {
 		starColor = colMusic
 	}
 	r.starMark(starX, starY, 14, starColor)
 	// The speaker beside the picture opens the ring for the volume (volume_spot.go).
 	r.discAt(speakerX, speakerY, speakerR, r.pressTinted(r.press.on && onSpeaker(at.X, at.Y), button, colText))
 	r.speakerMark(speakerX, speakerY, colText)
+	r.modeMarks(rd.Modes)
 	// Play or pause at the bottom; a tap anywhere else does the same.
 	const by = playY
 	r.discAt(center, by, 25, r.pressTinted(r.press.on && onPlay(at.X, at.Y), button, colText))

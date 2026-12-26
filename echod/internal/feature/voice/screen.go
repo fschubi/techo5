@@ -1,13 +1,19 @@
 package voice
 
-import "github.com/HuskerMinion/techo5/echod/internal/lib/hook"
+import (
+	"time"
+
+	"github.com/HuskerMinion/techo5/echod/internal/lib/hook"
+)
 
 // State is what a turn looks like from outside: which phase it is in and the words so far. It is
 // what a screen shows — "Listening…", then what was heard, then the answer — and it is a hook
 // rather than a query because a screen wants to redraw the moment something changes, not poll.
 //
 // Phase is the conversation's own name for it: idle, listening, thinking, replying. Heard and Reply
-// are kept through the idle that follows a turn, so whoever shows them can let them linger.
+// are kept through the idle that follows a turn, so whoever shows them can let them linger. Audio is
+// true in replying once the first audio of the reply (or of an announced question) has reached the
+// speaker; it is false when replying first begins and in every other phase.
 //
 // Failed is why a request came to nothing, one of the Failed constants, and empty for a turn that
 // ended any other way. It comes with the idle that ends the request and with nothing after it: the
@@ -17,7 +23,13 @@ type State struct {
 	Phase  string
 	Heard  string
 	Reply  string
+	Audio  bool
 	Failed string
+
+	// Longer is the add-on a listening turn is longer listening for (longer.go), by name, and Until when
+	// that ends if nobody speaks: zero once somebody has. Empty for any other turn.
+	Longer string
+	Until  time.Time
 }
 
 // Why a request failed, as far as the conversation can tell.

@@ -15,17 +15,21 @@ import (
 // openDevice takes the mixer, the DRAM hold where the board needs one, the routes the card needs
 // before it opens (f.open), and the playback stream in f, the card's own rate and sample width.
 // openDevice also says whether it found the 2nd gen Show 5's mainline card (mt8163cronos), whose
-// playback front end is found by name and needs no DRAM hold.
+// playback front end is found by name and needs no DRAM hold. The Echo Spot's 6.18 card (mt8163rook)
+// and the 1st gen Show 5's (mt8163checkers) are found the same way and need no hold either, but their
+// codecs are set up as on 4.9, so they are not reported as that card.
 func openDevice(f cardFormat) (playback, *alsa.Mixer, *os.File, bool, error) {
 	card, device, holdPath := Card, PlaybackDevice, DRAMHold
 	mainline := false
-	if layout.Board == "cronos" {
-		c, d, found, err := alsa.FindPCM("mt8163cronos", "MultiMedia1_Playback", false)
-		if err != nil {
+	if id, onMainline := namedPlaybackCard(layout.Board, layout.CronosMainline(), layout.CheckersMainline(), layout.SpotMainline()); id != "" {
+		c, d, found, err := alsa.FindPCM(id, "MultiMedia1_Playback", false)
+		switch pick := namedPlayback(onMainline, found, err); pick {
+		case playNone:
+			return nil, nil, nil, false, ErrNoPlayback
+		case playError:
 			return nil, nil, nil, false, fmt.Errorf("speaker: selecting playback: %w", err)
-		}
-		if found {
-			card, device, holdPath, mainline = c, d, "", true
+		case playFound:
+			card, device, holdPath, mainline = c, d, "", id == cronosCardID
 		}
 	}
 	m, err := alsa.OpenMixer(card)
@@ -72,12 +76,12 @@ func openStream(m *alsa.Mixer, f cardFormat) (*alsa.Playback, error) {
 		format = alsa.FormatS24_LE
 	}
 	cfg := alsa.Config{
-		Channels:   Channels,
+		Channels:   f.chans(),
 		Rate:       f.rate,
 		Format:     format,
 		Bits:       f.bits,
 		PeriodSize: hwPeriod(period * f.rate / Rate),
-		Periods:    periods,
+		Periods:    max(periods, minPeriods),
 		StartFull:  startFull,
 	}
 	pb, err := alsa.OpenPlayback(opened.card, opened.device, cfg)
@@ -98,6 +102,9 @@ var ringFallback struct{ period, periods int }
 // periodStep, where a board sets it, is what its card takes periods in multiples of: the ring's period
 // is the player's rounded up to it. Zero on every Echo, whose cards take the player's own.
 var periodStep int
+
+// minPeriods, where a board of this build sets it, is the fewest periods the playback ring may have.
+var minPeriods int
 
 // hwPeriod is the period the card is asked for: n, or n rounded up to the board's periodStep.
 func hwPeriod(n int) int {

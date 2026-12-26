@@ -44,6 +44,17 @@ const (
 // did, and whose hidden fields (which alarm, which page) match it, gets its fields' values again. A box
 // that was not ticked is not sent, so a box missing from what was kept is not ticked. A secret, a file
 // and a hidden field are never touched: secrets are not kept, and the hidden fields are the page's.
+//
+// It brings out the Close button on an opened add-on catalog row (addonCloseButton), which shuts the
+// row again.
+//
+// On an available add-on's install form (addons.go), it moves the warning and its box into a modal
+// dialog opened by Install, so the catalog reads as a list rather than repeated warnings. Ticking the
+// box closes the dialog and submits the form; Cancel or Escape closes it with the box unticked. Where
+// the browser has no dialog modal support, or script is off, the warning stays inline in the form.
+//
+// In the swipe rotation list (screen.go), it handles the Up and Down buttons in place so reordering
+// does not reload the page; without script those buttons submit the form and save the new order.
 func pageScript(w io.Writer) {
 	_, _ = io.WriteString(w, `<script>
 (function(){
@@ -72,6 +83,86 @@ func pageScript(w io.Writer) {
   if(i<x.length)e.value=x[i];
  });
 })();
+document.querySelectorAll('button.addon-close').forEach(function(b){
+ var row=b.closest&&b.closest('details');if(!row)return;
+ b.hidden=false;
+ b.addEventListener('click',function(){
+  row.open=false;
+  var s=row.querySelector('summary');if(s&&s.scrollIntoView)s.scrollIntoView({block:'nearest'});
+ });
+});
+(function(){
+ var warns=document.querySelectorAll('form .addon-warn');
+ if(!warns.length||!window.HTMLDialogElement||!HTMLDialogElement.prototype.showModal)return;
+ warns.forEach(function(warn){
+  var f=warn.closest?warn.closest('form'):warn.parentNode;
+  if(!f||f.tagName!=='FORM')return;
+  var box=warn.querySelector('input[type=checkbox][name=understood]');
+  var btn=f.querySelector('button[type=submit]');
+  if(!box||!btn)return;
+  var dlg=document.createElement('dialog');
+  dlg.className='addon-dlg';
+  warn.parentNode.insertBefore(dlg,warn);
+  dlg.appendChild(warn);
+  var act=document.createElement('p');
+  act.className='btns';
+  var cancel=document.createElement('button');
+  cancel.type='button';
+  cancel.className='quiet';
+  cancel.textContent=warn.getAttribute('data-cancel')||'';
+  act.appendChild(cancel);
+  dlg.appendChild(act);
+  var go=false;
+  btn.addEventListener('click',function(e){
+   e.preventDefault();
+   go=false;
+   box.checked=false;
+   dlg.showModal();
+  });
+  box.addEventListener('change',function(){
+   if(!box.checked)return;
+   go=true;
+   dlg.close();
+   if(f.requestSubmit)f.requestSubmit();else f.submit();
+  });
+  cancel.addEventListener('click',function(){
+   box.checked=false;
+   dlg.close();
+  });
+  dlg.addEventListener('close',function(){
+   if(!go)box.checked=false;
+  });
+ });
+})();
+document.querySelectorAll('ul.swipe-list').forEach(function(list){
+ function sync(){
+  var rows=list.querySelectorAll('li.swipe-row');
+  rows.forEach(function(r,i){
+   var u=r.querySelector('button.swipe-up'),d=r.querySelector('button.swipe-down');
+   if(u)u.disabled=i===0;
+   if(d)d.disabled=i===rows.length-1;
+  });
+ }
+ list.addEventListener('click',function(e){
+  var b=e.target&&e.target.closest&&e.target.closest('button.swipe-up,button.swipe-down');
+  if(!b||b.disabled)return;
+  var r=b.closest('li.swipe-row');if(!r)return;
+  e.preventDefault();
+  if(b.classList.contains('swipe-up')){
+   var p=r.previousElementSibling;
+   if(p)list.insertBefore(r,p);
+  }else{
+   var n=r.nextElementSibling;
+   if(n)list.insertBefore(n,r);
+  }
+  sync();
+  if(!b.disabled)b.focus();
+  else{
+   var alt=r.querySelector(b.classList.contains('swipe-up')?'button.swipe-down':'button.swipe-up');
+   if(alt&&!alt.disabled)alt.focus();
+  }
+ });
+});
 function secretOf(c){return document.getElementById(c.getAttribute('data-show'))}
 document.querySelectorAll('input[data-show]').forEach(function(c){
  var i=secretOf(c);if(!i)return;

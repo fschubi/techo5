@@ -68,10 +68,29 @@ const (
 	CancelOnMix = false
 )
 
+// fallbackDevice is the capture device used when the card's PCM could not be found by name. The 6.18
+// cronos card (id mt8163cronos) has its one capture PCM at device 0, so a mainline kernel never gets
+// the Amazon 4.9 device 22 (which does not exist there). Card is already found by id (layout.SoundCard
+// is read through alsa.CardByID, and captureDevice resolves the card by id first).
+func fallbackDevice(mainline bool) int {
+	if mainline {
+		return 0
+	}
+	return CaptureDevice
+}
+
 // boardKernel is nil: on this build athena's capture is chosen by the kernel it runs on
 // (athenaRunning). The Echo Dot 3 build sets its own (device_donut.go), and so may a board of this
 // build, whose capture then goes the same way as athena's (openDevice).
 var boardKernel *athenaKernel
+
+// boardReferenceFollows reports whether a silent reference means a silent speaker here
+// (Source.ReferenceFollowsSpeaker). Only on a paired capture reading the card's own DL1_AWB_Record
+// (pairedHardRef): athena, where that device opened. Both Show 5s and the 1st gen Show 8 take the
+// software reference (softref_cronos.go), as do the ThinkSmart and athena without the device: it carries
+// silence whenever a read cannot be placed in time (softRefCapture.Read, pairedCapture.softFill) or the
+// speaker's stamps have gone stale, playing or not, so an idle canceller there is not a silent speaker.
+func boardReferenceFollows() bool { return paired() && pairedHardRef.Load() }
 
 // onShow8 picks the Show 8's value over the Show 5's, which covers both Show 5 generations and both
 // Show 8 generations.
@@ -87,7 +106,7 @@ func onShow8[T any](show5, show8 T) T {
 // converter is another part with controls of its own (athenaControls).
 var adcs = func() []string {
 	switch {
-	case layout.Athena(), layout.Skylight(), layout.ThinkSmart():
+	case layout.Athena(), layout.Skylight(), layout.ThinkSmart(), layout.Sparrow():
 		return nil
 	case layout.Crown():
 		return []string{"A", "B"}

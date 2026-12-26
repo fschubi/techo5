@@ -25,6 +25,7 @@ var registered = []string{
 	"addon_listening_names",
 	"alarm_snooze",
 	"alarm_snooze_length",
+	"alarm_ring_length",
 	"alarm_sound",
 	"alarm_sounding",
 	"alarm_stop",
@@ -183,12 +184,14 @@ var registered = []string{
 	"reply_buffer_2",
 	"reply_delivery_1",
 	"reply_delivery_2",
+	"reply_player",
 	"replying_effect_1",
 	"replying_effect_2",
 	"restart",
 	"ring",
 	"ring_muted",
 	"ring_volume",
+	"ringing_color",
 	"room_floor",
 	"room_level",
 	"room_reaction",
@@ -219,6 +222,7 @@ var registered = []string{
 	"screen_ignores_room_lights",
 	"screen_language",
 	"screen_light_theme",
+	"screen_night_clock_digits",
 	"screen_night_clock_style",
 	"screen_night_end",
 	"screen_night_hours",
@@ -240,6 +244,7 @@ var registered = []string{
 	"screen_turn_style",
 	"screen_weather_animation",
 	"screen_web_access",
+	"security_check",
 	"segment_1",
 	"segment_10",
 	"segment_11",
@@ -258,10 +263,17 @@ var registered = []string{
 	"settings_lock",
 	"settings_sharing",
 	"setup_asking",
+	"setup_https",
+	"setup_https_state",
 	"setup_let_in",
 	"setup_page",
 	"sleep_timer",
+	"slideshow_exclude",
 	"slideshow_folder",
+	"slideshow_memories",
+	"slideshow_scan",
+	"slideshow_source",
+	"slideshow_sources",
 	"slideshow_interval",
 	"slideshow_mode",
 	"slideshow_screensaver_idle",
@@ -272,7 +284,7 @@ var registered = []string{
 	"slideshow_screensaver_weather",
 	"slideshow_shuffle",
 	"slideshow_subfolders",
-	"slideshow_weather_art",
+	"slideshow_weather_art_mode",
 	"slideshow_whole_photo",
 	"slideshow_caption",
 	"cast",
@@ -297,6 +309,7 @@ var registered = []string{
 	"test_playback",
 	"thinking_effect_1",
 	"thinking_effect_2",
+	"timer_countdown_color",
 	"timer_sounding",
 	"timers",
 	"treble",
@@ -333,8 +346,10 @@ var registered = []string{
 	"wake_tone_2",
 	"wake_word_on_home_assistant",
 	"wall_clock",
+	"wall_clock_last_sync",
 	"wall_clock_pair",
 	"wall_clock_status",
+	"wall_clock_sync",
 	"weather_alerts",
 	"weather_source",
 	"wifi_prefer_5ghz",
@@ -374,10 +389,12 @@ func TestEveryComponentStillRegisters(t *testing.T) {
 	for _, e := range component.Default().Entities() {
 		got = append(got, objectID(e))
 	}
+	got = slices.DeleteFunc(got, func(id string) bool { return slices.Contains(ifTabletReads, id) })
 	slices.Sort(got)
 
 	want := slices.DeleteFunc(slices.Clone(registered), func(id string) bool { return slices.Contains(notOnThisDevice, id) })
 	want = append(want, deviceSpecific...)
+	want = slices.DeleteFunc(want, func(id string) bool { return slices.Contains(ifTabletReads, id) })
 	slices.Sort(want)
 	if !slices.Equal(got, want) {
 		t.Errorf("registered entities changed\n got: %s\nwant: %s",

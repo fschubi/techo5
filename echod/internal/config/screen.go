@@ -1,6 +1,9 @@
 package config
 
-import "slices"
+import (
+	"fmt"
+	"slices"
+)
 
 // Screen is the panel: whether it is lit, how brightly in percent, and whether the room's light
 // is allowed to dim it below that. Only the Echo Show has one; on the Dot nothing reads this.
@@ -41,7 +44,8 @@ type Screen struct {
 	NightInfo bool `json:"night_info,omitempty"`
 
 	// NoNightAlarm leaves the next alarm off an Echo Show 5's or Show 8's night clock, which otherwise shows it under
-	// the time in the night's own dim red (on unless this is set; display/night_alarm.go, #619).
+	// the time in the night's own dim red (on unless this is set; display/night_alarm.go, #619), and off an
+	// Echo Spot's clock, by day and by night (display/night_alarm_spot.go).
 	NoNightAlarm bool `json:"no_night_alarm,omitempty"`
 
 	// IgnoreRoomLights has the screen's light in Home Assistant described as a configuration entity, so
@@ -55,6 +59,10 @@ type Screen struct {
 	// NightClockStyle is how the red clock looks: empty for the ordinary clock face, "led" for an LED
 	// clock's seven segments, "flip" for a flip clock's cards.
 	NightClockStyle string `json:"night_clock_style,omitempty"`
+
+	// NightClockBrightness is how brightly the night clock draws its own pixels, 1 to 5 (3 is the
+	// default; missing or out-of-range values read as 3). It does not change the screen's backlight.
+	NightClockBrightness int `json:"night_clock_digits,omitempty"`
 
 	// NightWarm turns the screen's white to a lamp's through the night (screen.Tint).
 	NightWarm bool `json:"night_warm,omitempty"`
@@ -143,6 +151,12 @@ type Screen struct {
 	// "stack" or "overlap" (display/clock_style.go). The night clock keeps its own look.
 	ClockStyle string `json:"clock_style,omitempty"`
 
+	// WeatherPage is the page put up for the weather (after a weather question, when the assistant
+	// asks for the weather or radar page, and on a tap of the clock's weather): empty for the device's
+	// own forecast page, or "addon:<id>" for an installed add-on that stands in for it (screen.standin,
+	// standin1, display/addon_standin.go). It is reset to empty when that add-on is removed.
+	WeatherPage string `json:"weather_page,omitempty"`
+
 	// IdleScreen is the custom screen that stands in for the clock while nothing else is on the
 	// screen: empty for the clock itself, or a custom screen's name (display/custom_screens.go). A name
 	// this device does not have is the clock.
@@ -210,7 +224,8 @@ type Screen struct {
 	NoIdleRing           bool `json:"no_idle_ring,omitempty"`
 
 	// MusicStrip is how many seconds music plays on the full now-playing page before the Show goes
-	// back to its clock with the music in a strip at the foot; none keeps the full page.
+	// back to its clock with the music in a strip at the foot: 0 keeps the full page, and 1 goes
+	// straight to the strip without showing the full page first.
 	MusicStrip       int  `json:"music_strip,omitempty"`
 	ModernNowPlaying bool `json:"modern_now_playing,omitempty"`
 
@@ -234,6 +249,31 @@ type Screen struct {
 	// this is set; display/style_swipe.go).
 	NoStyleSwipe bool `json:"no_style_swipe,omitempty"`
 
+	// SwipeOrder is the owner's order for home faces in the clock-style swipe: built-in style
+	// values (with ClassicSwipeKey for Classic) and installed add-on home faces as "addon:<id>".
+	// Empty leaves the default order (display/style_cycle.go).
+	SwipeOrder []string `json:"swipe_order,omitempty"`
+
+	// SwipeExclude is the home faces the owner unchecked from the clock-style swipe, in the same
+	// key form as SwipeOrder. Empty includes every face; a face installed later is absent from
+	// both lists and is appended automatically.
+	SwipeExclude []string `json:"swipe_exclude,omitempty"`
+
+	// StyleCycleOn turns auto-cycle through the swipe faces on and off; the dwell each face stays
+	// up lives in StyleCycleSeconds and survives switching this off, so turning auto-cycle back on
+	// resumes at the owner's own pace (#1156).
+	StyleCycleOn bool `json:"style_cycle_on,omitempty"`
+
+	// StyleCycleSeconds is how many seconds auto-cycle keeps each face up while StyleCycleOn: at
+	// least MinStyleCycleSeconds, and 0 (never set) means use DefaultStyleCycleSeconds when
+	// auto-cycle is turned on.
+	StyleCycleSeconds int `json:"style_cycle_seconds,omitempty"`
+
+	// StyleCycleMinutes is the old auto-cycle interval, in fixed steps of 1, 2, 5, 10 or 30 minutes.
+	// migrateStyleCycle converts it to StyleCycleSeconds and clears it; it is only read from files
+	// saved before the dwell became free-form seconds (#1156).
+	StyleCycleMinutes int `json:"style_cycle_minutes,omitempty"`
+
 	// NoVolumeSwipe stops a swipe up or down on the clock from changing the volume (on unless this is
 	// set; display/volume_swipe.go, #243).
 	NoVolumeSwipe bool `json:"no_volume_swipe,omitempty"`
@@ -245,6 +285,49 @@ type Screen struct {
 	// TextSize is how large the screen's words are drawn, in percent of the size the layout gives them;
 	// 0 for the device's own (display.textSize). The boxes they sit in keep their size.
 	TextSize int `json:"text_size,omitempty"`
+}
+
+// ClassicSwipeKey stands for the classic clock face ("") in SwipeOrder and SwipeExclude so every
+// entry in JSON and on the setup page is non-empty.
+const ClassicSwipeKey = "classic"
+
+// DefaultStyleCycleSeconds is the suggested auto-cycle dwell when turned on without one: long enough
+// to read a calendar day or a list at a glance, short enough to keep cycling (#1156).
+const DefaultStyleCycleSeconds = 30
+
+// The dwell Auto-cycle accepts when it is on: at least MinStyleCycleSeconds, so a face is never
+// gone before it can be read, and at most MaxStyleCycleSeconds, a day, so a mistyped number cannot
+// silently stop the rotation.
+const (
+	MinStyleCycleSeconds = 10
+	MaxStyleCycleSeconds = 86400
+)
+
+// ValidStyleCycleSeconds reports whether seconds is unset (0) or a dwell between
+// MinStyleCycleSeconds and MaxStyleCycleSeconds.
+func ValidStyleCycleSeconds(seconds int) bool {
+	return seconds == 0 || (seconds >= MinStyleCycleSeconds && seconds <= MaxStyleCycleSeconds)
+}
+
+// StyleCycleActive reports whether auto-cycle is stepping through faces: on, with a dwell it accepts.
+func (s Screen) StyleCycleActive() bool {
+	return s.StyleCycleOn && s.StyleCycleSeconds != 0 && ValidStyleCycleSeconds(s.StyleCycleSeconds)
+}
+
+// migrateStyleCycle turns an auto-cycle interval saved in minutes into the same dwell in seconds,
+// so a device that was cycling keeps cycling at the same pace now that the setup page takes free
+// seconds (#1156). A dwell already stored in seconds wins; the minutes field is cleared either way, and
+// minutes that were never on offer, which did not cycle before, do not now.
+func (c *Config) migrateStyleCycle() {
+	minutes := c.Screen.StyleCycleMinutes
+	c.Screen.StyleCycleMinutes = 0
+	if !slices.Contains([]int{1, 2, 5, 10, 30}, minutes) {
+		return
+	}
+	if c.Screen.StyleCycleSeconds == 0 {
+		c.Screen.StyleCycleSeconds = minutes * 60
+	}
+	c.Screen.StyleCycleOn = true
 }
 
 // The text sizes TextSize may be other than 0: a size from a newer build or a hand-edited file is held
@@ -399,6 +482,10 @@ func (w ScreenWriter) NightClockStyle(v string) error {
 	return w.st.Update(func(c *Config) { c.Screen.NightClockStyle = v })
 }
 
+func (w ScreenWriter) NightClockBrightness(v int) error {
+	return w.st.Update(func(c *Config) { c.Screen.NightClockBrightness = v })
+}
+
 func (w ScreenWriter) NightWarm(v bool) error {
 	return w.st.Update(func(c *Config) { c.Screen.NightWarm = v })
 }
@@ -490,6 +577,10 @@ func (w ScreenWriter) ClockStyle(v string) error {
 	return w.st.Update(func(c *Config) { c.Screen.ClockStyle = v })
 }
 
+func (w ScreenWriter) WeatherPage(v string) error {
+	return w.st.Update(func(c *Config) { c.Screen.WeatherPage = v })
+}
+
 func (w ScreenWriter) IdleScreen(v string) error {
 	return w.st.Update(func(c *Config) { c.Screen.IdleScreen = v })
 }
@@ -557,6 +648,36 @@ func (w ScreenWriter) NoIdleRing(v bool) error {
 
 func (w ScreenWriter) NoStyleSwipe(v bool) error {
 	return w.st.Update(func(c *Config) { c.Screen.NoStyleSwipe = v })
+}
+
+// SwipeFaces saves the owner's swipe face order and excluded faces; empty slices are stored as nil
+// so omitempty leaves default configs unchanged.
+func (w ScreenWriter) SwipeFaces(order, exclude []string) error {
+	var o, x []string
+	if len(order) > 0 {
+		o = slices.Clone(order)
+	}
+	if len(exclude) > 0 {
+		x = slices.Clone(exclude)
+	}
+	return w.st.Update(func(c *Config) {
+		c.Screen.SwipeOrder, c.Screen.SwipeExclude = o, x
+	})
+}
+
+// StyleCycle turns auto-cycle on and off and saves its dwell with it, in one write. Seconds of 0 keep the
+// dwell there is, so turning it back on resumes at the owner's pace (#1156); a dwell outside
+// MinStyleCycleSeconds to MaxStyleCycleSeconds is refused, leaving both alone.
+func (w ScreenWriter) StyleCycle(on bool, seconds int) error {
+	if !ValidStyleCycleSeconds(seconds) {
+		return fmt.Errorf("style cycle: dwell %d outside %d..%d seconds", seconds, MinStyleCycleSeconds, MaxStyleCycleSeconds)
+	}
+	return w.st.Update(func(c *Config) {
+		c.Screen.StyleCycleOn = on
+		if seconds != 0 {
+			c.Screen.StyleCycleSeconds = seconds
+		}
+	})
 }
 
 func (w ScreenWriter) NoVolumeSwipe(v bool) error {

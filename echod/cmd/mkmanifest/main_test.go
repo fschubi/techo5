@@ -209,6 +209,178 @@ func TestTheDot3IsKeyedApartFromTheDot2(t *testing.T) {
 	}
 }
 
+// The Echo Dot 4th gen (brownie) sits beside the Dot 2, Dot 3 and Dot 5 on the same Dot channel, each
+// under its own binary and rootfs key so no Dot is ever offered another generation's image.
+func TestTheDot4IsKeyedApartFromTheOtherDots(t *testing.T) {
+	dir := t.TempDir()
+	files := map[string]string{
+		"echod-arm-dot":                            "dot2-bin",
+		"echod-arm-donut":                          "dot3-bin",
+		"echod-arm-cannoli":                        "dot5-bin",
+		"echod-arm-brownie":                        "dot4-bin-49",
+		"echod-arm64-brownie":                      "dot4-bin-618",
+		"techo5-dot-rootfs-1.0.104.tar.gz":         "dot2-rootfs",
+		"techo5-donut-rootfs-1.0.104.tar.gz":       "dot3-rootfs",
+		"techo5-cannoli-rootfs-1.0.104.tar.gz":     "dot5-rootfs",
+		"techo5-brownie-rootfs-1.0.104.tar.gz":     "dot4-rootfs-49",
+		"techo5-brownie-618-rootfs-1.0.104.tar.gz": "dot4-rootfs-618",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(dir, "manifest.json")
+	from := "https://example/download/dot-v1.0.104"
+	err := run(update.Manifest{Version: "1.0.104"}, from,
+		map[string]string{
+			"arm-dot":       filepath.Join(dir, "echod-arm-dot"),
+			"arm-donut":     filepath.Join(dir, "echod-arm-donut"),
+			"arm-cannoli":   filepath.Join(dir, "echod-arm-cannoli"),
+			"arm-brownie":   filepath.Join(dir, "echod-arm-brownie"),
+			"arm64-brownie": filepath.Join(dir, "echod-arm64-brownie"),
+		},
+		map[string]string{
+			"arm-dot":       filepath.Join(dir, "techo5-dot-rootfs-1.0.104.tar.gz"),
+			"arm-donut":     filepath.Join(dir, "techo5-donut-rootfs-1.0.104.tar.gz"),
+			"arm-cannoli":   filepath.Join(dir, "techo5-cannoli-rootfs-1.0.104.tar.gz"),
+			"arm-brownie":   filepath.Join(dir, "techo5-brownie-rootfs-1.0.104.tar.gz"),
+			"arm64-brownie": filepath.Join(dir, "techo5-brownie-618-rootfs-1.0.104.tar.gz"),
+		}, nil, out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m update.Manifest
+	if err := json.Unmarshal(encoded, &m); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Binaries["arm-brownie"].URL; got != from+"/echod-arm-brownie" {
+		t.Errorf("brownie binary at %q, want %q", got, from+"/echod-arm-brownie")
+	}
+	if got := m.Rootfs["arm-brownie"].URL; got != from+"/techo5-brownie-rootfs-1.0.104.tar.gz" {
+		t.Errorf("brownie rootfs at %q, want %q", got, from+"/techo5-brownie-rootfs-1.0.104.tar.gz")
+	}
+	if got := m.Binaries["arm64-brownie"].URL; got != from+"/echod-arm64-brownie" {
+		t.Errorf("arm64-brownie binary at %q, want %q", got, from+"/echod-arm64-brownie")
+	}
+	if got := m.Rootfs["arm64-brownie"].URL; got != from+"/techo5-brownie-618-rootfs-1.0.104.tar.gz" {
+		t.Errorf("arm64-brownie rootfs at %q, want %q", got, from+"/techo5-brownie-618-rootfs-1.0.104.tar.gz")
+	}
+	if m.Binaries["arm-brownie"].SHA256 == m.Binaries["arm64-brownie"].SHA256 {
+		t.Error("arm-brownie and arm64-brownie binaries carry the same hash")
+	}
+	if m.Rootfs["arm-brownie"].SHA256 == m.Rootfs["arm64-brownie"].SHA256 {
+		t.Error("arm-brownie and arm64-brownie rootfs entries carry the same hash")
+	}
+	if got := m.Binaries["arm-cannoli"].URL; got != from+"/echod-arm-cannoli" {
+		t.Errorf("cannoli binary at %q, want %q", got, from+"/echod-arm-cannoli")
+	}
+	if got := m.Rootfs["arm-cannoli"].URL; got != from+"/techo5-cannoli-rootfs-1.0.104.tar.gz" {
+		t.Errorf("cannoli rootfs at %q, want %q", got, from+"/techo5-cannoli-rootfs-1.0.104.tar.gz")
+	}
+	if m.Binaries["arm-brownie"].SHA256 == m.Binaries["arm-cannoli"].SHA256 {
+		t.Error("brownie and cannoli binaries carry the same hash")
+	}
+	if m.Rootfs["arm-brownie"].SHA256 == m.Rootfs["arm-cannoli"].SHA256 {
+		t.Error("brownie and cannoli rootfs entries carry the same hash")
+	}
+	if m.URL != "" || m.SHA256 != "" || m.Size != 0 {
+		t.Errorf("flat fields were populated on a Dot-only release: url=%q sha256=%q size=%d", m.URL, m.SHA256, m.Size)
+	}
+	b, err := m.For("arm-brownie")
+	if err != nil {
+		t.Fatalf("For(arm-brownie): %v", err)
+	}
+	if b.URL != from+"/echod-arm-brownie" {
+		t.Errorf("For(arm-brownie) returned %q", b.URL)
+	}
+	b64, err := m.For("arm64-brownie")
+	if err != nil {
+		t.Fatalf("For(arm64-brownie): %v", err)
+	}
+	if b64.URL != from+"/echod-arm64-brownie" {
+		t.Errorf("For(arm64-brownie) returned %q", b64.URL)
+	}
+
+	// A release carrying only arm-brownie or only arm64-brownie is accepted on its own too.
+	onlyOut := filepath.Join(dir, "brownie-only.json")
+	if err := run(update.Manifest{Version: "1.0.104"}, from,
+		map[string]string{"arm-brownie": filepath.Join(dir, "echod-arm-brownie")},
+		map[string]string{"arm-brownie": filepath.Join(dir, "techo5-brownie-rootfs-1.0.104.tar.gz")},
+		nil, onlyOut); err != nil {
+		t.Fatalf("brownie-only run failed: %v", err)
+	}
+
+	// The Echo 4th gen (laser) is the Dot 4's platform on another board: keyed arm-laser, never arm-brownie,
+	// and accepted on its own.
+	for name, body := range map[string]string{"echod-arm-laser": "echo4-bin", "techo5-laser-rootfs-1.0.104.tar.gz": "echo4-rootfs"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	laserOut := filepath.Join(dir, "laser.json")
+	if err := run(update.Manifest{Version: "1.0.104"}, from,
+		map[string]string{
+			"arm-brownie": filepath.Join(dir, "echod-arm-brownie"),
+			"arm-laser":   filepath.Join(dir, "echod-arm-laser"),
+		},
+		map[string]string{
+			"arm-brownie": filepath.Join(dir, "techo5-brownie-rootfs-1.0.104.tar.gz"),
+			"arm-laser":   filepath.Join(dir, "techo5-laser-rootfs-1.0.104.tar.gz"),
+		},
+		nil, laserOut); err != nil {
+		t.Fatalf("laser run failed: %v", err)
+	}
+	encoded, err = os.ReadFile(laserOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lm update.Manifest
+	if err := json.Unmarshal(encoded, &lm); err != nil {
+		t.Fatal(err)
+	}
+	if got := lm.Binaries["arm-laser"].URL; got != from+"/echod-arm-laser" {
+		t.Errorf("laser binary at %q, want %q", got, from+"/echod-arm-laser")
+	}
+	if got := lm.Rootfs["arm-laser"].URL; got != from+"/techo5-laser-rootfs-1.0.104.tar.gz" {
+		t.Errorf("laser rootfs at %q, want %q", got, from+"/techo5-laser-rootfs-1.0.104.tar.gz")
+	}
+	if lm.Binaries["arm-laser"].SHA256 == lm.Binaries["arm-brownie"].SHA256 ||
+		lm.Rootfs["arm-laser"].SHA256 == lm.Rootfs["arm-brownie"].SHA256 {
+		t.Error("laser and brownie entries carry the same hash")
+	}
+
+	// The Echo Pop's builds are keyed arm64-churro and are accepted on their own.
+	for name, body := range map[string]string{"echod-arm64-churro": "pop-bin", "techo5-churro-rootfs-1.0.104.tar.gz": "pop-rootfs"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	popOut := filepath.Join(dir, "churro-only.json")
+	if err := run(update.Manifest{Version: "1.0.104"}, from,
+		map[string]string{"arm64-churro": filepath.Join(dir, "echod-arm64-churro")},
+		map[string]string{"arm64-churro": filepath.Join(dir, "techo5-churro-rootfs-1.0.104.tar.gz")},
+		nil, popOut); err != nil {
+		t.Fatalf("churro-only run failed: %v", err)
+	}
+	pop, err := os.ReadFile(popOut)
+	if err != nil || !strings.Contains(string(pop), from+"/echod-arm64-churro") {
+		t.Errorf("churro manifest %q, %v", pop, err)
+	}
+
+	only64Out := filepath.Join(dir, "arm64-brownie-only.json")
+	if err := run(update.Manifest{Version: "1.0.104"}, from,
+		map[string]string{"arm64-brownie": filepath.Join(dir, "echod-arm64-brownie")},
+		map[string]string{"arm64-brownie": filepath.Join(dir, "techo5-brownie-618-rootfs-1.0.104.tar.gz")},
+		nil, only64Out); err != nil {
+		t.Fatalf("arm64-brownie-only run failed: %v", err)
+	}
+}
+
 // The 2nd gen Show 8's rootfs is keyed apart from the other Shows' even though the two share the arm
 // binary: each would fail to boot on the other.
 func TestTheAthenaRootfsIsKeyedApart(t *testing.T) {
@@ -241,6 +413,52 @@ func TestTheAthenaRootfsIsKeyedApart(t *testing.T) {
 	}
 	if m.Rootfs["arm"].SHA256 == m.Rootfs["arm-athena"].SHA256 {
 		t.Error("the two rootfs entries carry the same hash")
+	}
+}
+
+// The Show 5 2nd gen on 6.18 has a rootfs of its own too ("arm-cronos618"): the 4.9 Shows' rootfs carries
+// 4.9 modules and would not come up on it. Without the flag a release publishes no such key.
+func TestTheCronos618RootfsIsKeyedApart(t *testing.T) {
+	dir := t.TempDir()
+	for name, body := range map[string]string{"echod-arm": "show", "techo5-rootfs-0.0.8.tar.gz": "s", "techo5-rootfs-cronos618-0.0.8.tar.gz": "c"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(rootfs map[string]string) update.Manifest {
+		out := filepath.Join(dir, "manifest.json")
+		if err := run(update.Manifest{Version: "0.0.8"}, "https://example/download/0.0.8",
+			map[string]string{"arm": filepath.Join(dir, "echod-arm")}, rootfs, nil, out); err != nil {
+			t.Fatal(err)
+		}
+		encoded, err := os.ReadFile(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var m update.Manifest
+		if err := json.Unmarshal(encoded, &m); err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	m := read(map[string]string{"arm": filepath.Join(dir, "techo5-rootfs-0.0.8.tar.gz"), "arm-cronos618": filepath.Join(dir, "techo5-rootfs-cronos618-0.0.8.tar.gz")})
+	if got := m.Rootfs["arm-cronos618"].URL; got != "https://example/download/0.0.8/techo5-rootfs-cronos618-0.0.8.tar.gz" {
+		t.Errorf("cronos618 rootfs at %q", got)
+	}
+	if m.Rootfs["arm-cronos618"].SHA256 == "" || m.Rootfs["arm"].SHA256 == m.Rootfs["arm-cronos618"].SHA256 {
+		t.Error("the cronos618 entry is not its own file's hash")
+	}
+	// The flag given by its own name and by -rootfs is refused, and an empty one publishes nothing.
+	extra := rootfsFiles{}
+	if err := extra.Set("arm-cronos618=" + filepath.Join(dir, "techo5-rootfs-cronos618-0.0.8.tar.gz")); err != nil {
+		t.Fatal(err)
+	}
+	if err := withRootfs(map[string]string{"arm-cronos618": "named.tar.gz"}, extra); err == nil {
+		t.Error("arm-cronos618 given by its own flag and by -rootfs was taken")
+	}
+	m = read(map[string]string{"arm": filepath.Join(dir, "techo5-rootfs-0.0.8.tar.gz"), "arm-cronos618": ""})
+	if _, ok := m.Rootfs["arm-cronos618"]; ok {
+		t.Error("a release without a cronos618 rootfs published the key")
 	}
 }
 
@@ -384,5 +602,83 @@ func TestARootfsUnderAKeyOfItsOwn(t *testing.T) {
 	}
 	if _, ok := m.Rootfs["arm-athena"]; ok {
 		t.Error("an empty rootfs flag was published")
+	}
+}
+
+// The Dot 4's 6.18 SquashFS image is published under arm64-brownie618 with its kernel ABI floor, and a manifest
+// that names the image without one is refused where it is written.
+func TestTheDot4ImageCarriesItsKernelABI(t *testing.T) {
+	dir := t.TempDir()
+	img := filepath.Join(dir, "techo5-brownie-618.img")
+	bin := filepath.Join(dir, "echod-arm64-brownie")
+	for f, body := range map[string]string{img: "squashfs", bin: "bin"} {
+		if err := os.WriteFile(f, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() { rootfsExtras = nil }()
+	out := filepath.Join(dir, "manifest.json")
+	from := "https://example/download/dot-v1.0.104"
+	builds := map[string]string{"arm64-brownie": bin}
+	rootfses := map[string]string{"arm64-brownie618": img}
+
+	rootfsExtras = map[string]rootfsExtra{"arm64-brownie618": {}}
+	if err := run(update.Manifest{Version: "1.0.104"}, from, builds, rootfses, nil, out); err == nil {
+		t.Fatal("an image with no kernel ABI was published")
+	}
+	rootfsExtras = map[string]rootfsExtra{"arm64-brownie618": {minKernelABI: 2, treeFlashBytes: 123456}}
+	if err := run(update.Manifest{Version: "1.0.104"}, from, builds, rootfses, nil, out); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(out)
+	var m update.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	got := m.Rootfs["arm64-brownie618"]
+	if got.URL != from+"/techo5-brownie-618.img" || got.MinKernelABI != 2 || got.TreeFlashBytes != 123456 || got.Size != 8 {
+		t.Errorf("image entry %+v", got)
+	}
+	if _, ok := m.Rootfs["arm64-brownie"]; ok {
+		t.Error("the image was also published under the tree key")
+	}
+}
+
+// The 4.9 tree's flash use is published on its own entry: a unit's first 6.18 update is refused without it.
+func TestBrownie49TreeFlashBytes(t *testing.T) {
+	dir := t.TempDir()
+	tar, bin := filepath.Join(dir, "techo5-brownie-rootfs.tar.gz"), filepath.Join(dir, "echod-arm-brownie")
+	for _, f := range []string{tar, bin} {
+		if err := os.WriteFile(f, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func() { rootfsExtras = nil }()
+	both := map[string]string{"arm-brownie": tar, "arm64-brownie618": tar}
+	if _, err := brownieExtras(both, 1, 0, 0); err == nil {
+		t.Error("a 6.18 image was accepted with no flash size for the 4.9 tree")
+	}
+	if _, err := brownieExtras(map[string]string{"arm64-brownie618": tar}, 1, 0, 70000000); err == nil {
+		t.Error("a 6.18 image was accepted with no 4.9 rootfs beside it")
+	}
+	if _, err := brownieExtras(map[string]string{"arm-brownie": tar}, 0, 0, 0); err != nil {
+		t.Errorf("a release with no 6.18 image: %v", err)
+	}
+	var err error
+	if rootfsExtras, err = brownieExtras(both, 1, 0, 70000000); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "manifest.json")
+	if err := run(update.Manifest{Version: "1.0.113"}, "https://example/x", map[string]string{"arm-brownie": bin},
+		map[string]string{"arm-brownie": tar}, nil, out); err != nil {
+		t.Fatal(err)
+	}
+	raw, _ := os.ReadFile(out)
+	var m update.Manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.Rootfs["arm-brownie"].TreeFlashBytes; got != 70000000 {
+		t.Errorf("tree_flash_bytes %d", got)
 	}
 }

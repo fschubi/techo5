@@ -81,6 +81,7 @@ func alarmsCard(sv sheetView) cardView {
 	v.rows = append(v.rows, rows...)
 	return v.withRows(
 		settingRow{id: "snooze", label: tr("ui_snooze_length"), kind: ctlStepper, value: fmt.Sprintf(tr("ui_d_min"), sv.snooze)},
+		settingRow{id: "ringlen", label: tr("ui_alarm_rings_for"), sub: tr("ui_then_it_stops_by_itself"), kind: ctlStepper, value: fmt.Sprintf(tr("ui_d_min"), int(config.Get().Alarms.RingFor()/time.Minute))},
 		ringVolumeRow(),
 		settingRow{id: "alarmsound", label: tr("alarm_sound"), sub: tr("ui_plays_once_when_you_choose_it"), kind: ctlChoice, value: alarm.Get().Sound()},
 		settingRow{id: "alarmwords", label: tr("said_as_it_rings"), sub: tr("ui_spoken_by_home_assistant"), kind: ctlChoice, value: alarm.Get().Say().Label()},
@@ -380,8 +381,9 @@ func (d *Display) alarmRowTap(id string, p part, opt int) bool {
 				d.mu.Unlock()
 				return true
 			}
-			a.On = !a.On
-			if err := alarm.Get().Put(a); err != nil {
+			// Decided at the tap, not flipped inside Update: a one-off may ring while Update waits for its turn.
+			on := !a.On
+			if err := alarm.Get().Update(key, func(al *config.Alarm) { al.On = on }); err != nil {
 				slog.Warn("saving an alarm failed", "err", err)
 			}
 		}
@@ -397,6 +399,14 @@ func (d *Display) alarmRowTap(id string, p part, opt int) bool {
 			alarm.Get().SetSnooze(n - 1)
 		case partPlus:
 			alarm.Get().SetSnooze(n + 1)
+		}
+	case "ringlen":
+		n := int(config.Get().Alarms.RingFor() / time.Minute)
+		switch p {
+		case partMinus:
+			alarm.Get().SetRingMinutes(n - 1)
+		case partPlus:
+			alarm.Get().SetRingMinutes(n + 1)
 		}
 	case "ringvol":
 		n := ring.Level()

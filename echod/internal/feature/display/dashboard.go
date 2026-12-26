@@ -36,6 +36,7 @@ const (
 	edgeLeft
 	edgeTop
 	edgeRight
+	edgeTimers // not an edge: the running timers' chip over the page (dash_timers.go), which is not the page's
 )
 
 // dashForgotten is whether a dashboard opened by hand and last touched at touched has been left long
@@ -109,7 +110,8 @@ func (d *Display) leaveDashboard() {
 		f.ClearOverride()
 		d.mu.Lock()
 		d.dash, d.dashHeld, d.dashTouched, d.dashEdge = true, false, time.Now(), edgeNone
-		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary = nil, nil, nil, nil, nil
+		d.dashAlarm.clear()
+		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary, d.dashAlarm, d.dashVacuum = nil, nil, nil, nil, nil, nil, nil
 		d.mu.Unlock()
 		d.wake()
 		return
@@ -123,7 +125,8 @@ func (d *Display) closeDashboard() {
 	dashboard.Get().ClearOverride()
 	d.mu.Lock()
 	d.dash, d.dashEdge, d.dashNight = false, edgeNone, false
-	d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary = nil, nil, nil, nil, nil
+	d.dashAlarm.clear()
+	d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary, d.dashAlarm, d.dashVacuum = nil, nil, nil, nil, nil, nil, nil
 	if dashboard.Get().Idle() {
 		d.dashAwayUntil = time.Now().Add(dashAway)
 	}
@@ -144,8 +147,16 @@ func (d *Display) dashboardAsked(up bool) {
 		night := secondary && d.dash && d.dashNight
 		d.dash, d.dashHeld, d.dashTouched, d.dashAwayUntil, d.dashNight = true, !secondary, time.Now(), time.Time{}, night
 		d.deckUp = false
-		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary = nil, nil, nil, nil, nil
+		// A dashboard asked for now wins over the forecast page a weather answer arms or shows, which
+		// would otherwise come first in dashScene for up to weatherShow (#903).
+		d.weatherArmed, d.weatherUntil = false, time.Time{}
+		// So does it over an add-on's page standing in for the forecast (addon_standin.go), asked for
+		// or up.
+		st, closed := d.standinDropLocked()
+		d.dashAlarm.clear()
+		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary, d.dashAlarm, d.dashVacuum = nil, nil, nil, nil, nil, nil, nil
 		d.mu.Unlock()
+		d.standinDropped(st, closed)
 		d.wake()
 		return
 	}
@@ -169,7 +180,8 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 	timedOut := d.dash && !d.dashHeld && dashForgotten(d.dashTouched)
 	if timedOut {
 		d.dash = false
-		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary = nil, nil, nil, nil, nil
+		d.dashAlarm.clear()
+		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary, d.dashAlarm, d.dashVacuum = nil, nil, nil, nil, nil, nil, nil
 	}
 	if !d.dash {
 		d.dashNight = false
@@ -190,12 +202,23 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 		!s.showCamera && !s.showWeather && !s.showRadar && !s.showCalendar && !s.showDeck && s.custom.name == "" && !s.showWifi && !s.bt.Pairing &&
 		s.addonPage == nil && !holding &&
 		(asked || (f.Idle() && !away && !s.nowPlaying))
+	// PANEL PORTRAIT SEAM: a tall dashboard (streamed or Tessera) on a Panel stood on end is put by
+	// while something not checked on its tall page is over it. Never elsewhere.
+	want = want && !d.dashPutBy(s, mode == config.DashboardStreamed || mode == config.DashboardTessera)
+	if !want && mode == config.DashboardTessera && s.phase == "idle" && !holding && s.addonPage == nil && d.alarmUrgent() {
+		// An alarm going off comes before whatever else was up, including portrait overlays that
+		// would otherwise put Tessera by: its keypad is the page.
+		want = true
+		s.showCamera, s.showWeather, s.showRadar, s.showCalendar, s.showDeck, s.showWifi = false, false, false, false, false, false
+		s.custom.name, s.bt.Pairing = "", false
+	}
 	s.showDash, s.dashMode, s.dashAsked = want, mode, want && overNight
 	s.dashHide = config.Get().Dashboard.HideHandle
 
 	streamed := want && mode == config.DashboardStreamed
 	if streamed && d.r != nil {
-		s.dash = f.Stream(d.r.w, d.r.h)
+		// PANEL PORTRAIT SEAM: the whole canvas of a Panel stood on end; the renderer's size elsewhere.
+		s.dash = f.Stream(d.streamSize())
 	}
 	d.dashKeyboardScene(s, streamed && d.r != nil)
 	if want && mode == config.DashboardTessera {
@@ -204,6 +227,7 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 	}
 	if want && mode == config.DashboardDrawn {
 		s.drawn = f.Drawn(d.r.w)
+		s.picFx = pageFx(s.drawn, s.weather, s.now)
 		s.dashTiles = config.Get().Dashboard.Tiles
 		s.dashLayout = config.Get().Dashboard.Layout
 		d.mu.Lock()
@@ -220,10 +244,17 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 		s.dashMedia = d.mediaViewNow()
 		s.dashClimate = d.climateViewNow()
 		s.dashFan = d.fanViewNow()
+		s.dashAlarm = d.alarmViewNow()
 		s.dashLibrary = d.libraryViewNow()
 	}
 
 	over := d.overDashboard(s)
+	// A sheet that came up by itself for an alarm still going stays while a voice turn, an add-on's page
+	// or anything else is over the page: its episode is already marked, so it would not come back.
+	d.mu.Lock()
+	looked := d.dashAlarm
+	d.mu.Unlock()
+	keepAlarm := alarmSheetUrgent(looked)
 	d.mu.Lock()
 	d.dashShowing = want
 	// Either way the page wants every finger as it moves: streamed, to scroll the page under it;
@@ -243,7 +274,18 @@ func (d *Display) dashScene(s *scene, sheetOrDrawer bool) {
 	holdsChanged := holds != d.dashHolds
 	d.dashHolds = holds
 	if !sheeted {
-		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary = nil, nil, nil, nil, nil
+		d.dashColor, d.dashMedia, d.dashClimate, d.dashFan, d.dashLibrary, d.dashVacuum = nil, nil, nil, nil, nil, nil
+		// Only the sheet looked at: one opened since (an alarm going off this moment) is the next
+		// frame's to judge.
+		if !keepAlarm && d.dashAlarm == looked {
+			d.dashAlarm.clear()
+			d.dashAlarm = nil
+		} else if keepAlarm && d.dashAlarm == looked {
+			// Kept while covered, but not what was typed on it, as when the screen sleeps.
+			looked.mu.Lock()
+			looked.code, looked.action = "", ""
+			looked.mu.Unlock()
+		}
 	}
 	d.mu.Unlock()
 	if changed {
@@ -289,7 +331,7 @@ func (d *Display) applyHolds() {
 // long press there lifted as a tap, which sent what was meant to be thrown away.
 // Called with mu held.
 func (d *Display) holdsWanted() bool {
-	return d.nightGlow || ((d.dashHolds || d.clockHolds || d.recordHolds) && d.on)
+	return d.nightGlow || ((d.dashHolds || d.clockHolds || d.recordHolds || d.photoHolds) && d.on)
 }
 
 // dashGesture is a finger on the dashboard. It goes to the page as it moves, except a finger that
@@ -318,6 +360,8 @@ func (d *Display) dashGesture(g touch.Gesture) {
 		switch {
 		case keys:
 			d.dashKey(d.r.keyAt(g.X, g.Y, d.dashKeyboardSymbols()))
+		case d.r.timersTapped(image.Pt(g.X, g.Y)):
+			d.openDashTimers()
 		case d.handleTapped(g.X, g.Y, streamed) && !d.colorOpen() && !d.libraryUp():
 			d.leaveDashboard()
 		case streamed:
@@ -345,6 +389,8 @@ func (d *Display) dashGesture(g touch.Gesture) {
 			from = edgeLeft
 		case !keys && !sheetUp && g.X >= d.r.w-bezel:
 			from = edgeRight
+		case !keys && d.r.timersTapped(image.Pt(g.X, g.Y)):
+			from = edgeTimers
 		case onTile || sheetUp:
 		case g.X < edge:
 			from = edgeLeft
@@ -419,6 +465,11 @@ func (d *Display) dashGesture(g touch.Gesture) {
 			if g.Y-start.Y > far {
 				d.askFirst(func() { d.showSheet(true) })
 			}
+		case edgeTimers:
+			// A slow press on the chip, lifted on it, is a tap on it.
+			if d.r.timersTapped(image.Pt(g.X, g.Y)) {
+				d.openDashTimers()
+			}
 		}
 	}
 }
@@ -490,7 +541,7 @@ func (r *renderer) dashHandle(s scene) {
 // dashSheetUp is whether one of the dashboard's sheets, or the music library, is over its page: the
 // page is not going anywhere under one, and the handle is not drawn.
 func (s *scene) dashSheetUp() bool {
-	return s.dashColor != nil || s.dashMedia != nil || s.dashClimate != nil || s.dashFan != nil || s.dashLibrary != nil
+	return s.dashColor != nil || s.dashMedia != nil || s.dashClimate != nil || s.dashFan != nil || s.dashLibrary != nil || s.dashAlarm != nil || s.dashVacuum != nil
 }
 
 // dashHandleAt is whether x, y is on the handle: the edge strip beside it, taller than the bar.
@@ -518,13 +569,19 @@ func (r *renderer) drawnDashboard(s scene) {
 	defer func() { r.dashSlideshow = nil }()
 	r.dashPage(s.drawn, s.dashScroll, s.dashAdjust, r.dst.Rect, s.dashTiles, s.dashLayout)
 	if !s.dashSheetUp() {
-		r.pressTile(r.palette(s.drawn.Theme)) // under a sheet a finger is on the sheet
+		timers := r.planDashTimers(s, r.h)
+		if !r.pressOnTimers(timers) {
+			r.pressTile(r.palette(s.drawn.Theme)) // under a sheet a finger is on the sheet
+		}
 		r.dashHandle(s)
+		r.picturesSettle(r.press.on)
+		r.drawNowPlayingTimers(timers)
 	}
 	r.colorSheet(s.dashColor, s.drawn.Theme)
 	r.mediaSheet(s.dashMedia, s.drawn.Theme)
 	r.climateSheet(s.dashClimate, s.drawn.Theme)
 	r.fanSheet(s.dashFan, s.drawn.Theme)
+	r.alarmSheet(s.dashAlarm, s.drawn.Theme)
 	r.librarySheet(s.dashLibrary, s.drawn.Theme)
 }
 
@@ -537,13 +594,19 @@ func (r *renderer) dashboardPage(s scene) {
 	case config.DashboardTessera:
 		r.tesseraPage(s.tessera, s.tessOn, s.tessPage, s.dashAdjust, s.now)
 		if !s.dashSheetUp() {
-			r.pressTile(r.palette(dashboard.Theme{}))
+			timers := r.planDashTimers(s, r.h)
+			if !r.pressOnTimers(timers) {
+				r.pressTile(r.palette(dashboard.Theme{}))
+			}
 			r.dashHandle(s)
+			r.drawNowPlayingTimers(timers)
 		}
 		r.colorSheet(s.dashColor, dashboard.Theme{})
 		r.mediaSheet(s.dashMedia, dashboard.Theme{})
 		r.climateSheet(s.dashClimate, dashboard.Theme{})
 		r.fanSheet(s.dashFan, dashboard.Theme{})
+		r.alarmSheet(s.dashAlarm, dashboard.Theme{})
+		r.vacuumSheet(s.dashVacuum, dashboard.Theme{})
 		r.librarySheet(s.dashLibrary, dashboard.Theme{})
 		return
 	}
@@ -560,6 +623,7 @@ func (r *renderer) dashboardPage(s scene) {
 	r.dashHandle(s)
 	if msg != "" && !drawn {
 		r.text(r.small, msg, (r.w-r.width(r.small, msg))/2, r.h/2, dim)
+		r.drawNowPlayingTimers(r.planDashTimers(s, r.h))
 		return
 	}
 	foot := r.h
@@ -571,6 +635,10 @@ func (r *renderer) dashboardPage(s scene) {
 	}
 	if drawn && dashStale(v, s.now) {
 		// In the corner at the foot, over that line: a page's own header is along its top.
-		r.staleChip(image.Pt(r.w-r.margin, foot-r.s(12)), true) // its shadow clear of the line too
+		foot = r.staleChip(image.Pt(r.w-r.margin, foot-r.s(12)), true).Min.Y // its shadow clear of the line too
 	}
+	r.drawNowPlayingTimers(r.planDashTimers(s, foot))
 }
+
+// roomMenu is the rooms page's pill. The Show does not draw the rooms page yet.
+func (d *Display) roomMenu() {}
