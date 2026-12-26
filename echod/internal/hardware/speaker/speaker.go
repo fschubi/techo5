@@ -127,6 +127,8 @@ type Player struct {
 	// voiceHush is how many steps a reply or announcement is turned down for now, 0 for none
 	// (HushVoice): a stop word that nearly fired over it makes room for the second try (#901).
 	voiceHush atomic.Int32
+	// jarvisQuiet is the same for a whole turn (JarvisQuiet).
+	jarvisQuiet atomic.Int32 // echo-jarvis-os: a whisper is answered quietly
 	// held is how many more periods a lane that sounds louder than the media volume still counts, so
 	// the output level does not jump in the gaps of one reply (fill only).
 	held [2]int
@@ -2207,7 +2209,7 @@ func (p *Player) laneSteps(media int) (queue, under int) {
 	voice, call := LaneStep(media, int(p.voiceOff.Load()), ceil), LaneStep(media, int(p.callOff.Load()), ceil)
 	switch int(p.role.Load()) {
 	case RoleVoice:
-		return hushedStep(voice, int(p.voiceHush.Load())), call
+		return hushedStep(voice, int(p.voiceHush.Load()+p.jarvisQuiet.Load())), call
 	case RoleCall:
 		return call, call
 	}
