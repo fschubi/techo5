@@ -865,6 +865,18 @@ t5_wifi_seen() {
 	return 1
 }
 
+# t5_wifi_leave <channel>: echo-jarvis-os: no move for a while after one to that channel failed. Sets wait,
+# the pause in seconds: 30 minutes, twice as long after each more failure on the same channel, up to a day.
+# prefer5-fails keeps the channel that failed last and its pause.
+t5_wifi_leave() {
+	wait=1800
+	last=$(cat /run/techo5/prefer5-fails 2>/dev/null)
+	[ "${last% *}" = "$1" ] && wait=$((${last#* } * 2))
+	[ "$wait" -gt 86400 ] && wait=86400
+	echo "$1 $wait" > /run/techo5/prefer5-fails
+	echo $(($(cut -d. -f1 /proc/uptime) + wait)) > /run/techo5/prefer5-after
+}
+
 # t5_wifi_prefer5: keep the link on the network's strongest worthwhile radio, 5 GHz first.
 #
 # The supplicant picks a radio at connect time and often takes 2.4 GHz, where the Bluetooth half of the
@@ -987,6 +999,21 @@ t5_wifi_prefer5() {
 	more=$($w scan_results 2>/dev/null | awk -F'\t' -v s="$ssid" -v f="$target" -v b="$bss" '
 		NR>1 && $5 == s && ($2 > 4000) == (f > 4000) {if ($1 == b) {mine = $3; got = 1} if (top == "" || $3 > top) top = $3}
 		END {if (got) print top - mine}')
+	# echo-jarvis-os: no link at all is the supplicant trying that radio by itself. When it is back where it
+	# was, the radio would not have it, and that is a failed move like any other: looking again in a minute
+	# made it try again every minute, each time off the network (a Show 8, 2026-12-27).
+	if [ -z "$on" ]; then
+		n=0
+		while [ -z "$on" ] && [ $n -lt 15 ]; do
+			sleep 1; n=$((n+1))
+			on=$(iw dev wlan0 link 2>/dev/null | sed -n 's/.*freq: \([0-9]*\).*/\1/p')
+		done
+		if [ "${on%%.*}" = "$freq" ]; then
+			t5_wifi_leave "$target"
+			log "wifi: tried $target MHz by itself and came back; leaving it for $((wait / 60)) minutes"
+			return 0
+		fi
+	fi
 	if [ "${on%%.*}" != "$freq" ] || [ "${more:-$step}" -ge "$step" ]; then
 		log "wifi: the new scan changed the choice of $target MHz; now on ${on:-no} MHz, looking again in a minute"
 		return 0
@@ -1006,17 +1033,11 @@ t5_wifi_prefer5() {
 			return 0
 		fi
 	done
-	# prefer5-fails: the channel that failed last, and the pause after it in seconds.
-	wait=1800
-	last=$(cat /run/techo5/prefer5-fails 2>/dev/null)
-	[ "${last% *}" = "$target" ] && wait=$((${last#* } * 2))
-	[ "$wait" -gt 86400 ] && wait=86400
-	echo "$target $wait" > /run/techo5/prefer5-fails
+	t5_wifi_leave "$target"
 	log "wifi: no association on $target MHz in 30 s; back to every band for $((wait / 60)) minutes"
 	t5_wifi_pin_clear "$id"
 	$w reassociate >/dev/null 2>&1
 	rm -f $pin $pin.miss
-	echo $((now + wait)) > /run/techo5/prefer5-after
 }
 
 # t5_ntp_ip: whether $1 is an address a time server can have: four decimal octets, 0-255, no leading

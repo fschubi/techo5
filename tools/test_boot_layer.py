@@ -1427,6 +1427,35 @@ class WifiPrefer5Backoff(unittest.TestCase):
         self.assertEqual(got, [30, 60, 30, 30, 0, 30], out)
         self.assertIn('log: wifi: on 5180 MHz', out)
 
+    def own_try(self, ends):
+        """The scan makes the supplicant try the strong radio by itself; the link is gone for two looks, then on
+        ends. Three checks in a row, the pause passed before each: the pauses in minutes, and what was logged."""
+        script = ['log() { echo "log: $*"; }', '. /src/techo5-lib.sh', 'rm -rf /run/techo5; mkdir -p /run/techo5 /t',
+                  'sleep() { :; }', 't5_wifi_joined() { return 0; }', 't5_wifi_seen() { echo 2 > /t/gone; return 0; }',
+                  'iw() { g=$(cat /t/gone); if [ "$g" -gt 0 ]; then echo $((g - 1)) > /t/gone; '
+                  '[ "$g" -gt 1 ] || echo %s > /t/on; echo "Not connected."; return 0; fi; '
+                  'echo "freq: $(cat /t/on).0"; echo "signal: -70 dBm"; }' % ends,
+                  'wpa_cli() { shift 4; case "$1" in list_networks) printf "h\\n0\\thome\\tany\\t[CURRENT]\\n";; '
+                  'status) echo ssid=home;; scan_results) printf "h\\nap\\t5180\\t-33\\t[]\\thome\\n";; '
+                  'reassociate) echo "log: REASSOCIATE";; esac; }']
+        script += ['rm -f /run/techo5/prefer5-after; echo 0 > /t/gone; echo 5580 > /t/on; up=$(cut -d. -f1 /proc/uptime); '
+                   't5_wifi_prefer5; a=$(cat /run/techo5/prefer5-after 2>/dev/null || echo $up); '
+                   'echo "pause $(((a - up + 30) / 60))"'] * 3
+        rc, out = sh('\n'.join(script))
+        self.assertEqual(rc, 0, out)
+        return [int(z.split()[1]) for z in out.splitlines() if z.startswith('pause ')], out
+
+    def test_the_supplicants_own_failed_try_waits_too(self):
+        got, out = self.own_try(5580)
+        self.assertEqual(got, [30, 60, 120], out)
+        self.assertIn('tried 5180 MHz by itself and came back; leaving it for 30 minutes', out)
+        self.assertNotIn('REASSOCIATE', out)
+
+    def test_the_supplicants_own_move_that_worked_is_no_failure(self):
+        got, out = self.own_try(5180)
+        self.assertEqual(got, [0, 0, 0], out)
+        self.assertIn('the new scan changed the choice of 5180 MHz; now on 5180 MHz', out)
+
 
 # ------------------------------------------------------------------------------------------ the watchdog hand-over
 
