@@ -314,6 +314,7 @@ func Get() *Nearest {
 		voice.Changed.Listen(func(s voice.State) {
 			shared.turnStateChanged(s.Phase != "" && s.Phase != "idle")
 		})
+		safe.Go("nearest keep warm", shared.jarvisKeepWarm) // echo-jarvis-os (jarvis_warm.go)
 	})
 	return shared
 }
@@ -391,7 +392,7 @@ func build() *Nearest {
 		peers = capPeers(peers)
 		for _, p := range peers {
 			safe.Go("nearest claim", func() {
-				there := post(p, mine.claim)
+				there := jarvisPost(p, mine.claim) // echo-jarvis-os: tried twice (jarvis_warm.go)
 				n.mu.Lock()
 				mine.posted++
 				n.mu.Unlock()
@@ -1713,18 +1714,25 @@ var client = &http.Client{
 // already answered the word. Anything else, failing to arrive included, says so in the log at most: the
 // device answers without it, as it would have anyway.
 func post(p announce.Peer, c claim) (answeredThere bool) {
+	answeredThere, _ = postWith(context.Background(), p, c)
+	return answeredThere
+}
+
+// postWith is post for a claim that may be tried twice (echo-jarvis-os: jarvis_warm.go): delivered is
+// whether that device replied at all, and a try called off through parent says nothing in the log.
+func postWith(parent context.Context, p announce.Peer, c claim) (answeredThere, delivered bool) {
 	body, err := json.Marshal(c)
 	if err != nil {
 		slog.Warn("nearest device: a claim that could not be written", "err", err)
-		return false
+		return false, false
 	}
 	word := config.Get().Home.HouseWord
-	ctx, cancel := context.WithTimeout(context.Background(), client.Timeout)
+	ctx, cancel := context.WithTimeout(parent, client.Timeout)
 	defer cancel()
 	url := "http://" + net.JoinHostPort(p.Address, fmt.Sprint(p.Port)) + path
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
-		return false
+		return false, false
 	}
 	start := time.Now()
 	header := sign(word, p.Name, body, start)
@@ -1733,11 +1741,14 @@ func post(p announce.Peer, c claim) (answeredThere bool) {
 	resp, err := client.Do(req)
 	took := time.Since(start)
 	if err != nil {
+		if parent.Err() != nil {
+			return false, false
+		}
 		note(time.Now(), p.Name, "nearest device: claim not delivered", "to", p.Name, "word", c.Word,
 			"ms", took.Milliseconds(), "err", err)
-		return false
+		return false, false
 	}
-	_ = resp.Body.Close()
+	jarvisDone(resp)
 	// Over half the window, the claim most likely reached that device after it had decided (#944).
 	if took > config.Get().Nearest.Window()/2 {
 		note(time.Now(), p.Name, "nearest device: claim slow to deliver", "to", p.Name, "word", c.Word,
@@ -1745,15 +1756,15 @@ func post(p announce.Peer, c claim) (answeredThere bool) {
 	}
 	if resp.StatusCode == http.StatusConflict {
 		if answeredBy(word, header, resp.Header.Get(answeredHeader), c.From, p.Name) {
-			return true
+			return true, true
 		}
 		warn(time.Now(), "nearest device: told the word was answered, without proof; answering anyway", "by", p.Name)
-		return false
+		return false, true
 	}
 	if resp.StatusCode >= 300 {
 		note(time.Now(), p.Name, "nearest device: claim refused", "to", p.Name, "word", c.Word, "status", resp.Status)
 	}
-	return false
+	return false, true
 }
 
 // postTurn sends a turn-state update to one other device (#102). Signed and bounded like post; an older
